@@ -28,6 +28,7 @@
   <script src="/assets/js/react-dom.production.min.js"></script>
   <script src="/assets/js/htm.js"></script>
   <script src="/assets/js/icons.js"></script>
+  <script src="/assets/js/game-music.js"></script>
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -331,6 +332,71 @@
       return Math.hypot(P[0] - L.hole[0], P[1] - L.hole[1]) > HOLE_R + 0.6;
     }
 
+    // Wall faces the drawing would hide. The visible wall is the course outline
+    // grown by the ball radius, so a wall thinner than the ball (in outline
+    // terms, two stretches of outline closer than a ball diameter, back to
+    // back) is painted over by felt, yet the ball still bounces off it. That
+    // happens where the dividing wall of holes 3 and 4 thins out towards the
+    // slot. For every stretch of outline, the face a ball touches lies one
+    // ball radius outward; where felt covers that face, it is returned as a
+    // run of points (world units) with, for each, the matching point of the
+    // face on the other side of the wall. Between the two lies the wall, so the
+    // page can paint it as a knife edge.
+    function bareFaces(L) {
+      if (L.bare) return L.bare;
+      const segs = [];
+      for (const poly of L.polys) for (let i = 0; i < poly.length; i++) segs.push([poly[i], poly[(i + 1) % poly.length]]);
+      const odd = (P) => {
+        let o = false;
+        for (const [a, b] of segs) if ((a[1] > P[1]) !== (b[1] > P[1]) && P[0] < (b[0] - a[0]) * (P[1] - a[1]) / (b[1] - a[1]) + a[0]) o = !o;
+        return o;
+      };
+      // outward normal of each stretch: the side that is not course
+      const norm = segs.map(([a, b]) => {
+        const ex = b[0] - a[0], ey = b[1] - a[1], l = Math.hypot(ex, ey) || 1;
+        let nx = -ey / l, ny = ex / l;
+        if (odd([(a[0] + b[0]) / 2 + nx * 0.02, (a[1] + b[1]) / 2 + ny * 0.02])) { nx = -nx; ny = -ny; }
+        return [nx, ny];
+      });
+      // Is face point Q under felt from the other side of the wall? Only
+      // outline that faces back at it counts (normals opposed); a neighbour
+      // in an inner corner of an ordinary wall also comes close and must not.
+      const across = (Q, n) => {
+        let best = null, bd = BALL_R - 0.05;
+        for (let k = 0; k < segs.length; k++) {
+          const [a, b] = segs[k], m = norm[k];
+          if (m[0] * n[0] + m[1] * n[1] > -0.5) continue;
+          const ex = b[0] - a[0], ey = b[1] - a[1], l2 = ex * ex + ey * ey;
+          const s = l2 ? Math.max(0, Math.min(1, ((Q[0] - a[0]) * ex + (Q[1] - a[1]) * ey) / l2)) : 0;
+          const X = [a[0] + s * ex, a[1] + s * ey], d = Math.hypot(Q[0] - X[0], Q[1] - X[1]);
+          if (d < bd) { bd = d; best = [X[0] + m[0] * BALL_R, X[1] + m[1] * BALL_R]; }
+        }
+        return best;
+      };
+      const out = [];
+      let run = [];
+      const close = () => {
+        let len = 0;
+        for (let i = 1; i < run.length; i++) len += Math.hypot(run[i].q[0] - run[i - 1].q[0], run[i].q[1] - run[i - 1].q[1]);
+        if (len > 0.3) out.push(run);
+        run = [];
+      };
+      segs.forEach(([a, b], k) => {
+        const ex = b[0] - a[0], ey = b[1] - a[1], l = Math.hypot(ex, ey);
+        if (l < 1e-9) return;
+        const nn = norm[k], n = Math.max(1, Math.ceil(l / 0.25));
+        for (let i = 0; i <= n; i++) {
+          const Q = [a[0] + ex * i / n + nn[0] * BALL_R, a[1] + ey * i / n + nn[1] * BALL_R];
+          const o = across(Q, nn);
+          if (o) run.push({ q: Q, o });
+          else if (run.length) close();
+        }
+      });
+      if (run.length) close();
+      L.bare = out;
+      return out;
+    }
+
     // ---- the six holes ----------------------------------------------------
     // First chamber of holes 3 and 4: an ellipse with foci A (tee) and S,
     // closed by a circle around A through S. The circle has a slot at S.
@@ -429,7 +495,7 @@
     const html = htm.bind(React.createElement);
     const { useState, useRef, useEffect } = React;
 
-    const WALL = 1.0;    // wall thickness in world units
+    const WALL = 0.45;   // drawn wall thickness in world units (1.0 until 2026-12-03, the owner found it heavy)
     const FAN = 180;     // balls in one fan
     const COURSES = makeLevels();
     const HOLES = [
@@ -470,12 +536,19 @@
     }
     readPalette();
 
+    // Music: UM2 on the first five holes, UM4 on the one that cannot be won.
+    // game-music.js waits for the first click; on/off is shared by the games.
+    const MUSIC = GameMusic.create();
+    const trackFor = (i) => (i === HOLES.length - 1 ? 'um4' : 'um2');
+
     function App() {
       // ?hole=3 opens a hole directly
       const [li, setLi] = useState(() => { const h = parseInt(new URLSearchParams(location.search).get('hole'), 10); return h >= 1 && h <= HOLES.length ? h - 1 : 0; });
       const [mode, setMode] = useState('aim');
       const [msg, setMsg] = useState('');
       const [running, setRunning] = useState(false);
+      const [music, setMusic] = useState(MUSIC.enabled);
+      const toggleMusic = () => setMusic(MUSIC.toggle());
       const cvRef = useRef(null), wrapRef = useRef(null);
       const st = useRef({ balls: [], fan: false, strokes: 0, drag: false, aim: null, raf: 0, last: 0 }).current;
       const L = COURSES[li];
@@ -511,6 +584,18 @@
           f.fillRect(b.x0 - 10, b.y0 - 10, Lv.iceX - b.x0 + 10, b.y1 - b.y0 + 20);
         }
         c.setTransform(1, 0, 0, 1, 0, 0); c.drawImage(felt, 0, 0); world(c);
+        // walls thinner than the ball, which the felt would paint over: the
+        // ball still bounces off them, so they are drawn as knife edges
+        c.fillStyle = PAL.wall; c.strokeStyle = PAL.wall; c.lineWidth = 0.35; c.lineCap = 'round';
+        for (const run of bareFaces(Lv)) {
+          c.beginPath();
+          run.forEach((r, i) => (i ? c.lineTo(r.q[0], r.q[1]) : c.moveTo(r.q[0], r.q[1])));
+          for (let i = run.length - 1; i >= 0; i--) c.lineTo(run[i].o[0], run[i].o[1]);
+          c.closePath(); c.fill();
+          c.beginPath();
+          run.forEach((r, i) => (i ? c.lineTo(r.q[0], r.q[1]) : c.moveTo(r.q[0], r.q[1])));
+          c.stroke();
+        }
         c.fillStyle = PAL.wall;
         for (const p of (Lv.pegs || [])) { c.beginPath(); c.arc(p[0], p[1], Lv.pegR - BALL_R, 0, TAU); c.fill(); }
         if (Lv.comb) {
@@ -658,6 +743,14 @@
         cancelAnimationFrame(st.raf); st.running = false; setRunning(false);
         st.home = L.tee.slice(); st.ball = st.home.slice(); st.balls = []; st.strokes = 0; st.aim = null; st.fan = false;
         setMsg(''); layout();
+        // the first hole opens with the intro; a change of track waits for the
+        // next beat and enters the other loop at the same place of the bar,
+        // with a crossfade of about a beat (the tempos differ by 6 percent)
+        const tr = trackFor(li);
+        if (st.track !== tr) {
+          MUSIC.want(tr, st.track ? 'loop' : 'intro', st.track ? { at: 'beat', align: true, fade: 0.5 } : { once: true, then: 'loop' });
+          st.track = tr;
+        }
       }, [li]);
       useEffect(() => {
         const onTheme = () => { readPalette(); if (st.view) drawStatic(); };
@@ -665,12 +758,18 @@
         let ro = null;
         if (window.ResizeObserver && wrapRef.current) { ro = new ResizeObserver(() => layout()); ro.observe(wrapRef.current); }
         window.addEventListener('resize', layout);
-        return () => { window.removeEventListener('themechange', onTheme); window.removeEventListener('resize', layout); if (ro) ro.disconnect(); cancelAnimationFrame(st.raf); };
+        const onKey = (e) => {
+          if (e.key !== 'm' && e.key !== 'M' || e.ctrlKey || e.metaKey || e.altKey) return;
+          if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement && document.activeElement.tagName)) return;
+          toggleMusic();
+        };
+        window.addEventListener('keydown', onKey);
+        return () => { window.removeEventListener('themechange', onTheme); window.removeEventListener('resize', layout); window.removeEventListener('keydown', onKey); if (ro) ro.disconnect(); cancelAnimationFrame(st.raf); };
       }, []);
 
       const hint = mode === 'move'
         ? 'Drag to place the ball. The ring marks the tee.'
-        : 'Drag anywhere on the course and release. The ball rolls towards the pointer, a longer drag is a harder shot.';
+        : 'Drag anywhere on the course and release. The ball rolls towards the pointer, a longer drag is a harder shot. M switches the music on or off.';
 
       return html`
         <div className="container">
@@ -693,6 +792,7 @@
             </div>
             <button className="tool-btn tool-btn-primary" disabled=${running} onClick=${fireFan}>${ToolIcons.el('play')} Fire ${FAN} balls</button>
             <button className="tool-btn" onClick=${toTee}>${ToolIcons.el('reset')} Back to tee</button>
+            <button className=${'lang-seg' + (music ? ' active' : '')} aria-pressed=${music} title="Music on or off (M)" onClick=${toggleMusic}>Music</button>
           </div>
           <p className="mg-msg" aria-live="polite">${msg}</p>
           <p className="mg-hint">${hint}</p>

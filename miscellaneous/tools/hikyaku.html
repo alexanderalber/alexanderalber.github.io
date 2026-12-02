@@ -226,6 +226,7 @@
   <script src="/assets/js/hikyaku-signs.js"></script>
   <script src="/assets/js/hikyaku-events.js"></script>
   <script src="/assets/js/synthwave.js"></script>
+  <script src="/assets/js/game-music.js"></script>
   <script src="/assets/js/hikyaku-sfx.js"></script>
   <script src="/assets/js/hikyaku-traffic.js"></script>
   <script src="/assets/js/menger.js"></script>
@@ -2753,6 +2754,40 @@ const URL_T = parseFloat(URLP.get('t'));
 const URL_EVENT = ['laser', 'searchlight'].indexOf(URLP.get('event')) >= 0 ? URLP.get('event')
   : (SHOT === 'laser' || SHOT === 'searchlight' ? SHOT : null);
 const URL_MUSIC = URLP.get('music') === '1';
+/* The recorded soundtrack (game-music.js, /assets/files/music/), behind the
+   part of Synthwave's interface the app uses, so the app's music code drives
+   either source. Owner, 2026-12-03: the menu loops HK3 soft. When a flight
+   starts it fades out, and the ship flies in silence to the start gate.
+   Passing the gate starts HK3 from the top: its first 14 s once, then the
+   rest loops. A restart (race idle again) fades it out until the next pass.
+   The loop tells the gate through setGate(). The recorded songs do not
+   follow the airspeed, the biome, the rain or collisions, and have no tempo
+   setting: those calls do nothing. On/off stays with the app (p.music). */
+const HK3_PLAYER = window.GameMusic ? GameMusic.create({ storageKey: null }) : null;
+const HK3_MUSIC = HK3_PLAYER && {
+  _menu: true, _vol: 0.6, _gate: false, _mode: null,
+  get _ctx() { return { state: 'running', resume() {} }; },   // unlockAudio: nothing to make
+  set _ctx(v) { /* the player keeps its own context */ },
+  _want() {
+    const mode = this._menu ? 'menu' : this._gate ? 'race' : 'quiet';
+    if (mode === this._mode) return;
+    this._mode = mode;
+    if (mode === 'menu') HK3_PLAYER.want('hk3soft', 'intro', { at: 'now', fade: 1, once: true, then: 'loop' });
+    else if (mode === 'race') HK3_PLAYER.want('hk3', 'intro', { at: 'now', fade: 0.02, once: true, then: 'race' });
+    else { HK3_PLAYER.stop(1.5); HK3_PLAYER.preload('hk3'); }   // ready by the gate
+  },
+  setGate(on) { on = !!on; if (on === this._gate) return; this._gate = on; this._want(); },
+  start(o) { this._menu = o.variant === 'drift'; this._vol = o.volume; HK3_PLAYER.setVolume(o.volume); this._want(); HK3_PLAYER.unlock(); HK3_PLAYER.resume(); },
+  stop() { this._mode = null; HK3_PLAYER.stop(0.3); },
+  pause() { HK3_PLAYER.pause(); },
+  resume() { HK3_PLAYER.resume(); },
+  playing() { return HK3_PLAYER.running(); },   // silence before the gate is not "no sound"
+  swap(o) { this._menu = o.variant === 'drift'; if (o.volume != null) this.setVolume(o.volume); this._want(); },
+  setVariant(v) { this._menu = v === 'drift'; this._want(); },
+  setVolume(v) { this._vol = v; HK3_PLAYER.setVolume(v); },
+  palette(a, b) { return window.Synthwave.palette(a, b); },
+  setCalm() {}, setBpm() {}, setIntensity() {}, setBiome() {}, setRain() {}, impact() {}
+};
 const URL_DRONE = URLP.get('mount') === 'drone';
 /* The ground decks (HikyakuCity.GROUND.layered, Ground V2: decks, rails,
    ramps, parking decks, stations), on by default since owner point 22
@@ -2837,6 +2872,10 @@ const DEF = {
      the browser allows sound only after a gesture, so "on" means: start
      with the first key or click of the visit. */
   music: true, musicVolume: 0.6, musicSeed: 2, musicBpm: 118,
+  /* Which soundtrack: 'hk3' the recorded song (game-music.js, default since
+     2026-12-03), 'gen' the generated synthwave. A new key, filled by the
+     merge, so no cfgV bump. */
+  musicSource: 'hk3',
   /* The ship's own sound (hikyaku-sfx.js, 2026-10-26): a faint engine and
      the wind, under the music. New keys, filled by the merge, so no cfgV
      bump. */
@@ -3562,6 +3601,9 @@ function App() {
      "press M for music" until then). Off pauses the context, so on again
      carries on where it was; a new music seed starts afresh. The loop
      feeds intensity, biome and rain. */
+  /* The source the music code talks to: HK3 behind its facade, or the
+     generated synthwave. */
+  const musicEngine = () => (cfgRef.current.p.musicSource === 'gen' || !HK3_MUSIC ? window.Synthwave : HK3_MUSIC);
   /* ---- pause ----
      Escape pauses: no physics, so the race clock, the traffic and the fans
      stand still; the wall-clock things (weather, rain, events) run on the
@@ -3573,7 +3615,7 @@ function App() {
     const pc = pauseRef.current;
     if (!!on === pc.paused || SHOT) return;
     HK.pauseSet(pc, on, performance.now());
-    const S = window.Synthwave, M = musicRef.current;
+    const S = musicEngine(), M = musicRef.current;
     if (S && M.started && M.live) { if (on) S.pause(); else S.resume(); }
   }, []);
   /* race: the menu effect's view (flying, finished or paused); armed: with
@@ -3597,7 +3639,7 @@ function App() {
      click, and the first gesture in the menu when MENU_MUSIC is off.
      synthwave.js keeps the context in _ctx and takes an existing one. */
   const unlockAudio = useCallback(() => {
-    const S = window.Synthwave;
+    const S = musicEngine();
     if (!S || SHOT) return;
     try {
       const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -3615,7 +3657,7 @@ function App() {
      (hkcore MENU_MUSIC). The menu plays in the key of the race palette of
      the route seed (item 24), so the race start changes colour, not key. */
   const musicOpts = (q, M, race) => {
-    const S = window.Synthwave, rv = HK.raceVariant(q.seed);
+    const S = window.Synthwave, rv = HK.raceVariant(q.seed);   // the real one: palette() is pure
     return race
       ? { seed: q.musicSeed, paletteSeed: q.seed, variant: rv, intensity: M.int, bpm: q.musicBpm, opening: 'build',
           biome: M.biome, biomeMix: M.mix, rain: M.rain, volume: HK.musicLevel(q.musicVolume, true) }
@@ -3624,7 +3666,7 @@ function App() {
           biome: M.biome, biomeMix: M.mix, rain: M.rain, volume: HK.musicLevel(q.musicVolume, false) };
   };
   const musicPlay = useCallback(() => {
-    const S = window.Synthwave, M = musicRef.current;
+    const S = musicEngine(), M = musicRef.current;
     if (!S) return false;
     const q = cfgRef.current.p;
     try {
@@ -3639,7 +3681,7 @@ function App() {
     return true;
   }, []);
   const musicHalt = useCallback(() => {
-    const S = window.Synthwave, M = musicRef.current;
+    const S = musicEngine(), M = musicRef.current;
     if (S && M.started) S.pause();
     M.live = false;
     setMusicLive(false);
@@ -3651,7 +3693,7 @@ function App() {
     else if (musicPlay()) {
       setP((q) => ({ ...q, music: true }));
       /* paused: the context is unlocked now, but stays quiet until resume */
-      if (pauseRef.current.paused && window.Synthwave) window.Synthwave.pause();
+      if (pauseRef.current.paused && musicEngine()) musicEngine().pause();
     }
   }, [musicPlay, musicHalt]);
   useEffect(() => {
@@ -3671,7 +3713,7 @@ function App() {
          without any gesture before it): this gesture unlocks it */
       if (cfgRef.current.p.music && !(M.live && M.audible) && !SHOT) {
         musicPlay();
-        if (pauseRef.current.paused && window.Synthwave) window.Synthwave.pause();
+        if (pauseRef.current.paused && musicEngine()) musicEngine().pause();
       }
     };
     window.addEventListener('keydown', first, true);
@@ -3679,22 +3721,35 @@ function App() {
     return () => {
       window.removeEventListener('keydown', first, true);
       window.removeEventListener('pointerdown', first, true);
-      if (musicRef.current.started && window.Synthwave) window.Synthwave.stop();
+      if (musicRef.current.started && musicEngine()) musicEngine().stop();
       musicRef.current.started = false; musicRef.current.live = false;
       if (sfxRef.current) { sfxRef.current.stop(); sfxRef.current = null; }
     };
   }, [musicPlay, sfxEnsure, unlockAudio]);
   useEffect(() => {
-    const S = window.Synthwave;
+    const S = musicEngine();
     if (S && musicRef.current.started) S.setVolume(HK.musicLevel(p.musicVolume, musicRef.current.race));
   }, [p.musicVolume]);
   useEffect(() => {
-    const S = window.Synthwave;
+    const S = musicEngine();
     if (S && musicRef.current.started && musicRef.current.race) S.setBpm(p.musicBpm);
   }, [p.musicBpm]);
   useEffect(() => {
     if (sfxRef.current) sfxRef.current.setVolume(p.sfxVolume);
   }, [p.sfxVolume]);
+  /* A hidden tab stops the frame loop, so the engine sound would hold its
+     last level (the wind as a steady hiss) until the tab comes back. Hidden
+     suspends its context; visible resumes it, and the loop takes over. */
+  useEffect(() => {
+    const vis = () => {
+      const fx = sfxRef.current;
+      if (!fx || !fx.ctx) return;
+      if (document.hidden) { if (fx.ctx.state === 'running') fx.ctx.suspend(); }
+      else fx.resume();
+    };
+    document.addEventListener('visibilitychange', vis);
+    return () => document.removeEventListener('visibilitychange', vis);
+  }, []);
   /* Menu to race and back (items 12, 13, 24). The race start changes to
      the route's palette as hkcore START_SWAP says: 'fade' swaps pieces
      (out and in over half a second each, the race piece opening with its
@@ -3705,7 +3760,7 @@ function App() {
      quieter and slower. A restart stays in the race and changes nothing. */
   useEffect(() => {
     const race = HK.flightInputLive(menu) || HK.menuPaused(menu);
-    const M = musicRef.current, S = window.Synthwave, q = cfgRef.current.p;
+    const M = musicRef.current, S = musicEngine(), q = cfgRef.current.p;
     if (race === M.race) return;
     M.race = race;
     if (!S || SHOT) return;
@@ -3730,7 +3785,7 @@ function App() {
   /* a new route seed in the menu: the drift moves to the new race key at
      its next section */
   useEffect(() => {
-    const S = window.Synthwave, M = musicRef.current;
+    const S = musicEngine(), M = musicRef.current;
     if (!S || !M.started || M.race) return;
     S.setVariant('drift', { seed: p.musicSeed, tonic: S.palette(p.seed, HK.raceVariant(p.seed)).tonic });
   }, [p.seed]);
@@ -3738,13 +3793,26 @@ function App() {
   useEffect(() => {
     if (musicSeedRef.current === p.musicSeed) return;
     musicSeedRef.current = p.musicSeed;
-    const S = window.Synthwave, M = musicRef.current;
+    const S = musicEngine(), M = musicRef.current;
     if (!S || !M.started) return;
     /* a new composition: stop the old one; if it was playing, the context
        is already unlocked, so the new one starts at once */
     S.stop(); M.started = false;
     if (M.live) musicPlay();
   }, [p.musicSeed, musicPlay]);
+  /* Another source: stop the old one; if music was playing, the context is
+     unlocked (or this came from a click), so the new one starts at once. */
+  const musicSourceRef = useRef(p.musicSource);
+  useEffect(() => {
+    const prev = musicSourceRef.current;
+    if (prev === p.musicSource) return;
+    musicSourceRef.current = p.musicSource;
+    const old = prev === 'gen' || !HK3_MUSIC ? window.Synthwave : HK3_MUSIC, M = musicRef.current;
+    if (!M.started) return;
+    if (old) old.stop();
+    M.started = false;
+    if (M.live) musicPlay();
+  }, [p.musicSource, musicPlay]);
   /* ?music=1: the headless check. A dispatched click is no user
      activation, so the context may stay suspended; what matters is that
      start throws nothing. */
@@ -3754,7 +3822,7 @@ function App() {
       const ok = musicPlay();
       console.error('HKMUSIC start ' + (ok ? 'ok' : 'failed'));
       setTimeout(() => {
-        const S = window.Synthwave;
+        const S = musicEngine();
         console.error('HKMUSIC playing=' + (S ? S.playing() : 'no Synthwave') + ' ctx=' + (S && S._ctx ? S._ctx.state : '-'));
       }, 1500);
     };
@@ -3806,7 +3874,7 @@ function App() {
     if (!cfgRef.current.p.music) return;
     if (!HK.MENU_MUSIC && !M.race && !M.started) { M.armed = true; return; }
     if (!M.live) musicPlay();
-    else if (window.Synthwave) window.Synthwave.resume();
+    else if (musicEngine()) musicEngine().resume();
   };
 
   useEffect(() => {
@@ -4726,8 +4794,8 @@ function App() {
       if (steps >= 16) state.acc = 0;
       /* item 15: a contact ducks and darkens the music at once and lands a
          hit in key on the next sixteenth (Synthwave.impact, IMPACT there) */
-      if (frameHit > 0 && musicRef.current.started && musicRef.current.live && window.Synthwave) {
-        window.Synthwave.impact(HK.hitStrength(frameHit));
+      if (frameHit > 0 && musicRef.current.started && musicRef.current.live && musicEngine()) {
+        musicEngine().impact(HK.hitStrength(frameHit));
       }
       if (killRef.current && SD.len(state.s.w) < 2e-3) killRef.current = false;
 
@@ -4950,7 +5018,7 @@ function App() {
       /* ---- music: intensity from the airspeed, smoothed over 3 s; biome
          from where the ship is; rain from the weather level ---- */
       {
-        const M = musicRef.current, SW = window.Synthwave;
+        const M = musicRef.current, SW = musicEngine();
         if (!isPaused) M.int += (HK.musicIntensity(info ? info.airspeed : 0) - M.int) * (1 - Math.exp(-dt / 3));
         const shf = cfg.shaft, blk = cfg.block, pyr = cfg.pyramid, ab = cfg.arcoB;
         /* item 14: a blend from the depth, the duct over its first 40 m,
@@ -4966,6 +5034,8 @@ function App() {
         else { M.biome = 'open'; M.mix = 1; }
         if (state.rain > 0.6) M.rain = true; else if (state.rain < 0.4) M.rain = false;
         M.acc += dt;
+        /* the recorded race music starts at the start gate */
+        if (SW === HK3_MUSIC) HK3_MUSIC.setGate(!!state.race && state.race.state !== 'idle');
         if (M.started && SW && M.acc > 0.25) {
           M.acc = 0;
           SW.setIntensity(M.race ? M.int : HK.MENU_INTENSITY); SW.setBiome(M.biome, M.mix); SW.setRain(M.rain);
@@ -5885,9 +5955,13 @@ function App() {
       <//>
 
       <${Section} id="music" title="Music" open=${sec === 'music'} onToggle=${toggleSec}
-        summary=${(musicLive && musicAudible ? 'playing' : p.music ? 'on, starts with the first input' : 'off') + ', ' + p.musicBpm + ' bpm'}>
+        summary=${(musicLive && musicAudible ? 'playing' : p.music ? 'on, starts with the first input' : 'off') + ', ' + (p.musicSource === 'gen' ? p.musicBpm + ' bpm' : 'recorded')}>
         <div className="hk-chips">
           <button data-music="1" className=${'lang-seg' + (musicLive ? ' active' : '')} onClick=${musicToggle}>${musicLive ? 'Music on' : 'Music off'}</button>
+        </div>
+        <div className="hk-chips seg-row">
+          <button data-music="1" className=${'lang-seg' + (p.musicSource !== 'gen' ? ' active' : '')} onClick=${() => upd('musicSource')('hk3')}>Recorded</button>
+          <button data-music="1" className=${'lang-seg' + (p.musicSource === 'gen' ? ' active' : '')} onClick=${() => upd('musicSource')('gen')}>Generated</button>
         </div>
         <${Slider} label="Volume" digits=${2} min=${0} max=${1} step=${0.05}
           value=${p.musicVolume} onChange=${upd('musicVolume')} />
@@ -5901,7 +5975,9 @@ function App() {
         <div className="hk-nums">
           <${Num} label="Music seed" unit="" value=${p.musicSeed} step=${1} min=${1} onChange=${(v) => upd('musicSeed')(Math.max(1, Math.round(v)))} />
         </div>
-        <p className="hk-note">Endless generated synthwave, made in the browser. The menu plays it quietly and without drums.
+        <p className="hk-note">Recorded: two songs. The menu has its own. It fades out when a flight starts, and the race song begins when you pass the start gate.
+          Tempo, seed and the effects below apply to the generated music only.</p>
+        <p className="hk-note">Generated: endless synthwave, made in the browser. The menu plays it quietly and without drums.
           Every route has its own key and sounds, and the race switches to them at the next bar. The tempo applies in the race.
           The music gets more intense with your airspeed, changes its color inside the buildings and the pyramid's duct, and
           hears the rain. A collision dips it and lands a hit in its key. <kbd>M</kbd> switches it on and off.
