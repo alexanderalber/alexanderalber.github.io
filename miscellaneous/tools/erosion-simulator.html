@@ -1,4 +1,18 @@
 <!doctype html>
+<!--
+  Terrain Erosion Simulator. For scripts and agents:
+  - URL parameters (parsed by ERO.parseQuery, full list in ERO.PARAMS):
+      ?demo=<n>   load the demo terrain, n picks its shape (any non-number: random shape)
+      ?run=1      simulate at once (only with ?demo, a file cannot come through the URL)
+      ?seed=<n>   0..4294967295; same seed + settings + input = same result
+      ?strength= ?res= ?height= ?thermal=1 ?talus= ?titer= ?tstrength=
+      ?inertia= ?gravity= ?lifetime= ?evaporate= ?capacity= ?erode= ?deposit= ?radius=
+    A finished run shows its own link (#ero-run-link) with settings and seed.
+  - Without the UI: the erocore block below is dependency-free; in the page it is
+    window.ERO, saved as a .cjs file it is module.exports. ERO.simulate(heights, W, H,
+    settings, seed) -> {map, W, H, png} runs the page's pipeline; png holds the bytes
+    of the 16 bit PNG the page would download.
+-->
 <html lang="en" data-theme="dark" data-theme-live data-section="miscellaneous" data-lang-default="en">
 <head>
   <meta charset="utf-8">
@@ -318,6 +332,44 @@
       return stages;
     }
 
+    /* Coarse copy for one erosion stage: the mean of each f x f block (the
+       last row/column of blocks may be partial). Averaging, unlike stride
+       sampling, does not alias fine detail into the coarse terrain. */
+    function boxDownsample(data, W, H, f) {
+      var Wd = Math.ceil(W / f), Hd = Math.ceil(H / f);
+      var out = new Float32Array(Wd * Hd), cnt = new Float32Array(Wd * Hd);
+      for (var y = 0; y < H; y++) {
+        var row = ((y / f) | 0) * Wd;
+        for (var x = 0; x < W; x++) {
+          var k = row + ((x / f) | 0);
+          out[k] += data[y * W + x];
+          cnt[k] += 1;
+        }
+      }
+      for (var i = 0; i < out.length; i++) out[i] /= cnt[i];
+      return { data: out, W: Wd, H: Hd };
+    }
+
+    /* map += delta (a Wd x Hd grid from boxDownsample with factor f),
+       interpolated bilinearly between block centres. Block k covers pixels
+       k*f .. k*f+f-1, so its centre sits at pixel k*f + (f-1)/2. Beyond the
+       outermost centres the edge value holds. */
+    function addUpsampled(map, W, H, delta, Wd, Hd, f) {
+      var c = (f - 1) / 2;
+      for (var y = 0; y < H; y++) {
+        var gy = Math.min(Hd - 1, Math.max(0, (y - c) / f));
+        var y0 = Math.min(Hd - 2, gy | 0); if (y0 < 0) y0 = 0;
+        var ty = Hd > 1 ? gy - y0 : 0, y1 = Hd > 1 ? y0 + 1 : y0;
+        for (var x = 0; x < W; x++) {
+          var gx = Math.min(Wd - 1, Math.max(0, (x - c) / f));
+          var x0 = Math.min(Wd - 2, gx | 0); if (x0 < 0) x0 = 0;
+          var tx = Wd > 1 ? gx - x0 : 0, x1 = Wd > 1 ? x0 + 1 : x0;
+          map[y * W + x] += (delta[y0 * Wd + x0] * (1 - tx) + delta[y0 * Wd + x1] * tx) * (1 - ty)
+                          + (delta[y1 * Wd + x0] * (1 - tx) + delta[y1 * Wd + x1] * tx) * ty;
+        }
+      }
+    }
+
     /* p like hydraulicErode; onProgress(frac) with frac in [0,1] */
     function erodeHierarchical(map, W, H, p, onProgress) {
       var stages = erosionStages(Math.min(W, H));
@@ -339,17 +391,12 @@
         if (f === 1) {
           hydraulicErode(map, W, H, sp, cb);
         } else {
-          var ds = downsample(map, W, H, f);
+          var ds = boxDownsample(map, W, H, f);
           var before = new Float32Array(ds.data);
           hydraulicErode(ds.data, ds.W, ds.H, sp, cb);
           var delta = ds.data;
           for (var k = 0; k < delta.length; k++) delta[k] -= before[k];
-          for (var y = 0; y < H; y++) {
-            var v = y / (H - 1);
-            for (var x = 0; x < W; x++) {
-              map[y * W + x] += sampleBilinear(delta, ds.W, ds.H, x / (W - 1), v);
-            }
-          }
+          addUpsampled(map, W, H, delta, ds.W, ds.H, f);
         }
         done += counts[i];
       }
@@ -540,7 +587,138 @@
       return (b / 1024 / 1024).toFixed(1) + ' MB';
     }
 
+    /* ---------- user settings, URL parameters, one-call simulation ----------
+       DEFAULTS are the settings the page starts with. PARAMS maps each
+       setting to its URL name and the range of its control; values outside
+       are clamped, garbage is ignored. Settings are what a person adjusts;
+       runParams turns them into the hydraulic/thermal inputs of the solver. */
+    var DEFAULTS = {
+      strength: 1, factor: 1, heightRatio: 0.25,
+      inertia: 0.05, capacity: 4, erode: 0.3, deposit: 0.3,
+      evaporate: 0.015, gravity: 4, radius: 3, maxSteps: 64, minSlope: 0.01,
+      thermalOn: false, talusDeg: 38, thermalIter: 12, thermalStrength: 0.35
+    };
+    var RES_FACTORS = [1, 2, 4, 8];
+    var DROPLETS_PER_CELL = 0.75;
+    /* [setting, url name, min, max, integer] */
+    var PARAMS = [
+      ['strength', 'strength', 0.1, 3, false],
+      ['factor', 'res', 1, 8, true],
+      ['heightRatio', 'height', 0.05, 0.75, false],
+      ['thermalOn', 'thermal', 0, 1, true],
+      ['talusDeg', 'talus', 10, 80, false],
+      ['thermalIter', 'titer', 1, 200, true],
+      ['thermalStrength', 'tstrength', 0.05, 1, false],
+      ['inertia', 'inertia', 0, 1, false],
+      ['gravity', 'gravity', 0.5, 10, false],
+      ['maxSteps', 'lifetime', 16, 256, true],
+      ['evaporate', 'evaporate', 0, 0.2, false],
+      ['capacity', 'capacity', 0.5, 16, false],
+      ['erode', 'erode', 0.05, 1, false],
+      ['deposit', 'deposit', 0.05, 1, false],
+      ['radius', 'radius', 1, 8, true]
+    ];
+
+    function parseSeed(s) {
+      if (s == null || !/^\s*\d{1,10}\s*$/.test(s)) return null;
+      var n = +s;
+      return n <= 4294967295 ? n : null;
+    }
+
+    /* search: a query string or URLSearchParams-like {get(name)}.
+       -> {settings: partial settings, seed: uint32|null,
+           demo: null | true (random shape) | uint32 (shape seed), run: bool} */
+    function parseQuery(search) {
+      var q = typeof search === 'string' ? new URLSearchParams(search) : search;
+      var settings = {};
+      for (var i = 0; i < PARAMS.length; i++) {
+        var spec = PARAMS[i], raw = q.get(spec[1]);
+        if (raw == null || raw.trim() === '') continue;
+        var v = +raw;
+        if (!isFinite(v)) continue;
+        if (spec[4]) v = Math.round(v);
+        v = Math.min(spec[3], Math.max(spec[2], v));
+        if (spec[0] === 'thermalOn') v = v === 1;
+        if (spec[0] === 'factor' && RES_FACTORS.indexOf(v) < 0) continue;
+        settings[spec[0]] = v;
+      }
+      var demoRaw = q.get('demo');
+      var demo = demoRaw == null ? null : (parseSeed(demoRaw) != null ? parseSeed(demoRaw) : true);
+      var runRaw = q.get('run');
+      return {
+        settings: settings,
+        seed: parseSeed(q.get('seed')),
+        demo: demo,
+        run: runRaw != null && runRaw !== '0' && runRaw !== 'false'
+      };
+    }
+
+    /* the inverse: res plus the settings that differ from DEFAULTS, plus seed/demo/run
+       when given. -> 'a=1&b=2' without a leading '?' */
+    function buildQuery(settings, extra) {
+      var parts = [];
+      extra = extra || {};
+      if (extra.demo != null) parts.push('demo=' + extra.demo);
+      for (var i = 0; i < PARAMS.length; i++) {
+        var key = PARAMS[i][0], v = settings[key];
+        /* res is always written: when it is missing, the page picks one from the map size */
+        if (v === undefined || (v === DEFAULTS[key] && key !== 'factor')) continue;
+        if (key === 'thermalOn') v = v ? 1 : 0;
+        else if (!PARAMS[i][4]) v = +(+v).toFixed(4);
+        parts.push(PARAMS[i][1] + '=' + v);
+      }
+      if (extra.seed != null) parts.push('seed=' + extra.seed);
+      if (extra.run) parts.push('run=1');
+      return parts.join('&');
+    }
+
+    /* settings (missing keys take DEFAULTS) + working map size + seed
+       -> {hydraulic, thermal|null}, exactly the inputs the page hands its worker */
+    function runParams(settings, W, H, seed) {
+      var s = Object.assign({}, DEFAULTS, settings);
+      var hydraulic = {
+        droplets: Math.max(1000, Math.round(W * H * DROPLETS_PER_CELL * s.strength)),
+        inertia: s.inertia, capacity: s.capacity, minSlope: s.minSlope,
+        erode: s.erode, deposit: s.deposit, evaporate: s.evaporate,
+        gravity: s.gravity, radius: s.radius, maxSteps: s.maxSteps,
+        seed: seed >>> 0
+      };
+      var thermal = s.thermalOn ? {
+        iterations: s.thermalIter,
+        strength: s.thermalStrength,
+        talus: Math.tan(s.talusDeg * Math.PI / 180) / (s.heightRatio * (Math.max(W, H) - 1))
+      } : null;
+      return { hydraulic: hydraulic, thermal: thermal };
+    }
+
+    /* One call for scripts (Node, a browser console): the page's pipeline
+       without the UI. heights: any numeric array of W*H values, row-major,
+       top row first (not modified). settings as in DEFAULTS, factor applies
+       (stride downsampling). -> {map: Float32Array in [0,1]-ish, W, H, png:
+       Uint8Array 16 bit grayscale PNG, the same bytes as the page's download}
+       or null for a flat map. Same seed + settings + input = same output. */
+    function simulate(heights, W, H, settings, seed) {
+      var s = Object.assign({}, DEFAULTS, settings);
+      var ds = downsample(new Float32Array(heights), W, H, s.factor);
+      var map = new Float32Array(ds.data);
+      if (!normalize01(map)) return null;
+      var rp = runParams(s, ds.W, ds.H, seed);
+      erodeHierarchical(map, ds.W, ds.H, rp.hydraulic);
+      if (rp.thermal) thermalErode(map, ds.W, ds.H, rp.thermal);
+      var mm = minMax(map);
+      return { map: map, W: ds.W, H: ds.H, png: encodePNG16(map, ds.W, ds.H, mm.min, mm.max) };
+    }
+
     return {
+      DEFAULTS: DEFAULTS,
+      PARAMS: PARAMS,
+      RES_FACTORS: RES_FACTORS,
+      DROPLETS_PER_CELL: DROPLETS_PER_CELL,
+      parseSeed: parseSeed,
+      parseQuery: parseQuery,
+      buildQuery: buildQuery,
+      runParams: runParams,
+      simulate: simulate,
       mulberry32: mulberry32,
       demoTerrain: demoTerrain,
       minMax: minMax,
@@ -548,6 +726,8 @@
       downsample: downsample,
       snapshot: snapshot,
       sampleBilinear: sampleBilinear,
+      boxDownsample: boxDownsample,
+      addUpsampled: addUpsampled,
       brushTemplate: brushTemplate,
       hydraulicErode: hydraulicErode,
       erosionStages: erosionStages,
@@ -693,7 +873,7 @@
         or: 'or',
         demoBtn: 'Generate demo terrain (flat plane with a truncated cone)',
         demoNew: 'New demo terrain',
-        demoLabel: 'Demo terrain (truncated cone) · 512 × 512 px',
+        demoLabel: (s) => `Demo terrain (truncated cone, shape ${s}) · 512 × 512 px`,
         loaded: (f) => `${f.name} · ${f.W} × ${f.H} px · ${f.bitDepth} bit`,
         replace: 'Choose a different file',
         secSim: 'Simulation',
@@ -704,6 +884,16 @@
         resNth: (n) => `every ${n}${n === 1 ? 'st' : n === 2 ? 'nd' : n === 3 ? 'rd' : 'th'} pixel`,
         heightRatio: 'Terrain height : width',
         heightRatioHint: 'Vertical scale of the terrain. 0.25 means the full height range equals a quarter of the map width. The value affects the 3D preview and which slopes count as steeper than the talus angle.',
+        seed: 'Seed',
+        seedRandom: 'random',
+        seedHint: 'Empty: a new random seed per run. The same seed with the same settings and the same input gives the same result.',
+        seedBad: 'A whole number from 0 to 4294967295, or empty for random.',
+        seedUsed: (s) => `Seed of this run: ${s}.`,
+        seedKeep: 'Keep this seed',
+        runLink: 'Link to this run',
+        copyLink: 'Copy link',
+        copied: 'Copied',
+        runLinkFile: 'The link carries the settings and the seed, not your file. Load the same file again and the run repeats exactly.',
         advanced: 'Advanced parameters',
         grpFlow: 'Droplet movement',
         grpSed: 'Sediment transport',
@@ -748,7 +938,9 @@
         help3h: 'Scales.',
         help3: 'The simulation first carves broad valleys on downsampled copies of the map. Then it carves fine gullies at full resolution. The terrain gets coarse and fine valleys this way. The "Erosion strength" slider sets the number of droplets across all scales.',
         help4h: 'Export.',
-        help4: 'The result is a 16 bit grayscale PNG with 65536 height levels. The PNG works in the Heightmap to STL tool, Gaea, World Machine, Blender or a game engine.'
+        help4: 'The result is a 16 bit grayscale PNG with 65536 height levels. The PNG works in the Heightmap to STL tool, Gaea, World Machine, Blender or a game engine.',
+        help5h: 'Seed and links.',
+        help5: 'Each run draws its droplets from a seed. With the same seed, the same settings and the same input, a run gives the same heightmap again. After a run the page shows a link with the settings and the seed. For the demo terrain the link repeats the whole run. For your own file, load the file again after opening the link.'
       },
       de: {
         title: 'Terrainerosionssimulator',
@@ -758,7 +950,7 @@
         or: 'oder',
         demoBtn: 'Demo-Terrain erzeugen (flache Ebene mit Kegelstumpf)',
         demoNew: 'Neues Demo-Terrain',
-        demoLabel: 'Demo-Terrain (Kegelstumpf) · 512 × 512 px',
+        demoLabel: (s) => `Demo-Terrain (Kegelstumpf, Form ${s}) · 512 × 512 px`,
         loaded: (f) => `${f.name} · ${f.W} × ${f.H} px · ${f.bitDepth} bit`,
         replace: 'Andere Datei wählen',
         secSim: 'Simulation',
@@ -769,6 +961,16 @@
         resNth: (n) => `jeder ${n}. Pixel`,
         heightRatio: 'Geländehöhe : Breite',
         heightRatioHint: 'Vertikaler Maßstab des Geländes. 0,25 heißt: Der gesamte Höhenbereich ist ein Viertel der Kartenbreite. Der Wert wirkt auf die 3D-Vorschau und darauf, welche Hänge als steiler als der Schüttwinkel gelten.',
+        seed: 'Seed',
+        seedRandom: 'zufällig',
+        seedHint: 'Leer: ein neuer zufälliger Seed pro Lauf. Derselbe Seed mit denselben Einstellungen und derselben Eingabe ergibt dasselbe Ergebnis.',
+        seedBad: 'Eine ganze Zahl von 0 bis 4294967295, oder leer für zufällig.',
+        seedUsed: (s) => `Seed dieses Laufs: ${s}.`,
+        seedKeep: 'Seed behalten',
+        runLink: 'Link zu diesem Lauf',
+        copyLink: 'Link kopieren',
+        copied: 'Kopiert',
+        runLinkFile: 'Der Link enthält Einstellungen und Seed, nicht deine Datei. Lädst du dieselbe Datei erneut, wiederholt sich der Lauf exakt.',
         advanced: 'Erweiterte Parameter',
         grpFlow: 'Tropfenbewegung',
         grpSed: 'Sedimenttransport',
@@ -813,7 +1015,9 @@
         help3h: 'Maßstäbe.',
         help3: 'Die Simulation gräbt zuerst breite Täler auf verkleinerten Kopien der Karte. Danach gräbt sie feine Rinnen in voller Auflösung. So bekommt das Gelände grobe und feine Täler. Der Regler "Erosionsstärke" setzt die Tropfenanzahl über alle Maßstäbe.',
         help4h: 'Export.',
-        help4: 'Das Ergebnis ist ein 16-bit-Graustufen-PNG mit 65536 Höhenstufen. Das PNG passt für das Heightmap-zu-STL-Tool, Gaea, World Machine, Blender oder eine Game-Engine.'
+        help4: 'Das Ergebnis ist ein 16-bit-Graustufen-PNG mit 65536 Höhenstufen. Das PNG passt für das Heightmap-zu-STL-Tool, Gaea, World Machine, Blender oder eine Game-Engine.',
+        help5h: 'Seed und Links.',
+        help5: 'Jeder Lauf zieht seine Tropfen aus einem Seed. Mit demselben Seed, denselben Einstellungen und derselben Eingabe ergibt ein Lauf wieder dieselbe Heightmap. Nach einem Lauf zeigt die Seite einen Link mit Einstellungen und Seed. Beim Demo-Terrain wiederholt der Link den ganzen Lauf. Bei einer eigenen Datei lädst du die Datei nach dem Öffnen des Links erneut.'
       }
     };
     const NUM_FMT = {
@@ -966,10 +1170,14 @@
     }
 
     /* ---------- main app ---------- */
-    const RES_FACTORS = [1, 2, 4, 8];
-    const DROPLETS_PER_CELL = 0.75;
+    const RES_FACTORS = ERO.RES_FACTORS;
     const WARN_CELLS = 1600000;      /* ~1265², noticeably slow */
     const MAX_CELLS = 4800000;       /* hard limit */
+
+    /* URL parameters (ERO.PARAMS lists them): read once at load. A file
+       cannot come through the URL, so ?run=1 only acts together with ?demo. */
+    const INITIAL_Q = ERO.parseQuery(location.search);
+    const randomSeed = () => (Math.random() * 4294967296) >>> 0;
 
     function App() {
       const [lang, setLang] = useState(INITIAL_LANG);
@@ -987,16 +1195,15 @@
       const [src, setSrc] = useState(null);   // {data, W, H, bitDepth, name, demo}
       const [loadErr, setLoadErr] = useState(null);   // {code:'format', fmt} | {code:'decode'}
       const [drag, setDrag] = useState(false);
-      const [p, setP] = useState({
-        strength: 1, factor: 1, heightRatio: 0.25,
-        inertia: 0.05, capacity: 4, erode: 0.3, deposit: 0.3,
-        evaporate: 0.015, gravity: 4, radius: 3, maxSteps: 64, minSlope: 0.01,
-        thermalOn: false, talusDeg: 38, thermalIter: 12, thermalStrength: 0.35
-      });
+      const [p, setP] = useState(() => ({ ...ERO.DEFAULTS, ...INITIAL_Q.settings }));
+      const urlRes = useRef('factor' in INITIAL_Q.settings);
+      const pendingRun = useRef(INITIAL_Q.run && INITIAL_Q.demo != null);
       const [job, setJob] = useState({ phase: 'idle' }); // idle | running | done | error
       const [view, setView] = useState('before');
       const [live, setLive] = useState(null);            // {data, W, H} worker snapshots
-      const [result, setResult] = useState(null);        // {data, W, H, blobUrl, size}
+      const [result, setResult] = useState(null);        // {data, W, H, blobUrl, size, seed}
+      const [seedText, setSeedText] = useState(INITIAL_Q.seed == null ? '' : String(INITIAL_Q.seed));
+      const [copied, setCopied] = useState(false);
       const fileInput = useRef(null);
 
       const resetRun = (r) => {
@@ -1018,6 +1225,11 @@
         setLoadErr(null);
         setSrc(next);
         setP(prev => {
+          /* a ?res= from the URL wins once, for the first map, if it leaves at least 16 px */
+          if (urlRes.current) {
+            urlRes.current = false;
+            if (Math.ceil(Math.min(next.W, next.H) / prev.factor) >= 16) return prev;
+          }
           const f = RES_FACTORS.find(x => Math.max(next.W, next.H) / x <= 1024) || 8;
           return { ...prev, factor: f };
         });
@@ -1032,10 +1244,15 @@
         });
       }
 
-      function loadDemo() {
+      function loadDemo(shape) {
         const n = 512;
-        applySource({ data: ERO.demoTerrain(n, (Math.random() * 4294967296) >>> 0), W: n, H: n, bitDepth: 16, name: null, demo: true });
+        const s = shape == null ? randomSeed() : shape;
+        applySource({ data: ERO.demoTerrain(n, s), W: n, H: n, bitDepth: 16, name: null, demo: true, demoSeed: s });
       }
+
+      useEffect(() => {
+        if (INITIAL_Q.demo != null) loadDemo(INITIAL_Q.demo === true ? null : INITIAL_Q.demo);
+      }, []);
 
       /* normalized working map at the chosen resolution */
       const work = useMemo(() => {
@@ -1047,7 +1264,7 @@
       }, [src, p.factor]);
 
       const cells = work && !work.flat ? work.W * work.H : 0;
-      const droplets = Math.max(1000, Math.round(cells * DROPLETS_PER_CELL * p.strength));
+      const droplets = Math.max(1000, Math.round(cells * ERO.DROPLETS_PER_CELL * p.strength));
 
       const problems = useMemo(() => {
         if (!work) return [];
@@ -1059,34 +1276,32 @@
       }, [work, cells]);
 
       const canRun = work && !work.flat && cells <= MAX_CELLS && job.phase !== 'running';
+      const seedFixed = ERO.parseSeed(seedText);
+      const seedBad = seedText.trim() !== '' && seedFixed == null;
+
+      /* ?demo=..&run=1: start once the demo map is ready */
+      useEffect(() => {
+        if (pendingRun.current && canRun) { pendingRun.current = false; run(); }
+      }, [work]);
 
       function run() {
         if (!canRun) return;
         if (result && result.blobUrl) URL.revokeObjectURL(result.blobUrl);
-        const hp = {
-          droplets: droplets,
-          inertia: p.inertia, capacity: p.capacity, minSlope: p.minSlope,
-          erode: p.erode, deposit: p.deposit, evaporate: p.evaporate,
-          gravity: p.gravity, radius: p.radius, maxSteps: p.maxSteps,
-          seed: (Math.random() * 4294967296) >>> 0
-        };
-        const tp = p.thermalOn ? {
-          iterations: p.thermalIter,
-          strength: p.thermalStrength,
-          talus: Math.tan(p.talusDeg * Math.PI / 180) / (p.heightRatio * (Math.max(work.W, work.H) - 1))
-        } : null;
+        const seed = seedFixed == null ? randomSeed() : seedFixed;
+        const rp = ERO.runParams(p, work.W, work.H, seed);
+        setCopied(false);
         setResult(null);
         setLive(null);
         setView('after');
         setJob({ phase: 'running', frac: 0 });
-        EROApp.run(work.data, work.W, work.H, hp, tp, {
+        EROApp.run(work.data, work.W, work.H, rp.hydraulic, rp.thermal, {
           onProgress: (f) => setJob(j => (j.phase === 'running' ? { phase: 'running', frac: f } : j)),
           onPreview: (m) => setLive({ data: m.data, W: m.W, H: m.H })
         }).then(m => {
           const mm = ERO.minMax(m.map);
           const png = ERO.encodePNG16(m.map, m.W, m.H, mm.min, mm.max);
           const blob = new Blob([png], { type: 'image/png' });
-          setResult({ data: m.map, W: m.W, H: m.H, blob: blob, blobUrl: URL.createObjectURL(blob), size: blob.size });
+          setResult({ data: m.map, W: m.W, H: m.H, blob: blob, blobUrl: URL.createObjectURL(blob), size: blob.size, seed: seed, settings: { ...p } });
           setLive(null);
           setJob({ phase: 'done' });
         }).catch(e => {
@@ -1103,7 +1318,12 @@
 
       const afterGrid = result || live;
       const shownGrid = view === 'after' && afterGrid ? afterGrid : (work && !work.flat ? work : null);
-      const fname = src && src.name ? 'eroded_' + src.name.replace(/\.(png|jpe?g)$/i, '') + '.png' : 'eroded_terrain.png';
+      const fname = (src && src.name ? 'eroded_' + src.name.replace(/\.(png|jpe?g)$/i, '') : 'eroded_terrain')
+        + (result ? '_s' + result.seed : '') + '.png';
+      /* link that repeats the finished run: settings, seed and, for the demo, its shape */
+      const runLink = result && src ? location.origin + location.pathname + '?'
+        + ERO.buildQuery(result.settings || p, { demo: src.demo ? src.demoSeed : null, seed: result.seed })
+        + (lang !== 'en' ? '&lang=' + lang : '') : null;
 
       return html`
         <div className="container" style=${{ paddingBottom: '2rem' }}>
@@ -1123,15 +1343,15 @@
               </div>
               <p className="ero-sub" style=${{ textAlign: 'center', margin: '.6rem 0' }}>${T.or}</p>
               <div style=${{ display: 'flex', justifyContent: 'center' }}>
-                <button className="tool-btn" onClick=${loadDemo}>${T.demoBtn}</button>
+                <button className="tool-btn" onClick=${() => loadDemo()}>${T.demoBtn}</button>
               </div>
             </div>`
           ) : (
             html`<div className="ero-stats" style=${{ alignItems: 'center', gap: '.5rem .9rem' }}>
-              <span><b>${src.demo ? T.demoLabel : T.loaded(src)}</b></span>
+              <span><b>${src.demo ? T.demoLabel(src.demoSeed) : T.loaded(src)}</b></span>
               <button type="button" className="tool-btn tool-btn-sm" onClick=${() => fileInput.current.click()}>
                 ${ToolIcons.el("upload")}${T.replace}</button>
-              <button type="button" className="tool-btn tool-btn-sm" onClick=${loadDemo}>
+              <button type="button" className="tool-btn tool-btn-sm" onClick=${() => loadDemo()}>
                 ${ToolIcons.el("reset")}${T.demoNew}</button>
             </div>`
           )}
@@ -1166,6 +1386,12 @@
               <label title=${T.heightRatioHint}>${T.heightRatio}: <span className="ero-slider-val">${dec2(p.heightRatio)}</span>
                 <input type="range" min="0.05" max="0.75" step="0.05" value=${p.heightRatio}
                        onChange=${e => set({ heightRatio: +e.target.value })} />
+              </label>
+              <label>${T.seed}
+                <input className="tool-input" type="text" inputMode="numeric" placeholder=${T.seedRandom}
+                       value=${seedText} aria-invalid=${seedBad ? 'true' : undefined}
+                       onChange=${e => setSeedText(e.target.value)} />
+                <span className="ero-sub">${seedBad ? T.seedBad : T.seedHint}</span>
               </label>
             </div>
             </div>
@@ -1294,6 +1520,18 @@
                        () => { location.href = dest; }
                      );
                    }}>${T.toStl}</a>
+                <p className="ero-sub" style=${{ marginTop: '.6rem', marginBottom: '.3rem' }}>
+                  ${T.seedUsed(result.seed)}${' '}
+                  ${seedFixed !== result.seed && html`<button type="button" className="tool-linkbtn"
+                     onClick=${() => setSeedText(String(result.seed))}>${T.seedKeep}</button>`}
+                </p>
+                <div className="ero-stats" style=${{ alignItems: 'center', gap: '.5rem .9rem', marginBottom: '.3rem' }}>
+                  <a href=${runLink} id="ero-run-link">${T.runLink}</a>
+                  <button type="button" className="tool-btn tool-btn-sm"
+                          onClick=${() => navigator.clipboard.writeText(runLink).then(() => setCopied(true), () => {})}>
+                    ${ToolIcons.el(copied ? "check" : "copy")}${copied ? T.copied : T.copyLink}</button>
+                </div>
+                ${!src.demo && html`<p className="ero-sub" style=${{ margin: '0 0 .3rem' }}>${T.runLinkFile}</p>`}
                 <p className="ero-sub" style=${{ marginTop: '.4rem' }}>${T.doneNote}</p>
               </div>`
             )}
@@ -1308,6 +1546,7 @@
               <p><b>${T.help2h}</b> ${T.help2}</p>
               <p><b>${T.help3h}</b> ${T.help3}</p>
               <p><b>${T.help4h}</b> ${T.help4}</p>
+              <p><b>${T.help5h}</b> ${T.help5}</p>
             </div>
           </details>
         </div>
