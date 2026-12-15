@@ -7,11 +7,14 @@
       ?seed=<n>   0..4294967295; same seed + settings + input = same result
       ?strength= ?res= ?height= ?thermal=1 ?talus= ?titer= ?tstrength=
       ?inertia= ?gravity= ?lifetime= ?evaporate= ?capacity= ?erode= ?deposit= ?radius=
-    A finished run shows its own link (#ero-run-link) with settings and seed.
+      ?depth=input|8|16  ?scale=input|full   (export; default: as the input)
+    A finished run puts its link (settings and seed) into the data-link attribute
+    of the button #ero-run-link.
   - Without the UI: the erocore block below is dependency-free; in the page it is
     window.ERO, saved as a .cjs file it is module.exports. ERO.simulate(heights, W, H,
-    settings, seed) -> {map, W, H, png} runs the page's pipeline; png holds the bytes
-    of the 16 bit PNG the page would download.
+    settings, seed, unit) -> {heights, map, W, H, png, export} runs the page's
+    pipeline; png holds the bytes of the PNG the page would download, by default on
+    the input's height scale (unit: 16 bit levels per input unit, default 1).
 -->
 <html lang="en" data-theme="dark" data-theme-live data-section="miscellaneous" data-lang-default="en">
 <head>
@@ -472,19 +475,23 @@
       return ((b << 16) | a) >>> 0;
     }
 
-    /* ---------- 16 bit grayscale PNG encoder ----------
-       zlib stream with stored (uncompressed) deflate blocks; no pako needed. */
-    function encodePNG16(data, W, H, lo, hi) {
-      var stride = 1 + W * 2;
+    /* ---------- grayscale PNG encoder, 8 or 16 bit ----------
+       zlib stream with stored (uncompressed) deflate blocks; no pako needed.
+       lo maps to 0, hi to the top level. encodePNG16 below must stay byte for
+       byte equal to its copy in regensburg-sun.html (sun-heightmap.test.mjs). */
+    function encodePNGGray(data, W, H, lo, hi, depth) {
+      var top = depth === 8 ? 255 : 65535, bpp = depth === 8 ? 1 : 2;
+      var stride = 1 + W * bpp;
       var raw = new Uint8Array(H * stride);
-      var scale = hi > lo ? 65535 / (hi - lo) : 0;
+      var scale = hi > lo ? top / (hi - lo) : 0;
       var p = 0;
       for (var y = 0; y < H; y++) {
         raw[p++] = 0;                       /* filter: none */
         for (var x = 0; x < W; x++) {
           var v = Math.round((data[y * W + x] - lo) * scale);
-          if (v < 0) v = 0; else if (v > 65535) v = 65535;
-          raw[p++] = v >>> 8; raw[p++] = v & 255;
+          if (v < 0) v = 0; else if (v > top) v = top;
+          if (bpp === 2) raw[p++] = v >>> 8;
+          raw[p++] = v & 255;
         }
       }
       var nBlocks = Math.ceil(raw.length / 65535);
@@ -515,7 +522,7 @@
       var ihdr = new Uint8Array(13);
       var dv = new DataView(ihdr.buffer);
       dv.setUint32(0, W); dv.setUint32(4, H);
-      ihdr[8] = 16;                         /* bit depth */
+      ihdr[8] = depth === 8 ? 8 : 16;       /* bit depth */
       ihdr[9] = 0;                          /* color type: grayscale */
       var parts = [
         new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
@@ -527,6 +534,10 @@
       var o = 0;
       parts.forEach(function (q) { out.set(q, o); o += q.length; });
       return out;
+    }
+
+    function encodePNG16(data, W, H, lo, hi) {
+      return encodePNGGray(data, W, H, lo, hi, 16);
     }
 
     /* ---------- image decoding helpers (same shapes as heightmap-to-stl) ---------- */
@@ -596,11 +607,12 @@
       strength: 1, factor: 1, heightRatio: 0.25,
       inertia: 0.05, capacity: 4, erode: 0.3, deposit: 0.3,
       evaporate: 0.015, gravity: 4, radius: 3, maxSteps: 64, minSlope: 0.01,
-      thermalOn: false, talusDeg: 38, thermalIter: 12, thermalStrength: 0.35
+      thermalOn: false, talusDeg: 38, thermalIter: 12, thermalStrength: 0.35,
+      outDepth: 'input', outScale: 'input'
     };
     var RES_FACTORS = [1, 2, 4, 8];
     var DROPLETS_PER_CELL = 0.75;
-    /* [setting, url name, min, max, integer] */
+    /* [setting, url name, min, max, integer], or [setting, url name, [allowed strings]] */
     var PARAMS = [
       ['strength', 'strength', 0.1, 3, false],
       ['factor', 'res', 1, 8, true],
@@ -616,7 +628,9 @@
       ['capacity', 'capacity', 0.5, 16, false],
       ['erode', 'erode', 0.05, 1, false],
       ['deposit', 'deposit', 0.05, 1, false],
-      ['radius', 'radius', 1, 8, true]
+      ['radius', 'radius', 1, 8, true],
+      ['outDepth', 'depth', ['input', '8', '16']],
+      ['outScale', 'scale', ['input', 'full']]
     ];
 
     function parseSeed(s) {
@@ -634,6 +648,10 @@
       for (var i = 0; i < PARAMS.length; i++) {
         var spec = PARAMS[i], raw = q.get(spec[1]);
         if (raw == null || raw.trim() === '') continue;
+        if (Array.isArray(spec[2])) {
+          if (spec[2].indexOf(raw.trim()) >= 0) settings[spec[0]] = raw.trim();
+          continue;
+        }
         var v = +raw;
         if (!isFinite(v)) continue;
         if (spec[4]) v = Math.round(v);
@@ -664,7 +682,7 @@
         /* res is always written: when it is missing, the page picks one from the map size */
         if (v === undefined || (v === DEFAULTS[key] && key !== 'factor')) continue;
         if (key === 'thermalOn') v = v ? 1 : 0;
-        else if (!PARAMS[i][4]) v = +(+v).toFixed(4);
+        else if (!Array.isArray(PARAMS[i][2]) && !PARAMS[i][4]) v = +(+v).toFixed(4);
         parts.push(PARAMS[i][1] + '=' + v);
       }
       if (extra.seed != null) parts.push('seed=' + extra.seed);
@@ -691,22 +709,75 @@
       return { hydraulic: hydraulic, thermal: thermal };
     }
 
+    /* The simulation works on a copy normalized to [0,1]; the export goes
+       back to the height scale of the input. range: what normalize01 returned
+       for the working map (input units); unit: output levels per input unit
+       (for 16 bit output: 1 for a 16 bit PNG, 257 for 8 bit, 65535 for 0..1
+       floats; divided by 257 for 8 bit output). result: minMax of the eroded
+       working map, in [0,1] terms. top: 65535, or 255 for 8 bit output.
+       -> {lo, hi, mode, shift} for encodePNGGray (levels below are of the output depth):
+         'exact': h maps to (range.min + h * span) * unit, so untouched cells
+                  keep their input level and the scale does not stretch when
+                  erosion lowers the highest peak;
+         'shift': the result left 0..65535 (a full-range input eroded below 0,
+                  say), so everything moves by `shift` levels, scale unchanged,
+                  instead of clipping the low ground flat;
+         'scale': the result spans more than 65535 levels at the input scale,
+                  so it is fitted to the full range (the old behaviour). */
+    function exportRange(range, unit, result, top) {
+      top = top || 65535;
+      var span = range.max - range.min, k = span * unit;
+      var base = range.min * unit;
+      var lmin = base + result.min * k, lmax = base + result.max * k;
+      if (lmax - lmin > top + 0.5) return { lo: result.min, hi: result.max, mode: 'scale', shift: 0 };
+      var shift = 0;
+      if (lmin < -0.5) shift = Math.ceil(-lmin);
+      else if (lmax > top + 0.5) shift = -Math.ceil(lmax - top);
+      var lo = -(base + shift) / k;
+      return { lo: lo, hi: lo + top / k, mode: shift ? 'shift' : 'exact', shift: shift };
+    }
+
+    /* The whole export step. map: eroded working map in [0,1] terms, range:
+       normalize01's result, inUnit: 16 bit levels per input unit (see
+       exportRange), inDepth: 8 or 16, the input's own depth. settings.outDepth
+       'input' | '8' | '16', settings.outScale 'input' (exportRange) | 'full'
+       (stretch the result over the whole range).
+       -> {png, export: {lo, hi, mode: exact|shift|scale|full, shift, depth}} */
+    function exportHeightmap(map, W, H, range, inUnit, inDepth, settings) {
+      var s = Object.assign({}, DEFAULTS, settings);
+      var depth = s.outDepth === 'input' ? (inDepth === 8 ? 8 : 16) : +s.outDepth;
+      var mm = minMax(map);
+      var er = s.outScale === 'full'
+        ? { lo: mm.min, hi: mm.max, mode: 'full', shift: 0 }
+        : exportRange(range, depth === 8 ? inUnit / 257 : inUnit, mm, depth === 8 ? 255 : 65535);
+      er.depth = depth;
+      return { png: encodePNGGray(map, W, H, er.lo, er.hi, depth), export: er };
+    }
+
     /* One call for scripts (Node, a browser console): the page's pipeline
        without the UI. heights: any numeric array of W*H values, row-major,
        top row first (not modified). settings as in DEFAULTS, factor applies
-       (stride downsampling). -> {map: Float32Array in [0,1]-ish, W, H, png:
-       Uint8Array 16 bit grayscale PNG, the same bytes as the page's download}
-       or null for a flat map. Same seed + settings + input = same output. */
-    function simulate(heights, W, H, settings, seed) {
+       (stride downsampling), outDepth/outScale choose the export. unit: 16 bit
+       levels per input unit, default 1 (heights already in 16 bit levels);
+       257 marks an 8 bit input, which outDepth 'input' then keeps.
+       -> {heights: Float32Array in input units, map: the same in [0,1] of the
+       input range, W, H, png: Uint8Array grayscale PNG, the same bytes as the
+       page's download, export: what exportHeightmap decided} or null for a
+       flat map. Same seed + settings + input = same output. */
+    function simulate(heights, W, H, settings, seed, unit) {
       var s = Object.assign({}, DEFAULTS, settings);
       var ds = downsample(new Float32Array(heights), W, H, s.factor);
       var map = new Float32Array(ds.data);
-      if (!normalize01(map)) return null;
+      var range = normalize01(map);
+      if (!range) return null;
       var rp = runParams(s, ds.W, ds.H, seed);
       erodeHierarchical(map, ds.W, ds.H, rp.hydraulic);
       if (rp.thermal) thermalErode(map, ds.W, ds.H, rp.thermal);
-      var mm = minMax(map);
-      return { map: map, W: ds.W, H: ds.H, png: encodePNG16(map, ds.W, ds.H, mm.min, mm.max) };
+      var span = range.max - range.min, out = new Float32Array(map.length);
+      for (var i = 0; i < map.length; i++) out[i] = range.min + map[i] * span;
+      unit = unit || 1;
+      var ex = exportHeightmap(map, ds.W, ds.H, range, unit, unit === 257 ? 8 : 16, s);
+      return { heights: out, map: map, W: ds.W, H: ds.H, export: ex.export, png: ex.png };
     }
 
     return {
@@ -719,6 +790,9 @@
       buildQuery: buildQuery,
       runParams: runParams,
       simulate: simulate,
+      exportRange: exportRange,
+      exportHeightmap: exportHeightmap,
+      encodePNGGray: encodePNGGray,
       mulberry32: mulberry32,
       demoTerrain: demoTerrain,
       minMax: minMax,
@@ -890,13 +964,21 @@
         seedBad: 'A whole number from 0 to 4294967295, or empty for random.',
         seedUsed: (s) => `Seed of this run: ${s}.`,
         seedKeep: 'Keep this seed',
-        runLink: 'Link to this run',
-        copyLink: 'Copy link',
+        copyLink: 'Copy link to this run',
         copied: 'Copied',
+        exportShift: (s, n) => `The result left the range of the output format at the height scale of the input. The export ${s > 0 ? 'raises' : 'lowers'} the whole map by ${n} levels so nothing gets clipped. The height scale stays the same, but untouched spots no longer keep their exact level.`,
+        exportScale: 'The result spans more than the range of the output format at the height scale of the input. The export fits it to the full range, so heights no longer match the input. This happens with heightmaps that already use the full range. Leave some room above and below in the source file to keep the exact scale.',
         runLinkFile: 'The link carries the settings and the seed, not your file. Load the same file again and the run repeats exactly.',
         advanced: 'Advanced parameters',
         grpFlow: 'Droplet movement',
         grpSed: 'Sediment transport',
+        grpExport: 'Export',
+        outDepth: 'Bit depth',
+        outDepthInput: 'as input',
+        outScale: 'Height scale',
+        outScaleInput: 'as input',
+        outScaleFull: 'stretch to full range',
+        exportHint: '"As input" keeps the bit depth and the height levels of your file, so an eroded tile fits its neighbours. The demo terrain counts as 16 bit. 8 bit has only 256 levels, which can turn fine gullies into terraces. "Stretch to full range" spreads the result over all levels: the most precision, but the heights no longer match the input.',
         inertia: 'Inertia',
         capacity: 'Sediment capacity',
         erode: 'Erosion rate',
@@ -920,9 +1002,9 @@
         preview: '3D preview',
         previewHint: 'Drag to orbit, scroll to zoom. The preview updates live while the simulation runs.',
         previewNoWebGL: '3D preview is not available because WebGL is disabled. Simulation and PNG export still work.',
-        download: (size) => `Download heightmap PNG (16 bit, ${size})`,
+        download: (depth, size) => `Download heightmap PNG (${depth} bit, ${size})`,
         toStl: 'Open Heightmap to STL',
-        doneNote: 'The exported PNG has the working resolution, which can be smaller than the input. It uses the full 16 bit range and keeps the orientation of the input. "Open Heightmap to STL" opens the STL tool with the eroded terrain already loaded, for 3D printing.',
+        doneNote: 'The exported PNG has the working resolution, which can be smaller than the input. By default it keeps the bit depth, the height scale and the orientation of the input: a spot the erosion did not touch has the same height level as before, so the tile still fits next to its uneroded neighbours. A note appears when the erosion digs below the lowest or builds above the highest level and the export has to shift the map. Bit depth and height scale can be changed under "Advanced parameters". "Open Heightmap to STL" opens the STL tool with the eroded terrain already loaded, for 3D printing.',
         errFlat: 'This image is completely flat: all pixels have the same value. There is nothing to erode.',
         errHuge: 'Too many cells for the simulation. Choose a coarser working resolution.',
         warnSlow: 'That is a lot of cells. The simulation may take a while. A coarser working resolution is much faster.',
@@ -938,9 +1020,9 @@
         help3h: 'Scales.',
         help3: 'The simulation first carves broad valleys on downsampled copies of the map. Then it carves fine gullies at full resolution. The terrain gets coarse and fine valleys this way. The "Erosion strength" slider sets the number of droplets across all scales.',
         help4h: 'Export.',
-        help4: 'The result is a 16 bit grayscale PNG with 65536 height levels. The PNG works in the Heightmap to STL tool, Gaea, World Machine, Blender or a game engine.',
+        help4: 'The result is a grayscale PNG, by default with the bit depth and the height scale of the input. 16 bit gives 65536 height levels. The PNG works in the Heightmap to STL tool, Gaea, World Machine, Blender or a game engine.',
         help5h: 'Seed and links.',
-        help5: 'Each run draws its droplets from a seed. With the same seed, the same settings and the same input, a run gives the same heightmap again. After a run the page shows a link with the settings and the seed. For the demo terrain the link repeats the whole run. For your own file, load the file again after opening the link.'
+        help5: 'Each run draws its droplets from a seed. With the same seed, the same settings and the same input, a run gives the same heightmap again. After a run, a button copies a link with the settings and the seed. For the demo terrain the link repeats the whole run. For your own file, load the file again after opening the link.'
       },
       de: {
         title: 'Terrainerosionssimulator',
@@ -967,13 +1049,21 @@
         seedBad: 'Eine ganze Zahl von 0 bis 4294967295, oder leer für zufällig.',
         seedUsed: (s) => `Seed dieses Laufs: ${s}.`,
         seedKeep: 'Seed behalten',
-        runLink: 'Link zu diesem Lauf',
-        copyLink: 'Link kopieren',
+        copyLink: 'Link zu diesem Lauf kopieren',
         copied: 'Kopiert',
+        exportShift: (s, n) => `Das Ergebnis ist im Höhenmaßstab der Eingabe aus dem Bereich des Ausgabeformats gelaufen. Der Export ${s > 0 ? 'hebt' : 'senkt'} die ganze Karte um ${n} Stufen, damit nichts abgeschnitten wird. Der Höhenmaßstab bleibt gleich, aber unberührte Stellen behalten nicht mehr exakt ihre Stufe.`,
+        exportScale: 'Das Ergebnis umfasst im Höhenmaßstab der Eingabe mehr als den Bereich des Ausgabeformats. Der Export streckt es auf den vollen Bereich, die Höhen passen also nicht mehr zur Eingabe. Das passiert bei Heightmaps, die den vollen Bereich schon ausnutzen. Lass in der Quelldatei oben und unten etwas Luft, dann bleibt der Maßstab exakt.',
         runLinkFile: 'Der Link enthält Einstellungen und Seed, nicht deine Datei. Lädst du dieselbe Datei erneut, wiederholt sich der Lauf exakt.',
         advanced: 'Erweiterte Parameter',
         grpFlow: 'Tropfenbewegung',
         grpSed: 'Sedimenttransport',
+        grpExport: 'Export',
+        outDepth: 'Bittiefe',
+        outDepthInput: 'wie Eingabe',
+        outScale: 'Höhenmaßstab',
+        outScaleInput: 'wie Eingabe',
+        outScaleFull: 'auf vollen Bereich strecken',
+        exportHint: '"Wie Eingabe" behält Bittiefe und Höhenstufen deiner Datei, eine erodierte Kachel passt also zu ihren Nachbarn. Das Demo-Terrain gilt als 16 bit. 8 bit hat nur 256 Stufen, feine Rinnen können dabei zu Terrassen werden. "Auf vollen Bereich strecken" verteilt das Ergebnis über alle Stufen: die meiste Genauigkeit, aber die Höhen passen nicht mehr zur Eingabe.',
         inertia: 'Trägheit',
         capacity: 'Sedimentkapazität',
         erode: 'Erosionsrate',
@@ -997,9 +1087,9 @@
         preview: '3D-Vorschau',
         previewHint: 'Ziehen zum Drehen, Scrollen zum Zoomen. Die Vorschau aktualisiert sich live, während die Simulation läuft.',
         previewNoWebGL: 'Die 3D-Vorschau ist nicht verfügbar, weil WebGL deaktiviert ist. Simulation und PNG-Export funktionieren trotzdem.',
-        download: (size) => `Heightmap-PNG herunterladen (16 bit, ${size})`,
+        download: (depth, size) => `Heightmap-PNG herunterladen (${depth} bit, ${size})`,
         toStl: 'Heightmap zu STL öffnen',
-        doneNote: 'Das exportierte PNG hat die Arbeitsauflösung, die kleiner als die Eingabe sein kann. Es nutzt den vollen 16-bit-Bereich und behält die Orientierung der Eingabe. "Heightmap zu STL öffnen" öffnet das STL-Tool mit dem erodierten Gelände, für den 3D-Druck.',
+        doneNote: 'Das exportierte PNG hat die Arbeitsauflösung, die kleiner als die Eingabe sein kann. Standardmäßig behält es Bittiefe, Höhenmaßstab und Orientierung der Eingabe: Eine Stelle, die die Erosion nicht berührt hat, hat dieselbe Höhenstufe wie vorher. Die Kachel passt also weiter neben ihre unerodierten Nachbarn. Gräbt die Erosion unter die tiefste oder baut über die höchste Stufe hinaus, muss der Export die Karte verschieben; dann erscheint ein Hinweis. Bittiefe und Höhenmaßstab lassen sich unter "Erweiterte Parameter" ändern. "Heightmap zu STL öffnen" öffnet das STL-Tool mit dem erodierten Gelände, für den 3D-Druck.',
         errFlat: 'Dieses Bild ist komplett flach: Alle Pixel haben denselben Wert. Es gibt nichts zu erodieren.',
         errHuge: 'Zu viele Zellen für die Simulation. Wähle eine gröbere Arbeitsauflösung.',
         warnSlow: 'Das sind sehr viele Zellen. Die Simulation kann dauern. Eine gröbere Arbeitsauflösung ist deutlich schneller.',
@@ -1015,9 +1105,9 @@
         help3h: 'Maßstäbe.',
         help3: 'Die Simulation gräbt zuerst breite Täler auf verkleinerten Kopien der Karte. Danach gräbt sie feine Rinnen in voller Auflösung. So bekommt das Gelände grobe und feine Täler. Der Regler "Erosionsstärke" setzt die Tropfenanzahl über alle Maßstäbe.',
         help4h: 'Export.',
-        help4: 'Das Ergebnis ist ein 16-bit-Graustufen-PNG mit 65536 Höhenstufen. Das PNG passt für das Heightmap-zu-STL-Tool, Gaea, World Machine, Blender oder eine Game-Engine.',
+        help4: 'Das Ergebnis ist ein Graustufen-PNG, standardmäßig mit Bittiefe und Höhenmaßstab der Eingabe. 16 bit ergibt 65536 Höhenstufen. Das PNG passt für das Heightmap-zu-STL-Tool, Gaea, World Machine, Blender oder eine Game-Engine.',
         help5h: 'Seed und Links.',
-        help5: 'Jeder Lauf zieht seine Tropfen aus einem Seed. Mit demselben Seed, denselben Einstellungen und derselben Eingabe ergibt ein Lauf wieder dieselbe Heightmap. Nach einem Lauf zeigt die Seite einen Link mit Einstellungen und Seed. Beim Demo-Terrain wiederholt der Link den ganzen Lauf. Bei einer eigenen Datei lädst du die Datei nach dem Öffnen des Links erneut.'
+        help5: 'Jeder Lauf zieht seine Tropfen aus einem Seed. Mit demselben Seed, denselben Einstellungen und derselben Eingabe ergibt ein Lauf wieder dieselbe Heightmap. Nach einem Lauf kopiert ein Knopf einen Link mit Einstellungen und Seed. Beim Demo-Terrain wiederholt der Link den ganzen Lauf. Bei einer eigenen Datei lädst du die Datei nach dem Öffnen des Links erneut.'
       }
     };
     const NUM_FMT = {
@@ -1259,8 +1349,9 @@
         if (!src) return null;
         const ds = ERO.downsample(src.data, src.W, src.H, p.factor);
         const data = new Float32Array(ds.data);
-        if (!ERO.normalize01(data)) return { flat: true };
-        return { data, W: ds.W, H: ds.H };
+        const range = ERO.normalize01(data);
+        if (!range) return { flat: true };
+        return { data, W: ds.W, H: ds.H, range };
       }, [src, p.factor]);
 
       const cells = work && !work.flat ? work.W * work.H : 0;
@@ -1298,16 +1389,33 @@
           onProgress: (f) => setJob(j => (j.phase === 'running' ? { phase: 'running', frac: f } : j)),
           onPreview: (m) => setLive({ data: m.data, W: m.W, H: m.H })
         }).then(m => {
-          const mm = ERO.minMax(m.map);
-          const png = ERO.encodePNG16(m.map, m.W, m.H, mm.min, mm.max);
-          const blob = new Blob([png], { type: 'image/png' });
-          setResult({ data: m.map, W: m.W, H: m.H, blob: blob, blobUrl: URL.createObjectURL(blob), size: blob.size, seed: seed, settings: { ...p } });
+          setResult({ data: m.map, W: m.W, H: m.H, range: work.range, seed: seed, settings: { ...p },
+                      ...exportFile(m.map, m.W, m.H, work.range, p) });
           setLive(null);
           setJob({ phase: 'done' });
         }).catch(e => {
           setJob({ phase: 'error', msg: String((e && e.message) || e) });
         });
       }
+
+      /* PNG for a finished run. Back to the input's height scale by default:
+         a 16 bit file counts 1 level per unit, an 8 bit file 257, the demo's
+         0..1 floats span the 16 bit range. */
+      function exportFile(map, W, H, range, settings) {
+        const ex = ERO.exportHeightmap(map, W, H, range,
+          src.demo ? 65535 : src.bitDepth === 8 ? 257 : 1, src.demo ? 16 : src.bitDepth, settings);
+        const blob = new Blob([ex.png], { type: 'image/png' });
+        return { blob: blob, blobUrl: URL.createObjectURL(blob), size: blob.size, export: ex.export };
+      }
+
+      /* changing the export options after a run re-encodes, no new simulation */
+      useEffect(() => {
+        if (!result || !result.settings) return;
+        if (result.settings.outDepth === p.outDepth && result.settings.outScale === p.outScale) return;
+        URL.revokeObjectURL(result.blobUrl);
+        const settings = { ...result.settings, outDepth: p.outDepth, outScale: p.outScale };
+        setResult({ ...result, settings, ...exportFile(result.data, result.W, result.H, result.range, settings) });
+      }, [p.outDepth, p.outScale]);
 
       function cancel() {
         EROApp.cancel();
@@ -1466,6 +1574,25 @@
                   </label>
                 </div>
               </div>
+              <div className="ctl-group">
+                <p className="ctl-group-h">${T.grpExport}</p>
+                <div className="ero-grid">
+                  <label>${T.outDepth}
+                    <select className="tool-input" value=${p.outDepth} onChange=${e => set({ outDepth: e.target.value })}>
+                      <option value="input">${T.outDepthInput}</option>
+                      <option value="16">16 bit</option>
+                      <option value="8">8 bit</option>
+                    </select>
+                  </label>
+                  <label>${T.outScale}
+                    <select className="tool-input" value=${p.outScale} onChange=${e => set({ outScale: e.target.value })}>
+                      <option value="input">${T.outScaleInput}</option>
+                      <option value="full">${T.outScaleFull}</option>
+                    </select>
+                  </label>
+                </div>
+                <p className="ero-sub" style=${{ margin: '.4rem 0 0' }}>${T.exportHint}</p>
+              </div>
             </details>
             </div>
             </div>
@@ -1507,7 +1634,7 @@
             <!-- download -->
             ${job.phase === 'done' && result && (
               html`<div style=${{ marginTop: '1.2rem' }}>
-                <a href=${result.blobUrl} download=${fname} role="button" className="tool-btn">${T.download(ERO.formatBytes(result.size))}</a>${' '}
+                <a href=${result.blobUrl} download=${fname} role="button" className="tool-btn">${T.download(result.export ? result.export.depth : 16, ERO.formatBytes(result.size))}</a>${' '}
                 <a href=${'/miscellaneous/tools/heightmap-to-stl.html?from=erosion' + (lang === 'de' ? '&lang=de' : '')}
                    role="button" className="tool-btn"
                    onClick=${e => {
@@ -1526,12 +1653,14 @@
                      onClick=${() => setSeedText(String(result.seed))}>${T.seedKeep}</button>`}
                 </p>
                 <div className="ero-stats" style=${{ alignItems: 'center', gap: '.5rem .9rem', marginBottom: '.3rem' }}>
-                  <a href=${runLink} id="ero-run-link">${T.runLink}</a>
-                  <button type="button" className="tool-btn tool-btn-sm"
+                  <button type="button" className="tool-btn tool-btn-sm" id="ero-run-link" data-link=${runLink}
                           onClick=${() => navigator.clipboard.writeText(runLink).then(() => setCopied(true), () => {})}>
                     ${ToolIcons.el(copied ? "check" : "copy")}${copied ? T.copied : T.copyLink}</button>
                 </div>
                 ${!src.demo && html`<p className="ero-sub" style=${{ margin: '0 0 .3rem' }}>${T.runLinkFile}</p>`}
+                ${result.export && (result.export.mode === 'shift' || result.export.mode === 'scale') && html`<div className="ero-msg warn" style=${{ marginTop: '.6rem' }}>
+                  ${result.export.mode === 'shift' ? T.exportShift(result.export.shift, NUM.format(Math.abs(result.export.shift))) : T.exportScale}
+                </div>`}
                 <p className="ero-sub" style=${{ marginTop: '.4rem' }}>${T.doneNote}</p>
               </div>`
             )}
