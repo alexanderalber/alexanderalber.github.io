@@ -125,7 +125,7 @@
     <div id="root" style="padding-top:var(--pico-spacing)">
       <h1>Choir Part Trainer</h1>
       <p>Load the MusicXML or MIDI file of a choral piece and practice your own part against the others. Make your voice loud and the rest quiet, change the tempo, transpose, or loop the bars you keep getting wrong.</p>
-      <p>Everything runs in your browser. Nothing is uploaded. Each voice plays as a plain synthesized tone. Repeat signs are ignored: the score plays straight through once. To repeat a passage, use the loop.</p>
+      <p>Everything runs in your browser. Nothing is uploaded. All voices share one synthesized instrument. Repeat signs are ignored: the score plays straight through once. To repeat a passage, use the loop.</p>
       <ul>
         <li>Per-voice mix: your part alone, your part loud and the rest quiet, or everyone but you</li>
         <li>Slower tempo, transposition, a count-in and a loop over any range of bars</li>
@@ -995,19 +995,42 @@
       const g = this.gainFor(i);
       g.gain.setTargetAtTime(value, this.ctx.currentTime, 0.02);
     },
-    voice(midi, when, dur, track, bright) {
+    instrument: "triangle",
+    voice(midi, when, dur, track) {
       const ctx = this.ctx;
       const osc = ctx.createOscillator();
-      osc.type = bright ? "sawtooth" : "triangle";
-      osc.frequency.value = C.midiToHz(midi);
+      const hz = C.midiToHz(midi);
+      osc.frequency.value = hz;
       const lp = ctx.createBiquadFilter();
       lp.type = "lowpass";
-      lp.frequency.value = bright ? 2600 : 1700;
       const g = ctx.createGain();
-      const a = Math.min(0.02, dur * 0.2), rel = Math.min(0.12, dur * 0.35);
+      const release = when + dur - Math.min(0.12, dur * 0.35);
       g.gain.setValueAtTime(0, when);
-      g.gain.linearRampToValueAtTime(0.22, when + a);
-      g.gain.setValueAtTime(0.22, Math.max(when + a, when + dur - rel));
+      if (this.instrument === "piano") {
+        // The upper harmonics fade quickly after the hammer strike.
+        if (!this.pianoWave) {
+          const partials = new Float32Array([0, 1, .52, .28, .12, .09, .04, .03]);
+          this.pianoWave = ctx.createPeriodicWave(new Float32Array(partials.length), partials);
+        }
+        osc.setPeriodicWave(this.pianoWave);
+        lp.Q.value = -3;
+        lp.frequency.setValueAtTime(Math.min(8000, hz * 10), when);
+        lp.frequency.exponentialRampToValueAtTime(Math.min(8000, hz * 1.8), when + 0.24);
+        const attack = when + 0.005;
+        const decay = Math.min(release, attack + 0.16);
+        g.gain.linearRampToValueAtTime(0.36, attack);
+        g.gain.exponentialRampToValueAtTime(0.36 * Math.exp(-4 * (decay - attack)), decay);
+        if (release > decay) {
+          const rate = Math.min(2, 0.65 * Math.sqrt(hz / 220));
+          g.gain.exponentialRampToValueAtTime(Math.max(0.0001, 0.19 * Math.exp(-rate * (release - decay))), release);
+        }
+      } else {
+        osc.type = this.instrument;
+        lp.frequency.value = this.instrument === "sawtooth" ? 2600 : 1700;
+        const peak = this.instrument === "sine" ? 0.18 : 0.22;
+        g.gain.linearRampToValueAtTime(peak, when + Math.min(0.02, dur * 0.2));
+        g.gain.setValueAtTime(peak, release);
+      }
       g.gain.linearRampToValueAtTime(0, when + dur + 0.01);
       osc.connect(lp); lp.connect(g); g.connect(this.gainFor(track));
       osc.start(when);
@@ -1037,11 +1060,10 @@
         try { g.disconnect(); } catch (e) { /* already gone */ }
       };
     },
-    start(sched, loopSched, brightTrack, onCycleEnd) {
+    start(sched, loopSched, onCycleEnd) {
       this.stopSound();
       this.sched = sched;
       this.loopSched = loopSched;
-      this.bright = brightTrack;
       this.onCycleEnd = onCycleEnd || null;
       this.ni = 0; this.ci = 0;
       this.cycleSec = sched.countInSec + sched.bodySec;
@@ -1055,7 +1077,7 @@
       const s = this.sched;
       while (this.ni < s.notes.length && this.cycleT0 + s.notes[this.ni].t < horizon) {
         const n = s.notes[this.ni++];
-        this.voice(n.midi, this.cycleT0 + n.t, Math.max(0.05, n.dur), n.track, n.track === this.bright);
+        this.voice(n.midi, this.cycleT0 + n.t, Math.max(0.05, n.dur), n.track);
       }
       while (this.ci < s.clicks.length && this.cycleT0 + s.clicks[this.ci].t < horizon) {
         const c = s.clicks[this.ci++];
@@ -1281,6 +1303,8 @@
 
     const [mix, setMix] = useState([]);          /* [{gain 0..100, mute, solo}] */
     const [me, setMe] = useState(0);
+    const [instrument, setInstrument] = useState(Engine.instrument);
+    useEffect(() => { Engine.instrument = instrument; }, [instrument]);
     const [tempoPct, setTempoPct] = useState(100);
     const [transpose, setTranspose] = useState(0);
     const [metro, setMetro] = useState(false);
@@ -1398,7 +1422,7 @@
           : null;
         model.tracks.forEach((t, i) => Engine.setGain(i, effGain(i)));
         countdownRef.current = first.countInSec;
-        Engine.start(first, loop, me, () => { setPlaying(false); Engine.stopSound(); });
+        Engine.start(first, loop, () => { setPlaying(false); Engine.stopSound(); });
         setPlaying(true);
       }).catch(() => setErr("The browser refused to start audio playback."));
     }
@@ -1604,7 +1628,7 @@
             Make your voice loud and the rest quiet, change the tempo, transpose, or loop the bars you keep getting wrong.
           </p>
           <p className="cpt-scope">
-            Everything runs in your browser. Nothing is uploaded. Each voice plays as a plain synthesized tone.
+            Everything runs in your browser. Nothing is uploaded. All voices share one synthesized instrument.
             Repeat signs are ignored: the score plays straight through once. To repeat a passage, use the loop.
           </p>
 
@@ -1656,6 +1680,15 @@
 
               <div className="cpt-card">
                 <h2>Voices</h2>
+                <div className="cpt-row" style=${{ marginBottom: 8 }}>
+                  <span className="cpt-lbl">Instrument</span>
+                  <div className="seg-row" role="group" aria-label="Instrument for all voices">
+                    ${[["triangle", "Soft"], ["piano", "Piano"], ["sawtooth", "Reed"], ["sine", "Sine"]].map(([id, label]) => html`
+                      <button key=${id} className=${"lang-seg" + (instrument === id ? " active" : "")}
+                        aria-pressed=${instrument === id} onClick=${() => setInstrument(id)}>${label}</button>
+                    `)}
+                  </div>
+                </div>
                 <div className="cpt-row" style=${{ marginBottom: 8 }}>
                   <span className="cpt-lbl">Presets</span>
                   <button className="tool-btn tool-btn-sm" onClick=${() => preset("solo")}>My part alone</button>
@@ -1842,6 +1875,9 @@
                     bar is bar 1 here. The clock and the piano roll show the bar numbers stored in a MusicXML
                     file, so the same pickup bar can appear there as bar 0. Changing any transport setting stops
                     playback. Press "Play" to continue from the same spot.</p>
+                  <p><b>Instrument.</b> Choose one sound for all voices. Piano starts each note with a clear
+                    attack and fades as you hold it. The other sounds sustain. During playback, new notes
+                    pick up the change after a short delay.</p>
                   <p><b>Piano roll.</b> Your part is drawn solid. The other voices are faded, and muted voices
                     are fainter still. Click anywhere in the roll to jump to that spot. With the microphone on,
                     a line shows the pitch you sang on top of the notes.</p>
