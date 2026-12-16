@@ -8,13 +8,19 @@
       ?strength= ?res= ?height= ?thermal=1 ?talus= ?titer= ?tstrength=
       ?inertia= ?gravity= ?lifetime= ?evaporate= ?capacity= ?erode= ?deposit= ?radius=
       ?depth=16|8|input  ?scale=input|full   (export; default: 16 bit, height scale of the input)
+      ?format=png|r16    r16: headerless 16 bit little endian, rows top first, for Unity/Unreal
+      ?size=work|unity|unreal   resample the export (heightmap and masks) to the nearest
+                         square engine size (Unity 2^n+1 up to 4097, Unreal 127..8129)
     A finished run puts its link (settings and seed) into the data-link attribute
-    of the button #ero-run-link.
+    of the button #ero-run-link. It also offers three mask PNGs (erosion, deposition,
+    flow; 16 bit gray, white = most) for splatmaps / terrain layer weights.
   - Without the UI: the erocore block below is dependency-free; in the page it is
     window.ERO, saved as a .cjs file it is module.exports. ERO.simulate(heights, W, H,
-    settings, seed, unit) -> {heights, map, W, H, png, export} runs the page's
-    pipeline; png holds the bytes of the PNG the page would download, by default on
-    the input's height scale (unit: 16 bit levels per input unit, default 1).
+    settings, seed, unit) -> {heights, map, W, H, png, file, ext, export, masks,
+    masksRaw, maskPng} runs the page's pipeline; png holds the bytes of the PNG the
+    page would download, by default on the input's height scale (unit: 16 bit levels
+    per input unit, default 1); file/ext the download in the chosen format; masks the
+    three masks in [0,1] at W x H, maskPng their PNG bytes at the export size.
 -->
 <html lang="en" data-theme="dark" data-theme-live data-section="miscellaneous" data-lang-default="en">
 <head>
@@ -53,6 +59,9 @@
     .ero-sub{color:var(--pico-muted-color);font-size:.85em}
     .ero-inline-toggle{display:flex;align-items:center;gap:.5rem;margin-bottom:.5rem}
     .ero-slider-val{color:var(--pico-primary);font-weight:600}
+    .ero-masks{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:1rem;margin-top:.6rem}
+    .ero-masks figure{margin:0;display:flex;flex-direction:column;gap:.5rem;align-items:flex-start}
+    .ero-masks img{display:block;width:100%;height:auto;image-rendering:auto;border:1px solid var(--tool-border);border-radius:8px;box-shadow:var(--tool-panel-shadow)}
     /* Panels, groups and the advanced disclosure are shared: .ctl-* in custom.css */
   </style>
 
@@ -243,8 +252,13 @@
 
     /* map is modified in place. p: {droplets, inertia, capacity, minSlope, erode,
        deposit, evaporate, gravity, radius, maxSteps, seed}
-       onProgress(dropletsDone) is called every 2048 droplets. */
-    function hydraulicErode(map, W, H, p, onProgress) {
+       onProgress(dropletsDone) is called every 2048 droplets.
+       acc (optional): {erosion, deposition, flow}, Float32Arrays of W*H that the
+       run adds to, see hydraulicErodeMasked. Without acc this loop runs as it
+       did before the masks existed: null checks in the inner loop cost a
+       quarter of the speed in V8, so the masked run is a separate copy. */
+    function hydraulicErode(map, W, H, p, onProgress, acc) {
+      if (acc) return hydraulicErodeMasked(map, W, H, p, onProgress, acc);
       var rand = mulberry32(p.seed >>> 0);
       var radius = Math.max(1, Math.round(p.radius));
       var brush = brushTemplate(radius);
@@ -320,6 +334,112 @@
       if (onProgress) onProgress(p.droplets);
     }
 
+    /* hydraulicErode with mask accumulators, a copy of its loop: it must
+       change the map exactly as hydraulicErode does (erosion-query.test.mjs
+       checks that). acc: {erosion, deposition, flow}, Float32Arrays of W*H
+       that the run adds to: material the brush takes per cell, material
+       dropped per cell (bilinear, like the map), and the droplet's water per
+       step (bilinear at its position before the step). The loop only notes
+       each brush's total at its centre; one pass with the brush weights at
+       the end spreads it, which gives the same sums at a fraction of the cost. */
+    function hydraulicErodeMasked(map, W, H, p, onProgress, acc) {
+      var rand = mulberry32(p.seed >>> 0);
+      var radius = Math.max(1, Math.round(p.radius));
+      var brush = brushTemplate(radius);
+      var bx = brush.x, by = brush.y, bw = brush.w, bn = brush.n;
+      var ec = new Float32Array(W * H), ad = acc.deposition, af = acc.flow;
+
+      for (var d = 0; d < p.droplets; d++) {
+        if (onProgress && (d & 2047) === 0) onProgress(d);
+        var x = rand() * (W - 1), y = rand() * (H - 1);
+        var dx = 0, dy = 0, speed = 1, water = 1, sediment = 0;
+
+        for (var step = 0; step < p.maxSteps; step++) {
+          var xi = x | 0; if (xi > W - 2) xi = W - 2;
+          var yi = y | 0; if (yi > H - 2) yi = H - 2;
+          var fx = x - xi, fy = y - yi;
+          var i00 = yi * W + xi;
+          var h00 = map[i00], h10 = map[i00 + 1], h01 = map[i00 + W], h11 = map[i00 + W + 1];
+
+          var gx = (h10 - h00) * (1 - fy) + (h11 - h01) * fy;
+          var gy = (h01 - h00) * (1 - fx) + (h11 - h10) * fx;
+          var hOld = h00 * (1 - fx) * (1 - fy) + h10 * fx * (1 - fy)
+                   + h01 * (1 - fx) * fy + h11 * fx * fy;
+          af[i00] += water * (1 - fx) * (1 - fy);
+          af[i00 + 1] += water * fx * (1 - fy);
+          af[i00 + W] += water * (1 - fx) * fy;
+          af[i00 + W + 1] += water * fx * fy;
+
+          dx = dx * p.inertia - gx * (1 - p.inertia);
+          dy = dy * p.inertia - gy * (1 - p.inertia);
+          var len = Math.sqrt(dx * dx + dy * dy);
+          if (len < 1e-10) {
+            var ang = rand() * 2 * Math.PI;
+            dx = Math.cos(ang); dy = Math.sin(ang);
+          } else {
+            dx /= len; dy /= len;
+          }
+          var nx = x + dx, ny = y + dy;
+          if (nx < 0 || nx > W - 1 || ny < 0 || ny > H - 1) break;
+
+          var xi2 = nx | 0; if (xi2 > W - 2) xi2 = W - 2;
+          var yi2 = ny | 0; if (yi2 > H - 2) yi2 = H - 2;
+          var fx2 = nx - xi2, fy2 = ny - yi2;
+          var j00 = yi2 * W + xi2;
+          var hNew = map[j00] * (1 - fx2) * (1 - fy2) + map[j00 + 1] * fx2 * (1 - fy2)
+                   + map[j00 + W] * (1 - fx2) * fy2 + map[j00 + W + 1] * fx2 * fy2;
+          var dh = hNew - hOld;
+
+          var capacity = Math.max(-dh, p.minSlope) * speed * water * p.capacity;
+
+          if (sediment > capacity || dh > 0) {
+            /* deposit: fill pits completely, otherwise drop a fraction of the surplus */
+            var amount = dh > 0 ? Math.min(dh, sediment) : (sediment - capacity) * p.deposit;
+            sediment -= amount;
+            map[i00] += amount * (1 - fx) * (1 - fy);
+            map[i00 + 1] += amount * fx * (1 - fy);
+            map[i00 + W] += amount * (1 - fx) * fy;
+            map[i00 + W + 1] += amount * fx * fy;
+            ad[i00] += amount * (1 - fx) * (1 - fy);
+            ad[i00 + 1] += amount * fx * (1 - fy);
+            ad[i00 + W] += amount * (1 - fx) * fy;
+            ad[i00 + W + 1] += amount * fx * fy;
+          } else {
+            /* erode with a weighted brush around the droplet, never more than the drop in height */
+            var take = Math.min((capacity - sediment) * p.erode, -dh);
+            var cx = Math.round(x), cy = Math.round(y);
+            ec[cy * W + cx] += take;
+            for (var b = 0; b < bn; b++) {
+              var px = cx + bx[b], py = cy + by[b];
+              if (px < 0 || px >= W || py < 0 || py >= H) continue;
+              var delta = take * bw[b];
+              map[py * W + px] -= delta;
+              sediment += delta;
+            }
+          }
+
+          var sp2 = speed * speed - dh * p.gravity;
+          speed = sp2 > 0 ? Math.sqrt(sp2) : 0;
+          water *= (1 - p.evaporate);
+          if (water < 0.005) break;
+          x = nx; y = ny;
+        }
+      }
+      var ae = acc.erosion;
+      for (cy = 0; cy < H; cy++) {
+        for (cx = 0; cx < W; cx++) {
+          var t = ec[cy * W + cx];
+          if (t === 0) continue;
+          for (b = 0; b < bn; b++) {
+            px = cx + bx[b]; py = cy + by[b];
+            if (px < 0 || px >= W || py < 0 || py >= H) continue;
+            ae[py * W + px] += t * bw[b];
+          }
+        }
+      }
+      if (onProgress) onProgress(p.droplets);
+    }
+
     /* ---------- hierarchical (multi-scale) erosion ----------
        A single droplet scale only produces fine rills. The Gaea-like
        hierarchy of broad valleys plus fine gullies comes from running the
@@ -373,8 +493,15 @@
       }
     }
 
-    /* p like hydraulicErode; onProgress(frac) with frac in [0,1] */
-    function erodeHierarchical(map, W, H, p, onProgress) {
+    /* p like hydraulicErode; onProgress(frac) with frac in [0,1]; acc as in
+       hydraulicErode, at full resolution. A coarse stage collects into its own
+       small grids, which come back with addUpsampled like the height delta:
+       erosion and deposition stay in height units per cell. Flow is multiplied
+       by f: one coarse droplet stands for f*f fine ones, and their f*f steps
+       through a block would spread over the f cells of its width, so each fine
+       cell under a coarse visit gets f visits. Broad valleys carry the water of
+       their whole catchment this way and come out as the strongest rivers. */
+    function erodeHierarchical(map, W, H, p, onProgress, acc) {
       var stages = erosionStages(Math.min(W, H));
       var counts = [], total = 0, i;
       for (i = 0; i < stages.length; i++) {
@@ -392,14 +519,21 @@
           })(done);
         }
         if (f === 1) {
-          hydraulicErode(map, W, H, sp, cb);
+          hydraulicErode(map, W, H, sp, cb, acc);
         } else {
           var ds = boxDownsample(map, W, H, f);
           var before = new Float32Array(ds.data);
-          hydraulicErode(ds.data, ds.W, ds.H, sp, cb);
+          var cacc = acc ? newMasks(ds.W * ds.H) : null;
+          hydraulicErode(ds.data, ds.W, ds.H, sp, cb, cacc);
           var delta = ds.data;
           for (var k = 0; k < delta.length; k++) delta[k] -= before[k];
           addUpsampled(map, W, H, delta, ds.W, ds.H, f);
+          if (acc) {
+            addUpsampled(acc.erosion, W, H, cacc.erosion, ds.W, ds.H, f);
+            addUpsampled(acc.deposition, W, H, cacc.deposition, ds.W, ds.H, f);
+            for (k = 0; k < cacc.flow.length; k++) cacc.flow[k] *= f;
+            addUpsampled(acc.flow, W, H, cacc.flow, ds.W, ds.H, f);
+          }
         }
         done += counts[i];
       }
@@ -409,8 +543,12 @@
     /* ---------- thermal weathering (Olsen style) ----------
        Material moves from cells whose slope towards a neighbour exceeds the
        talus threshold. p: {iterations, strength, talus} where talus is the
-       maximum stable height difference per cell. onIter(i) per iteration. */
-    function thermalErode(map, W, H, p, onIter) {
+       maximum stable height difference per cell. onIter(i) per iteration.
+       acc (optional, as in hydraulicErode): each iteration's net change per
+       cell goes to erosion where it is negative and to deposition where it is
+       positive, so scree slopes and debris cones show in the masks. Flow is
+       untouched: no water moves here. */
+    function thermalErode(map, W, H, p, onIter, acc) {
       var delta = new Float32Array(W * H);
       var NX = [1, -1, 0, 0, 1, 1, -1, -1];
       var NY = [0, 0, 1, -1, 1, -1, 1, -1];
@@ -444,8 +582,65 @@
           }
         }
         for (var j = 0; j < delta.length; j++) map[j] += delta[j];
+        if (acc) {
+          var te = acc.erosion, td = acc.deposition;
+          for (j = 0; j < delta.length; j++) {
+            var dj = delta[j];
+            if (dj < 0) te[j] -= dj; else if (dj > 0) td[j] += dj;
+          }
+        }
       }
       if (onIter) onIter(p.iterations);
+    }
+
+    /* ---------- masks: erosion, deposition, flow ---------- */
+    function newMasks(n) {
+      return { erosion: new Float32Array(n), deposition: new Float32Array(n), flow: new Float32Array(n) };
+    }
+
+    /* q-quantile (0..1) of the positive values; above 2^16 of them a fixed
+       stride sample stands in, so the result stays deterministic and quick */
+    function positiveQuantile(data, q) {
+      var n = 0, i;
+      for (i = 0; i < data.length; i++) if (data[i] > 0) n++;
+      if (n === 0) return 0;
+      var step = Math.max(1, Math.ceil(n / 65536));
+      var vals = new Float32Array(Math.ceil(n / step)), k = 0, seen = 0;
+      for (i = 0; i < data.length; i++) {
+        if (data[i] > 0) {
+          if (seen % step === 0) vals[k++] = data[i];
+          seen++;
+        }
+      }
+      vals = vals.subarray(0, k);
+      vals.sort();
+      return vals[Math.min(k - 1, Math.floor(q * (k - 1) + 0.5))];
+    }
+
+    /* raw accumulations -> new arrays in [0,1], ready to be a texture mask.
+       Erosion and deposition: linear, the top 1 % of the touched cells clip
+       to white (a few brush hits on a peak would otherwise make everything
+       else black). Flow: logarithmic around the median touched cell, the top
+       0.5 % clip to white, so main channels are white and fine rills still
+       show. Flat ground reads mid grey: droplets linger there and count every
+       step. Untouched cells stay 0. */
+    function normalizeMasks(acc) {
+      function linear(a) {
+        var hi = positiveQuantile(a, 0.99), out = new Float32Array(a.length);
+        if (hi > 0) for (var i = 0; i < a.length; i++) { var v = a[i] / hi; out[i] = v > 1 ? 1 : v > 0 ? v : 0; }
+        return out;
+      }
+      var f = acc.flow, out = new Float32Array(f.length);
+      var ref = positiveQuantile(f, 0.5), top = positiveQuantile(f, 0.995);
+      if (ref > 0) {
+        var den = Math.log(1 + top / ref);
+        for (var i = 0; i < f.length; i++) {
+          if (!(f[i] > 0)) continue;
+          var v = den > 0 ? Math.log(1 + f[i] / ref) / den : 1;
+          out[i] = v > 1 ? 1 : v;
+        }
+      }
+      return { erosion: linear(acc.erosion), deposition: linear(acc.deposition), flow: out };
     }
 
     /* ---------- CRC32 / Adler32 ---------- */
@@ -540,6 +735,54 @@
       return encodePNGGray(data, W, H, lo, hi, 16);
     }
 
+    /* Headerless 16 bit heightmap for game engines (.r16 / .raw): W*H unsigned
+       values, little endian ("Windows" byte order in Unity), rows top first like
+       the PNG. Same level mapping as encodePNGGray: lo -> 0, hi -> 65535. */
+    function encodeR16(data, W, H, lo, hi) {
+      var out = new Uint8Array(W * H * 2);
+      var scale = hi > lo ? 65535 / (hi - lo) : 0;
+      for (var i = 0, o = 0; i < W * H; i++) {
+        var v = Math.round((data[i] - lo) * scale);
+        if (v < 0) v = 0; else if (v > 65535) v = 65535;
+        out[o++] = v & 255;
+        out[o++] = v >>> 8;
+      }
+      return out;
+    }
+
+    /* ---------- resampling to engine sizes ----------
+       Unity terrains take square heightmaps of 2^n+1 samples. Unreal's
+       recommended landscape sizes come from its component layout (Landscape
+       Technical Guide); its r16 import assumes a square map. */
+    var ENGINE_SIZES = {
+      unity: [33, 65, 129, 257, 513, 1025, 2049, 4097],
+      unreal: [127, 253, 505, 1009, 2017, 4033, 8129]
+    };
+
+    /* outSize 'work' | 'unity' | 'unreal' + working size -> {W, H} of the export.
+       The engine sizes pick the square size nearest to the larger side. */
+    function exportSize(outSize, W, H) {
+      var list = ENGINE_SIZES[outSize];
+      if (!list) return { W: W, H: H };
+      var m = Math.max(W, H), best = list[0];
+      for (var i = 1; i < list.length; i++) if (Math.abs(list[i] - m) < Math.abs(best - m)) best = list[i];
+      return { W: best, H: best };
+    }
+
+    /* bilinear, corner aligned: the first and last row and column of both grids
+       sit on the same edges, as the vertices of a terrain do. A non-square map
+       going to a square size gets stretched; the engine's terrain size (W:H)
+       undoes that. Returns data itself when the size does not change. */
+    function resampleBilinear(data, W, H, W2, H2) {
+      if (W2 === W && H2 === H) return data;
+      var out = new Float32Array(W2 * H2);
+      for (var y = 0; y < H2; y++) {
+        var v = H2 > 1 ? y / (H2 - 1) : 0;
+        for (var x = 0; x < W2; x++) out[y * W2 + x] = sampleBilinear(data, W, H, W2 > 1 ? x / (W2 - 1) : 0, v);
+      }
+      return out;
+    }
+
     /* ---------- image decoding helpers (same shapes as heightmap-to-stl) ---------- */
     function sniffFormat(bytes) {
       if (bytes.length > 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) return 'png';
@@ -608,7 +851,7 @@
       inertia: 0.05, capacity: 4, erode: 0.3, deposit: 0.3,
       evaporate: 0.015, gravity: 4, radius: 3, maxSteps: 64, minSlope: 0.01,
       thermalOn: false, talusDeg: 38, thermalIter: 12, thermalStrength: 0.35,
-      outDepth: '16', outScale: 'input'
+      outDepth: '16', outScale: 'input', outFormat: 'png', outSize: 'work'
     };
     var RES_FACTORS = [1, 2, 4, 8];
     var DROPLETS_PER_CELL = 0.75;
@@ -630,7 +873,9 @@
       ['deposit', 'deposit', 0.05, 1, false],
       ['radius', 'radius', 1, 8, true],
       ['outDepth', 'depth', ['input', '8', '16']],
-      ['outScale', 'scale', ['input', 'full']]
+      ['outScale', 'scale', ['input', 'full']],
+      ['outFormat', 'format', ['png', 'r16']],
+      ['outSize', 'size', ['work', 'unity', 'unreal']]
     ];
 
     function parseSeed(s) {
@@ -741,18 +986,39 @@
        normalize01's result, inUnit: 16 bit levels per input unit (see
        exportRange), inDepth: 8 or 16, the input's own depth. settings.outDepth
        'input' | '8' | '16', settings.outScale 'input' (exportRange) | 'full'
-       (stretch the result over the whole range).
-       -> {png, export: {lo, hi, mode: exact|shift|scale|full, shift, depth}} */
+       (stretch the result over the whole range), settings.outFormat 'png' |
+       'r16' (always 16 bit, outDepth does not apply), settings.outSize 'work' |
+       'unity' | 'unreal' (resampleBilinear to exportSize).
+       -> {file: the bytes to download, ext: 'png' | 'r16', png: a PNG of the
+       same heights and size (the hand-off to Heightmap to STL takes it),
+       export: {lo, hi, mode: exact|shift|scale|full, shift, depth, format, W, H}} */
     function exportHeightmap(map, W, H, range, inUnit, inDepth, settings) {
       var s = Object.assign({}, DEFAULTS, settings);
-      var depth = s.outDepth === 'input' ? (inDepth === 8 ? 8 : 16) : +s.outDepth;
+      var r16 = s.outFormat === 'r16';
+      var depth = r16 ? 16 : s.outDepth === 'input' ? (inDepth === 8 ? 8 : 16) : +s.outDepth;
       var mm = minMax(map);
       var er = s.outScale === 'full'
         ? { lo: mm.min, hi: mm.max, mode: 'full', shift: 0 }
         : exportRange(range, depth === 8 ? inUnit / 257 : inUnit, mm, depth === 8 ? 255 : 65535);
-      er.depth = depth;
-      return { png: encodePNGGray(map, W, H, er.lo, er.hi, depth), export: er };
+      var sz = exportSize(s.outSize, W, H);
+      var data = resampleBilinear(map, W, H, sz.W, sz.H);
+      er.depth = depth; er.format = r16 ? 'r16' : 'png'; er.W = sz.W; er.H = sz.H;
+      var png = encodePNGGray(data, sz.W, sz.H, er.lo, er.hi, depth);
+      return { file: r16 ? encodeR16(data, sz.W, sz.H, er.lo, er.hi) : png, ext: er.format, png: png, export: er };
     }
+
+    /* masks in [0,1] (normalizeMasks) -> 16 bit grayscale PNGs at the export
+       size of the heightmap (settings.outSize), so mask and heightmap line up
+       pixel for pixel. -> {erosion, deposition, flow: Uint8Array, W, H} */
+    function exportMasks(masks, W, H, settings) {
+      var s = Object.assign({}, DEFAULTS, settings);
+      var sz = exportSize(s.outSize, W, H), out = { W: sz.W, H: sz.H };
+      MASK_NAMES.forEach(function (k) {
+        out[k] = encodePNGGray(resampleBilinear(masks[k], W, H, sz.W, sz.H), sz.W, sz.H, 0, 1, 16);
+      });
+      return out;
+    }
+    var MASK_NAMES = ['erosion', 'deposition', 'flow'];
 
     /* One call for scripts (Node, a browser console): the page's pipeline
        without the UI. heights: any numeric array of W*H values, row-major,
@@ -761,9 +1027,15 @@
        levels per input unit, default 1 (heights already in 16 bit levels);
        257 marks an 8 bit input, which outDepth 'input' then keeps.
        -> {heights: Float32Array in input units, map: the same in [0,1] of the
-       input range, W, H, png: Uint8Array grayscale PNG, the same bytes as the
-       page's download, export: what exportHeightmap decided} or null for a
-       flat map. Same seed + settings + input = same output. */
+       input range, W, H, png: Uint8Array grayscale PNG, file and ext: the
+       bytes and extension of the page's download (the PNG, or the .r16 with
+       outFormat 'r16'), export: what exportHeightmap decided (W, H there are
+       the export size, which differs from W, H with outSize), masks: {erosion,
+       deposition, flow} Float32Arrays in [0,1] at W x H, masksRaw: the same
+       before normalizing (height units in [0,1] terms; flow in droplet water),
+       maskPng: {erosion, deposition, flow} 16 bit PNG bytes at the export size,
+       as the page's mask downloads} or null for a flat map. Same seed +
+       settings + input = same output. */
     function simulate(heights, W, H, settings, seed, unit) {
       var s = Object.assign({}, DEFAULTS, settings);
       var ds = downsample(new Float32Array(heights), W, H, s.factor);
@@ -771,13 +1043,18 @@
       var range = normalize01(map);
       if (!range) return null;
       var rp = runParams(s, ds.W, ds.H, seed);
-      erodeHierarchical(map, ds.W, ds.H, rp.hydraulic);
-      if (rp.thermal) thermalErode(map, ds.W, ds.H, rp.thermal);
+      var acc = newMasks(map.length);
+      erodeHierarchical(map, ds.W, ds.H, rp.hydraulic, null, acc);
+      if (rp.thermal) thermalErode(map, ds.W, ds.H, rp.thermal, null, acc);
       var span = range.max - range.min, out = new Float32Array(map.length);
       for (var i = 0; i < map.length; i++) out[i] = range.min + map[i] * span;
       unit = unit || 1;
       var ex = exportHeightmap(map, ds.W, ds.H, range, unit, unit === 257 ? 8 : 16, s);
-      return { heights: out, map: map, W: ds.W, H: ds.H, export: ex.export, png: ex.png };
+      var masks = normalizeMasks(acc);
+      var mp = exportMasks(masks, ds.W, ds.H, s);
+      return { heights: out, map: map, W: ds.W, H: ds.H, export: ex.export, png: ex.png,
+               file: ex.file, ext: ex.ext, masks: masks, masksRaw: acc,
+               maskPng: { erosion: mp.erosion, deposition: mp.deposition, flow: mp.flow } };
     }
 
     return {
@@ -793,6 +1070,15 @@
       exportRange: exportRange,
       exportHeightmap: exportHeightmap,
       encodePNGGray: encodePNGGray,
+      encodeR16: encodeR16,
+      ENGINE_SIZES: ENGINE_SIZES,
+      exportSize: exportSize,
+      resampleBilinear: resampleBilinear,
+      exportMasks: exportMasks,
+      MASK_NAMES: MASK_NAMES,
+      newMasks: newMasks,
+      positiveQuantile: positiveQuantile,
+      normalizeMasks: normalizeMasks,
       mulberry32: mulberry32,
       demoTerrain: demoTerrain,
       minMax: minMax,
@@ -804,6 +1090,7 @@
       addUpsampled: addUpsampled,
       brushTemplate: brushTemplate,
       hydraulicErode: hydraulicErode,
+      hydraulicErodeMasked: hydraulicErodeMasked,
       erosionStages: erosionStages,
       erodeHierarchical: erodeHierarchical,
       thermalErode: thermalErode,
@@ -880,15 +1167,20 @@
           postMessage({ type: 'preview', data: pv.data, W: pv.W, H: pv.H }, [pv.data.buffer]);
         }
       }
-      if (hp) ERO.erodeHierarchical(map, W, H, hp, function (frac) { report(hydroShare * frac); });
-      if (tp) ERO.thermalErode(map, W, H, tp, function (it) { report(hydroShare + (1 - hydroShare) * it / tp.iterations); });
-      postMessage({ type: 'done', map: map, W: W, H: H }, [map.buffer]);
+      var acc = ERO.newMasks(W * H);
+      if (hp) ERO.erodeHierarchical(map, W, H, hp, function (frac) { report(hydroShare * frac); }, acc);
+      if (tp) ERO.thermalErode(map, W, H, tp, function (it) { report(hydroShare + (1 - hydroShare) * it / tp.iterations); }, acc);
+      /* masks in [0,1], normalized here so the page thread only encodes them */
+      var masks = ERO.normalizeMasks(acc);
+      postMessage({ type: 'done', map: map, W: W, H: H, masks: masks },
+        [map.buffer, masks.erosion.buffer, masks.deposition.buffer, masks.flow.buffer]);
     },
 
     _job: null,
 
     /* work: Float32Array (kept untouched; a copy is transferred to the worker).
-       cbs: {onProgress(frac), onPreview({data,W,H})} -> Promise<{map,W,H}> */
+       cbs: {onProgress(frac), onPreview({data,W,H})}
+       -> Promise<{map, W, H, masks: {erosion, deposition, flow} in [0,1]}> */
     run: function (work, W, H, hydraulic, thermal, cbs) {
       return new Promise(function (resolve, reject) {
         var src = document.getElementById('erocore').textContent +
@@ -978,6 +1270,14 @@
         outScale: 'Height scale',
         outScaleInput: 'as input',
         outScaleFull: 'stretch to full range',
+        outFormat: 'File format',
+        outFormatPng: 'PNG',
+        outFormatR16: 'RAW 16 bit (.r16) for Unity and Unreal',
+        outSize: 'Export size',
+        outSizeWork: (w, h) => `working resolution (${w} × ${h})`,
+        outSizeUnity: (n) => `Unity: ${n} × ${n}`,
+        outSizeUnreal: (n) => `Unreal: ${n} × ${n}`,
+        formatHint: 'A RAW file holds only the heights, without width and height. The file name carries them, for example _1025x1025. The values are 16 bit, little endian, top row first, like the rows of the PNG. Unity and Unreal expect square maps. Unity takes sizes of 2^n+1 such as 513, 1025 or 2049. Unreal recommends sizes such as 505, 1009 or 2017. "Export size" resamples the heightmap and the masks to the nearest of these sizes. A map that is not square gets stretched to a square. Set the terrain size in the engine to the original proportions to undo that.',
         exportHint: 'The height scale "as input" keeps the height levels of your file, so an eroded tile fits its neighbours. An 8 bit file comes back as 16 bit at the same heights. 8 bit output has only 256 levels, which can turn fine gullies into terraces. Bit depth "as input" gives 8 bit for an 8 bit file. "Stretch to full range" spreads the result over all levels: the most precision, but the heights no longer match the input.',
         inertia: 'Inertia',
         capacity: 'Sediment capacity',
@@ -1003,8 +1303,16 @@
         previewHint: 'Drag to orbit, scroll to zoom. The preview updates live while the simulation runs.',
         previewNoWebGL: '3D preview is not available because WebGL is disabled. Simulation and PNG export still work.',
         download: (depth, size) => `Download heightmap PNG (${depth} bit, ${size})`,
+        downloadR16: (w, h, size) => `Download heightmap RAW (.r16, ${w} × ${h}, ${size})`,
+        r16Unity: (n) => `Unity: in the terrain settings, click Import Raw. Choose Depth Bit 16, Byte Order Windows and Resolution ${n}. If north and south come out swapped, turn on Flip Vertically.`,
+        r16Unreal: 'Unreal: in Landscape mode, create a new landscape with "Import from File" and pick the .r16 file.',
+        r16NotSquare: (w, h) => `This RAW file is ${w} × ${h} and not square. Unity and Unreal only import square RAW files. Choose a Unity or Unreal export size under "Advanced parameters".`,
+        masksH: 'Masks for texturing',
+        masksHint: 'Three grayscale maps from the same run, at the size of the heightmap. Erosion shows where water carried material away. Deposition shows where it dropped material. Flow shows where much water ran. White means the most. Use the masks as splatmaps or terrain layer weights in Unity, Unreal, Godot or Blender: scree in the gullies, sand on the sediment fans, grass on the slopes neither touched.',
+        maskName: { erosion: 'Erosion', deposition: 'Deposition', flow: 'Flow' },
+        downloadMask: (name) => `Download ${name.toLowerCase()} mask`,
         toStl: 'Open Heightmap to STL',
-        doneNote: 'The exported PNG has the working resolution, which can be smaller than the input. It is a 16 bit PNG and by default keeps the height scale and the orientation of the input: a spot the erosion did not touch has the same height level as before, so the tile still fits next to its uneroded neighbours. A note appears when the erosion digs below the lowest or builds above the highest level and the export has to shift the map. Bit depth and height scale can be changed under "Advanced parameters". "Open Heightmap to STL" opens the STL tool with the eroded terrain already loaded, for 3D printing.',
+        doneNote: 'The exported heightmap has the working resolution, which can be smaller than the input, unless you choose an engine size. By default it is a 16 bit PNG and keeps the height scale and the orientation of the input: a spot the erosion did not touch has the same height level as before, so the tile still fits next to its uneroded neighbours. A note appears when the erosion digs below the lowest or builds above the highest level and the export has to shift the map. Bit depth, height scale, file format (PNG, or RAW for Unity and Unreal) and export size can be changed under "Advanced parameters" without simulating again. "Open Heightmap to STL" opens the STL tool with the eroded terrain already loaded, for 3D printing.',
         errFlat: 'This image is completely flat: all pixels have the same value. There is nothing to erode.',
         errHuge: 'Too many cells for the simulation. Choose a coarser working resolution.',
         warnSlow: 'That is a lot of cells. The simulation may take a while. A coarser working resolution is much faster.',
@@ -1020,9 +1328,11 @@
         help3h: 'Scales.',
         help3: 'The simulation first carves broad valleys on downsampled copies of the map. Then it carves fine gullies at full resolution. The terrain gets coarse and fine valleys this way. The "Erosion strength" slider sets the number of droplets across all scales.',
         help4h: 'Export.',
-        help4: 'The result is a 16 bit grayscale PNG with 65536 height levels, by default on the height scale of the input. 8 bit is available under "Advanced parameters". The PNG works in the Heightmap to STL tool, Gaea, World Machine, Blender or a game engine.',
+        help4: 'The result is a 16 bit grayscale PNG with 65536 height levels, by default on the height scale of the input. 8 bit is available under "Advanced parameters". The PNG works in the Heightmap to STL tool, Gaea, World Machine, Blender or a game engine. For Unity and Unreal there is also a headerless 16 bit RAW file (.r16), optionally resampled to the square sizes these engines expect.',
         help5h: 'Seed and links.',
-        help5: 'Each run draws its droplets from a seed. With the same seed, the same settings and the same input, a run gives the same heightmap again. After a run, a button copies a link with the settings and the seed. For the demo terrain the link repeats the whole run. For your own file, load the file again after opening the link.'
+        help5: 'Each run draws its droplets from a seed. With the same seed, the same settings and the same input, a run gives the same heightmap again. After a run, a button copies a link with the settings and the seed. For the demo terrain the link repeats the whole run. For your own file, load the file again after opening the link.',
+        help6h: 'Masks.',
+        help6: 'During the run the tool counts per cell how much material the water took away, how much it dropped and how much water passed. Thermal weathering adds to the first two counts. Each count becomes a 16 bit grayscale PNG. Erosion and deposition scale linearly, and the strongest 1 % of the touched cells are white. Flow scales logarithmically, so the main channels are white and fine rills still show. Flat ground comes out mid grey, because droplets linger there. A cell no droplet reached stays black. In a game engine the masks work as splatmaps. In Blender they work as texture masks between materials.'
       },
       de: {
         title: 'Terrainerosionssimulator',
@@ -1063,6 +1373,14 @@
         outScale: 'Höhenmaßstab',
         outScaleInput: 'wie Eingabe',
         outScaleFull: 'auf vollen Bereich strecken',
+        outFormat: 'Dateiformat',
+        outFormatPng: 'PNG',
+        outFormatR16: 'RAW 16 bit (.r16) für Unity und Unreal',
+        outSize: 'Exportgröße',
+        outSizeWork: (w, h) => `Arbeitsauflösung (${w} × ${h})`,
+        outSizeUnity: (n) => `Unity: ${n} × ${n}`,
+        outSizeUnreal: (n) => `Unreal: ${n} × ${n}`,
+        formatHint: 'Eine RAW-Datei enthält nur die Höhen, ohne Breite und Höhe. Die stehen im Dateinamen, zum Beispiel _1025x1025. Die Werte sind 16 bit, Little Endian, oberste Zeile zuerst, wie die Zeilen im PNG. Unity und Unreal erwarten quadratische Karten. Unity nimmt Größen von 2^n+1 wie 513, 1025 oder 2049. Unreal empfiehlt Größen wie 505, 1009 oder 2017. "Exportgröße" rechnet Heightmap und Masken auf die nächstgelegene dieser Größen um. Eine nicht quadratische Karte wird dabei zum Quadrat gestreckt. Stell die Terraingröße in der Engine auf die ursprünglichen Proportionen, dann gleicht sich das aus.',
         exportHint: 'Der Höhenmaßstab "wie Eingabe" behält die Höhenstufen deiner Datei, eine erodierte Kachel passt also zu ihren Nachbarn. Eine 8-bit-Datei kommt als 16 bit mit denselben Höhen zurück. Eine 8-bit-Ausgabe hat nur 256 Stufen, feine Rinnen können dabei zu Terrassen werden. Die Bittiefe "wie Eingabe" ergibt für eine 8-bit-Datei 8 bit. "Auf vollen Bereich strecken" verteilt das Ergebnis über alle Stufen: die meiste Genauigkeit, aber die Höhen passen nicht mehr zur Eingabe.',
         inertia: 'Trägheit',
         capacity: 'Sedimentkapazität',
@@ -1088,8 +1406,16 @@
         previewHint: 'Ziehen zum Drehen, Scrollen zum Zoomen. Die Vorschau aktualisiert sich live, während die Simulation läuft.',
         previewNoWebGL: 'Die 3D-Vorschau ist nicht verfügbar, weil WebGL deaktiviert ist. Simulation und PNG-Export funktionieren trotzdem.',
         download: (depth, size) => `Heightmap-PNG herunterladen (${depth} bit, ${size})`,
+        downloadR16: (w, h, size) => `Heightmap-RAW herunterladen (.r16, ${w} × ${h}, ${size})`,
+        r16Unity: (n) => `Unity: In den Terrain-Einstellungen auf Import Raw klicken. Depth Bit 16, Byte Order Windows und Resolution ${n} wählen. Sind Norden und Süden vertauscht, Flip Vertically einschalten.`,
+        r16Unreal: 'Unreal: Im Landscape-Modus eine neue Landschaft mit "Import from File" anlegen und die .r16-Datei wählen.',
+        r16NotSquare: (w, h) => `Diese RAW-Datei ist ${w} × ${h} groß und nicht quadratisch. Unity und Unreal importieren nur quadratische RAW-Dateien. Wähle unter "Erweiterte Parameter" eine Exportgröße für Unity oder Unreal.`,
+        masksH: 'Masken zum Texturieren',
+        masksHint: 'Drei Graustufenkarten aus demselben Lauf, in der Größe der Heightmap. Erosion zeigt, wo Wasser Material abgetragen hat. Ablagerung zeigt, wo es Material liegen gelassen hat. Abfluss zeigt, wo viel Wasser geflossen ist. Weiß heißt am meisten. Die Masken taugen als Splatmaps oder Gewichte für Terrain-Layer in Unity, Unreal, Godot oder Blender: Geröll in den Rinnen, Sand auf den Schwemmfächern, Gras an den Hängen, die keins von beidem abbekommen haben.',
+        maskName: { erosion: 'Erosion', deposition: 'Ablagerung', flow: 'Abfluss' },
+        downloadMask: (name) => `${name}-Maske herunterladen`,
         toStl: 'Heightmap zu STL öffnen',
-        doneNote: 'Das exportierte PNG hat die Arbeitsauflösung, die kleiner als die Eingabe sein kann. Es ist ein 16-bit-PNG und behält standardmäßig Höhenmaßstab und Orientierung der Eingabe: Eine Stelle, die die Erosion nicht berührt hat, hat dieselbe Höhenstufe wie vorher. Die Kachel passt also weiter neben ihre unerodierten Nachbarn. Gräbt die Erosion unter die tiefste oder baut über die höchste Stufe hinaus, muss der Export die Karte verschieben; dann erscheint ein Hinweis. Bittiefe und Höhenmaßstab lassen sich unter "Erweiterte Parameter" ändern. "Heightmap zu STL öffnen" öffnet das STL-Tool mit dem erodierten Gelände, für den 3D-Druck.',
+        doneNote: 'Die exportierte Heightmap hat die Arbeitsauflösung, die kleiner als die Eingabe sein kann, außer du wählst eine Engine-Größe. Standardmäßig ist sie ein 16-bit-PNG und behält Höhenmaßstab und Orientierung der Eingabe: Eine Stelle, die die Erosion nicht berührt hat, hat dieselbe Höhenstufe wie vorher. Die Kachel passt also weiter neben ihre unerodierten Nachbarn. Gräbt die Erosion unter die tiefste oder baut über die höchste Stufe hinaus, muss der Export die Karte verschieben; dann erscheint ein Hinweis. Bittiefe, Höhenmaßstab, Dateiformat (PNG oder RAW für Unity und Unreal) und Exportgröße lassen sich unter "Erweiterte Parameter" ändern, ohne neu zu simulieren. "Heightmap zu STL öffnen" öffnet das STL-Tool mit dem erodierten Gelände, für den 3D-Druck.',
         errFlat: 'Dieses Bild ist komplett flach: Alle Pixel haben denselben Wert. Es gibt nichts zu erodieren.',
         errHuge: 'Zu viele Zellen für die Simulation. Wähle eine gröbere Arbeitsauflösung.',
         warnSlow: 'Das sind sehr viele Zellen. Die Simulation kann dauern. Eine gröbere Arbeitsauflösung ist deutlich schneller.',
@@ -1105,9 +1431,11 @@
         help3h: 'Maßstäbe.',
         help3: 'Die Simulation gräbt zuerst breite Täler auf verkleinerten Kopien der Karte. Danach gräbt sie feine Rinnen in voller Auflösung. So bekommt das Gelände grobe und feine Täler. Der Regler "Erosionsstärke" setzt die Tropfenanzahl über alle Maßstäbe.',
         help4h: 'Export.',
-        help4: 'Das Ergebnis ist ein 16-bit-Graustufen-PNG mit 65536 Höhenstufen, standardmäßig im Höhenmaßstab der Eingabe. 8 bit gibt es unter "Erweiterte Parameter". Das PNG passt für das Heightmap-zu-STL-Tool, Gaea, World Machine, Blender oder eine Game-Engine.',
+        help4: 'Das Ergebnis ist ein 16-bit-Graustufen-PNG mit 65536 Höhenstufen, standardmäßig im Höhenmaßstab der Eingabe. 8 bit gibt es unter "Erweiterte Parameter". Das PNG passt für das Heightmap-zu-STL-Tool, Gaea, World Machine, Blender oder eine Game-Engine. Für Unity und Unreal gibt es außerdem eine 16-bit-RAW-Datei ohne Header (.r16), auf Wunsch umgerechnet auf die quadratischen Größen, die diese Engines erwarten.',
         help5h: 'Seed und Links.',
-        help5: 'Jeder Lauf zieht seine Tropfen aus einem Seed. Mit demselben Seed, denselben Einstellungen und derselben Eingabe ergibt ein Lauf wieder dieselbe Heightmap. Nach einem Lauf kopiert ein Knopf einen Link mit Einstellungen und Seed. Beim Demo-Terrain wiederholt der Link den ganzen Lauf. Bei einer eigenen Datei lädst du die Datei nach dem Öffnen des Links erneut.'
+        help5: 'Jeder Lauf zieht seine Tropfen aus einem Seed. Mit demselben Seed, denselben Einstellungen und derselben Eingabe ergibt ein Lauf wieder dieselbe Heightmap. Nach einem Lauf kopiert ein Knopf einen Link mit Einstellungen und Seed. Beim Demo-Terrain wiederholt der Link den ganzen Lauf. Bei einer eigenen Datei lädst du die Datei nach dem Öffnen des Links erneut.',
+        help6h: 'Masken.',
+        help6: 'Während des Laufs zählt das Tool pro Zelle, wie viel Material das Wasser abgetragen hat, wie viel es abgelagert hat und wie viel Wasser durchgeflossen ist. Thermische Verwitterung trägt zu den ersten beiden Zählungen bei. Jede Zählung wird ein 16-bit-Graustufen-PNG. Erosion und Ablagerung sind linear skaliert, und das stärkste 1 % der berührten Zellen ist weiß. Der Abfluss ist logarithmisch skaliert, so sind die Hauptrinnen weiß und feine Rinnen bleiben sichtbar. Flaches Gelände wird mittelgrau, weil die Tropfen dort verweilen. Eine Zelle, die kein Tropfen erreicht hat, bleibt schwarz. In einer Game-Engine dienen die Masken als Splatmaps. In Blender dienen sie als Texturmasken zwischen Materialien.'
       }
     };
     const NUM_FMT = {
@@ -1269,6 +1597,25 @@
     const INITIAL_Q = ERO.parseQuery(location.search);
     const randomSeed = () => (Math.random() * 4294967296) >>> 0;
 
+    /* every object URL a result holds: the heightmap and the three masks */
+    function revokeResult(r) {
+      if (!r) return;
+      if (r.blobUrl) URL.revokeObjectURL(r.blobUrl);
+      if (r.maskFiles) ERO.MASK_NAMES.forEach(k => { if (r.maskFiles[k]) URL.revokeObjectURL(r.maskFiles[k].url); });
+    }
+
+    /* mask PNGs for a finished run, at the heightmap's export size */
+    function exportMaskFiles(masks, W, H, settings) {
+      if (!masks) return { maskFiles: null };
+      const ex = ERO.exportMasks(masks, W, H, settings);
+      const maskFiles = { W: ex.W, H: ex.H };
+      ERO.MASK_NAMES.forEach(k => {
+        const blob = new Blob([ex[k]], { type: 'image/png' });
+        maskFiles[k] = { url: URL.createObjectURL(blob), size: blob.size };
+      });
+      return { maskFiles };
+    }
+
     function App() {
       const [lang, setLang] = useState(INITIAL_LANG);
       const T = STRINGS[lang] || STRINGS.en;
@@ -1298,7 +1645,7 @@
 
       const resetRun = (r) => {
         EROApp.cancel();
-        if (r && r.blobUrl) URL.revokeObjectURL(r.blobUrl);
+        revokeResult(r);
         setResult(null);
         setLive(null);
         setView('before');
@@ -1377,7 +1724,7 @@
 
       function run() {
         if (!canRun) return;
-        if (result && result.blobUrl) URL.revokeObjectURL(result.blobUrl);
+        revokeResult(result);
         const seed = seedFixed == null ? randomSeed() : seedFixed;
         const rp = ERO.runParams(p, work.W, work.H, seed);
         setCopied(false);
@@ -1390,7 +1737,8 @@
           onPreview: (m) => setLive({ data: m.data, W: m.W, H: m.H })
         }).then(m => {
           setResult({ data: m.map, W: m.W, H: m.H, range: work.range, seed: seed, settings: { ...p },
-                      ...exportFile(m.map, m.W, m.H, work.range, p) });
+                      masks: m.masks, ...exportFile(m.map, m.W, m.H, work.range, p),
+                      ...exportMaskFiles(m.masks, m.W, m.H, p) });
           setLive(null);
           setJob({ phase: 'done' });
         }).catch(e => {
@@ -1398,24 +1746,34 @@
         });
       }
 
-      /* PNG for a finished run. Back to the input's height scale by default:
-         a 16 bit file counts 1 level per unit, an 8 bit file 257, the demo's
-         0..1 floats span the 16 bit range. */
+      /* The download for a finished run (PNG or .r16). Back to the input's
+         height scale by default: a 16 bit file counts 1 level per unit, an 8 bit
+         file 257, the demo's 0..1 floats span the 16 bit range. pngBlob is the
+         same heightmap as PNG, for the hand-off to the STL tool. */
       function exportFile(map, W, H, range, settings) {
         const ex = ERO.exportHeightmap(map, W, H, range,
           src.demo ? 65535 : src.bitDepth === 8 ? 257 : 1, src.demo ? 16 : src.bitDepth, settings);
-        const blob = new Blob([ex.png], { type: 'image/png' });
-        return { blob: blob, blobUrl: URL.createObjectURL(blob), size: blob.size, export: ex.export };
+        const blob = new Blob([ex.file], { type: ex.ext === 'png' ? 'image/png' : 'application/octet-stream' });
+        const pngBlob = ex.ext === 'png' ? blob : new Blob([ex.png], { type: 'image/png' });
+        return { blob: pngBlob, blobUrl: URL.createObjectURL(blob), size: blob.size, export: ex.export };
       }
 
-      /* changing the export options after a run re-encodes, no new simulation */
+      /* changing the export options after a run re-encodes, no new simulation;
+         the masks only follow a new export size */
+      const EXPORT_KEYS = ['outDepth', 'outScale', 'outFormat', 'outSize'];
       useEffect(() => {
         if (!result || !result.settings) return;
-        if (result.settings.outDepth === p.outDepth && result.settings.outScale === p.outScale) return;
+        if (EXPORT_KEYS.every(k => result.settings[k] === p[k])) return;
         URL.revokeObjectURL(result.blobUrl);
-        const settings = { ...result.settings, outDepth: p.outDepth, outScale: p.outScale };
-        setResult({ ...result, settings, ...exportFile(result.data, result.W, result.H, result.range, settings) });
-      }, [p.outDepth, p.outScale]);
+        const settings = { ...result.settings };
+        EXPORT_KEYS.forEach(k => { settings[k] = p[k]; });
+        let maskPart = {};
+        if (result.masks && result.settings.outSize !== p.outSize) {
+          if (result.maskFiles) ERO.MASK_NAMES.forEach(k => URL.revokeObjectURL(result.maskFiles[k].url));
+          maskPart = exportMaskFiles(result.masks, result.W, result.H, settings);
+        }
+        setResult({ ...result, settings, ...exportFile(result.data, result.W, result.H, result.range, settings), ...maskPart });
+      }, [p.outDepth, p.outScale, p.outFormat, p.outSize]);
 
       function cancel() {
         EROApp.cancel();
@@ -1426,8 +1784,14 @@
 
       const afterGrid = result || live;
       const shownGrid = view === 'after' && afterGrid ? afterGrid : (work && !work.flat ? work : null);
-      const fname = (src && src.name ? 'eroded_' + src.name.replace(/\.(png|jpe?g)$/i, '') : 'eroded_terrain')
-        + (result ? '_s' + result.seed : '') + '.png';
+      const fbase = (src && src.name ? 'eroded_' + src.name.replace(/\.(png|jpe?g)$/i, '') : 'eroded_terrain')
+        + (result ? '_s' + result.seed : '');
+      const ex = result && result.export;
+      const isR16 = !!(ex && ex.format === 'r16');
+      /* a RAW file carries no size, so the name does */
+      const fname = fbase + (isR16 ? '_' + ex.W + 'x' + ex.H + '.r16' : '.png');
+      const pngName = fbase + '.png';
+      const sizeOpts = work && !work.flat ? ['work', 'unity', 'unreal'].map(k => ({ k, ...ERO.exportSize(k, work.W, work.H) })) : [];
       /* link that repeats the finished run: settings, seed and, for the demo, its shape */
       const runLink = result && src ? location.origin + location.pathname + '?'
         + ERO.buildQuery(result.settings || p, { demo: src.demo ? src.demoSeed : null, seed: result.seed })
@@ -1577,8 +1941,20 @@
               <div className="ctl-group">
                 <p className="ctl-group-h">${T.grpExport}</p>
                 <div className="ero-grid">
+                  <label>${T.outFormat}
+                    <select className="tool-input" value=${p.outFormat} onChange=${e => set({ outFormat: e.target.value })}>
+                      <option value="png">${T.outFormatPng}</option>
+                      <option value="r16">${T.outFormatR16}</option>
+                    </select>
+                  </label>
+                  <label>${T.outSize}
+                    <select className="tool-input" value=${p.outSize} onChange=${e => set({ outSize: e.target.value })}>
+                      ${sizeOpts.map(o => html`<option key=${o.k} value=${o.k}>${o.k === 'work' ? T.outSizeWork(o.W, o.H) : o.k === 'unity' ? T.outSizeUnity(o.W) : T.outSizeUnreal(o.W)}</option>`)}
+                    </select>
+                  </label>
                   <label>${T.outDepth}
-                    <select className="tool-input" value=${p.outDepth} onChange=${e => set({ outDepth: e.target.value })}>
+                    <select className="tool-input" value=${p.outFormat === 'r16' ? '16' : p.outDepth} disabled=${p.outFormat === 'r16'}
+                            onChange=${e => set({ outDepth: e.target.value })}>
                       <option value="16">16 bit</option>
                       <option value="8">8 bit</option>
                       <option value="input">${T.outDepthInput}</option>
@@ -1592,6 +1968,7 @@
                   </label>
                 </div>
                 <p className="ero-sub" style=${{ margin: '.4rem 0 0' }}>${T.exportHint}</p>
+                <p className="ero-sub" style=${{ margin: '.4rem 0 0' }}>${T.formatHint}</p>
               </div>
             </details>
             </div>
@@ -1634,7 +2011,9 @@
             <!-- download -->
             ${job.phase === 'done' && result && (
               html`<div style=${{ marginTop: '1.2rem' }}>
-                <a href=${result.blobUrl} download=${fname} role="button" className="tool-btn">${ToolIcons.el("download")}${T.download(result.export ? result.export.depth : 16, ERO.formatBytes(result.size))}</a>${' '}
+                <a href=${result.blobUrl} download=${fname} role="button" className="tool-btn">${ToolIcons.el("download")}${isR16
+                  ? T.downloadR16(ex.W, ex.H, ERO.formatBytes(result.size))
+                  : T.download(ex ? ex.depth : 16, ERO.formatBytes(result.size))}</a>${' '}
                 <a href=${'/miscellaneous/tools/heightmap-to-stl.html?from=erosion' + (lang === 'de' ? '&lang=de' : '')}
                    role="button" className="tool-btn"
                    onClick=${e => {
@@ -1642,7 +2021,7 @@
                      const dest = e.currentTarget.href;
                      /* store first, navigate after; on failure navigate anyway
                         (the STL tool then simply starts empty, as before) */
-                     EROApp.handoffToStl(result.blob, fname).then(
+                     EROApp.handoffToStl(result.blob, pngName).then(
                        () => { location.href = dest; },
                        () => { location.href = dest; }
                      );
@@ -1661,7 +2040,21 @@
                 ${result.export && (result.export.mode === 'shift' || result.export.mode === 'scale') && html`<div className="ero-msg warn" style=${{ marginTop: '.6rem' }}>
                   ${result.export.mode === 'shift' ? T.exportShift(result.export.shift, NUM.format(Math.abs(result.export.shift))) : T.exportScale}
                 </div>`}
+                ${isR16 && (ex.W === ex.H
+                  ? html`<p className="ero-sub" style=${{ marginTop: '.6rem', marginBottom: '.3rem' }}>${T.r16Unity(ex.W)} ${T.r16Unreal}</p>`
+                  : html`<div className="ero-msg warn" style=${{ marginTop: '.6rem' }}>${T.r16NotSquare(ex.W, ex.H)}</div>`)}
                 <p className="ero-sub" style=${{ marginTop: '.4rem' }}>${T.doneNote}</p>
+                ${result.maskFiles && html`<div style=${{ marginTop: '1rem' }}>
+                  <h3 style=${{ fontSize: '1.05rem', margin: '0 0 .4rem' }}>${T.masksH}</h3>
+                  <p className="ero-sub" style=${{ maxWidth: '70ch' }}>${T.masksHint}</p>
+                  <div className="ero-masks">
+                    ${ERO.MASK_NAMES.map(k => html`<figure key=${k}>
+                      <img src=${result.maskFiles[k].url} alt=${T.maskName[k]} width=${result.maskFiles.W} height=${result.maskFiles.H} />
+                      <a href=${result.maskFiles[k].url} download=${fbase + '_' + k + '.png'} role="button" className="tool-btn tool-btn-sm">
+                        ${ToolIcons.el("download")}${T.downloadMask(T.maskName[k])}</a>
+                    </figure>`)}
+                  </div>
+                </div>`}
               </div>`
             )}
 
@@ -1676,6 +2069,7 @@
               <p><b>${T.help3h}</b> ${T.help3}</p>
               <p><b>${T.help4h}</b> ${T.help4}</p>
               <p><b>${T.help5h}</b> ${T.help5}</p>
+              <p><b>${T.help6h}</b> ${T.help6}</p>
             </div>
           </details>
         </div>
