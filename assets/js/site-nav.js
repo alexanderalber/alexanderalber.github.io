@@ -24,6 +24,17 @@
     }
   })();
 
+  function labelThemes(lang) {
+    var de = lang === 'de';
+    var labels = de ? { light: 'Hell', grey: 'Grau', dark: 'Dunkel' }
+                    : { light: 'Light', grey: 'Grey', dark: 'Dark' };
+    document.querySelectorAll('.theme-seg').forEach(function (b) {
+      b.title = labels[b.dataset.themeSet];
+      b.setAttribute('aria-label', de ? 'Design ' + b.title : b.title + ' theme');
+    });
+  }
+  labelThemes(el.lang);
+
   /* Theme switcher. A click flips data-theme right away and sets .theme-morph,
      so the colours travel over half a second. Pages carrying data-theme-live
      stay put and get a `themechange` event on window (canvas/WebGL tools re-read
@@ -41,7 +52,11 @@
     var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     var segs = document.querySelectorAll('.theme-seg');
     var mark = function (v) {
-      segs.forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-theme-set') === v); });
+      segs.forEach(function (b) {
+        var active = b.getAttribute('data-theme-set') === v;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', active);
+      });
     };
     mark(cur);
     segs.forEach(function (btn) {
@@ -59,7 +74,7 @@
           mark(v);
         };
         if (live) {
-          history.replaceState(null, '', url.href);
+          history.replaceState(history.state, '', url.href);
           if (!still && document.startViewTransition) {
             // GPU cross-fade of two page snapshots. The .theme-morph fallback
             // transitions every element instead, which janks on DOM-heavy
@@ -341,7 +356,11 @@
     if (l !== 'en' && l !== 'de') { try { l = localStorage.getItem('lang') || def; } catch (e) { l = def; } }
     el.lang = l;
     var mark = function (v) {
-      segs.forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-lang') === v); });
+      segs.forEach(function (b) {
+        var active = b.getAttribute('data-lang') === v;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', active);
+      });
     };
     /* Everything outside the app that carries both wordings inline: the
        breadcrumb crumbs (site-wide "Miscellaneous"/"Sonstiges" plus the tool's
@@ -351,6 +370,7 @@
        swap lands before the first paint. Only the header exists at that point,
        which is the intended scope; page content brings its own strings. */
     var relabel = function (v) {
+      labelThemes(v);
       document.querySelectorAll('[data-en][data-de]').forEach(function (e) {
         e.textContent = v === 'en' ? e.dataset.en : e.dataset.de;
       });
@@ -370,7 +390,7 @@
         var url = new URL(location.href);
         if (lang === def) url.searchParams.delete('lang'); else url.searchParams.set('lang', lang);
         if (window.__setLang) {
-          history.replaceState(null, '', url.href);
+          history.replaceState(history.state, '', url.href);
           var swap = function () {
             el.lang = lang;
             mark(lang);
