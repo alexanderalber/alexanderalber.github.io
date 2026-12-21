@@ -40,13 +40,10 @@
      stay put and get a `themechange` event on window (canvas/WebGL tools re-read
      the palette on it); pages without the flag reload once the morph has landed.
 
-     Two attributes, not one. data-skin carries what the user picked (light,
-     dark, grey), data-theme only its polarity (light or dark). Grey is a dark
-     skin, so it inherits Pico's dark block and the dark --tool-* ladder and
-     overrides from there; the tools that branch on data-theme keep reading a
-     value they understand. POLARITY is the single place that maps the two. */
+     data-skin carries the selection. data-theme carries only its polarity,
+     so tools branching on light or dark can share the same palette logic. */
   (function () {
-    var POLARITY = { light: 'light', dark: 'dark', grey: 'dark' };
+    var POLARITY = { light: 'light', dark: 'dark', grey: 'dark', deco: 'dark' };
     var cur = el.dataset.skin || el.dataset.theme, def = el.dataset.themeDefault || 'dark';
     var live = el.hasAttribute('data-theme-live');
     var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -59,42 +56,92 @@
       });
     };
     mark(cur);
+    var fixed = el.hasAttribute('data-fixed-dark');
+    var base = el.dataset.baseSkin || (cur === 'deco' ? def : cur);
+    function switchSkin(v, url) {
+      var apply = function () {
+        el.dataset.skin = v;
+        el.dataset.theme = POLARITY[v] || 'dark';
+        el.style.colorScheme = el.dataset.theme;
+        cur = v;
+        mark(v);
+      };
+      if (live) {
+        history.replaceState(history.state, '', url.href);
+        if (!still && document.startViewTransition) {
+          // GPU cross-fade of two page snapshots. The .theme-morph fallback
+          // transitions every element instead, which janks on DOM-heavy
+          // pages (Namenfinder); duration lives in custom.css.
+          document.startViewTransition(function () {
+            apply();
+            window.dispatchEvent(new CustomEvent('themechange', { detail: { theme: v } }));
+          });
+        } else {
+          if (!still) el.classList.add('theme-morph');
+          apply();
+          window.dispatchEvent(new CustomEvent('themechange', { detail: { theme: v } }));
+          setTimeout(function () { el.classList.remove('theme-morph'); }, 600);
+        }
+      } else {
+        if (!still) el.classList.add('theme-morph');
+        apply();
+        setTimeout(function () { location.replace(url.href); }, still ? 0 : 500);
+      }
+    }
     segs.forEach(function (btn) {
       btn.onclick = function () {
         var v = btn.getAttribute('data-theme-set');
         if (v === cur) return;
-        try { localStorage.setItem('theme', v); } catch (e) {}
+        base = v;
+        try {
+          localStorage.removeItem('deco');
+          localStorage.setItem('theme', v);
+        } catch (e) {}
         var url = new URL(location.href);
         if (v === def) url.searchParams.delete('theme'); else url.searchParams.set('theme', v);
-        var apply = function () {
-          el.dataset.skin = v;
-          el.dataset.theme = POLARITY[v] || 'dark';
-          el.style.colorScheme = el.dataset.theme;
-          cur = v;
-          mark(v);
-        };
-        if (live) {
-          history.replaceState(history.state, '', url.href);
-          if (!still && document.startViewTransition) {
-            // GPU cross-fade of two page snapshots. The .theme-morph fallback
-            // transitions every element instead, which janks on DOM-heavy
-            // pages (Namenfinder); duration lives in custom.css.
-            document.startViewTransition(function () {
-              apply();
-              window.dispatchEvent(new CustomEvent('themechange', { detail: { theme: v } }));
-            });
-          } else {
-            if (!still) el.classList.add('theme-morph');
-            apply();
-            window.dispatchEvent(new CustomEvent('themechange', { detail: { theme: v } }));
-            setTimeout(function () { el.classList.remove('theme-morph'); }, 600);
-          }
-        } else {
-          if (!still) el.classList.add('theme-morph');
-          apply();
-          setTimeout(function () { location.replace(url.href); }, still ? 0 : 500);
-        }
+        switchSkin(v, url);
       };
+    });
+
+    function setOverlay(enabled) {
+      var normal = fixed ? el.dataset.themeDefault || 'dark' : base;
+      switchSkin(enabled ? 'deco' : normal, new URL(location.href));
+    }
+
+    // Keep only a match length. Ignore editors and modified keystrokes.
+    var sequence = '1925', step = 0, last = 0;
+    function reset() { step = 0; }
+    window.addEventListener('blur', reset);
+    document.addEventListener('focusin', reset);
+    document.addEventListener('keydown', function (e) {
+      var target = e.composedPath()[0];
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.isComposing || e.repeat ||
+          e.defaultPrevented || target.isContentEditable ||
+          (target.closest && target.closest('input, textarea, select, [role="textbox"], [role="spinbutton"], [role="combobox"]'))) {
+        reset();
+        return;
+      }
+      if (e.timeStamp - last > 1500) reset();
+      last = e.timeStamp;
+      step = e.key === sequence[step] ? step + 1 : (e.key === sequence[0] ? 1 : 0);
+      if (step !== sequence.length) return;
+      reset();
+      e.preventDefault();
+      window.dispatchEvent(new Event('decotoggle'));
+      var enable = el.dataset.skin !== 'deco';
+      try {
+        if (enable) localStorage.setItem('deco', '1');
+        else localStorage.removeItem('deco');
+      } catch (err) {}
+      setOverlay(enable);
+    }, true);
+    window.addEventListener('pageshow', function (e) {
+      if (!e.persisted) return;
+      var enabled;
+      try { enabled = localStorage.getItem('deco') === '1'; } catch (err) { return; }
+      if (enabled !== (el.dataset.skin === 'deco')) {
+        setOverlay(enabled);
+      }
     });
   })();
 
