@@ -88,9 +88,10 @@ UPNG.toRGBA8.decodeImage = function(data, w, h, out)
 	}
 	else if(ctype==0) {	// gray
 		var tr = out.tabs["tRNS"] ? out.tabs["tRNS"] : -1;
-		if(depth== 1) for(var i=0; i<area; i++) {  var gr=255*((data[i>>3]>>(7 -((i&7)   )))& 1), al=(gr==tr*255)?0:255;  bf32[i]=(al<<24)|(gr<<16)|(gr<<8)|gr;  }
-		if(depth== 2) for(var i=0; i<area; i++) {  var gr= 85*((data[i>>2]>>(6 -((i&3)<<1)))& 3), al=(gr==tr* 85)?0:255;  bf32[i]=(al<<24)|(gr<<16)|(gr<<8)|gr;  }
-		if(depth== 4) for(var i=0; i<area; i++) {  var gr= 17*((data[i>>1]>>(4 -((i&1)<<2)))&15), al=(gr==tr* 17)?0:255;  bf32[i]=(al<<24)|(gr<<16)|(gr<<8)|gr;  }
+		// LOCAL CHANGE (alber.me, 2026-12): 1, 2 and 4 bit go row by row, because every PNG row starts on a new byte
+		if(depth== 1) for(var y=0; y<h; y++) {  var s0=y*bpl, t0=y*w;  for(var i=0; i<w; i++) {  var gr=255*((data[s0+(i>>3)]>>(7 -((i&7)   )))& 1), al=(gr==tr*255)?0:255;  bf32[t0+i]=(al<<24)|(gr<<16)|(gr<<8)|gr;  }  }
+		if(depth== 2) for(var y=0; y<h; y++) {  var s0=y*bpl, t0=y*w;  for(var i=0; i<w; i++) {  var gr= 85*((data[s0+(i>>2)]>>(6 -((i&3)<<1)))& 3), al=(gr==tr* 85)?0:255;  bf32[t0+i]=(al<<24)|(gr<<16)|(gr<<8)|gr;  }  }
+		if(depth== 4) for(var y=0; y<h; y++) {  var s0=y*bpl, t0=y*w;  for(var i=0; i<w; i++) {  var gr= 17*((data[s0+(i>>1)]>>(4 -((i&1)<<2)))&15), al=(gr==tr* 17)?0:255;  bf32[t0+i]=(al<<24)|(gr<<16)|(gr<<8)|gr;  }  }
 		if(depth== 8) for(var i=0; i<area; i++) {  var gr=data[i  ] , al=(gr           ==tr)?0:255;  bf32[i]=(al<<24)|(gr<<16)|(gr<<8)|gr;  }
 		if(depth==16) for(var i=0; i<area; i++) {  var gr=data[i<<1], al=(rs(data,i<<1)==tr)?0:255;  bf32[i]=(al<<24)|(gr<<16)|(gr<<8)|gr;  }
 	}
@@ -230,7 +231,7 @@ UPNG.decode._readInterlace = function(data, out)
 		var cr = starting_row[pass];  while(cr<h) {  cr+=ri;  sh++;  }
 		var cc = starting_col[pass];  while(cc<w) {  cc+=ci;  sw++;  }
 		var bpll = Math.ceil(sw*bpp/8);
-		UPNG.decode._filterZero(data, out, di, sw, sh);
+		if(sw*sh!=0) UPNG.decode._filterZero(data, out, di, sw, sh);	// LOCAL CHANGE (alber.me, 2026-12): an empty pass has no filter bytes
 
 		var y=0, row = starting_row[pass];
 		while(row<h)
@@ -242,7 +243,7 @@ UPNG.decode._readInterlace = function(data, out)
 			{
 				if(bpp==1) {
 					var val = data[cdi>>3];  val = (val>>(7-(cdi&7)))&1;
-					img[row*bpl + (col>>3)] |= (val << (7-((col&3)<<0)));
+					img[row*bpl + (col>>3)] |= (val << (7-((col&7)<<0)));	// LOCAL CHANGE (alber.me, 2026-12): was col&3
 				}
 				if(bpp==2) {
 					var val = data[cdi>>3];  val = (val>>(6-(cdi&7)))&3;

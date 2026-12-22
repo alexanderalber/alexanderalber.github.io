@@ -17,6 +17,7 @@
   <link rel="icon" href="/assets/img/favicon.svg" type="image/svg+xml">
 
   <style>
+    .h2s-dragover{outline:2px dashed var(--pico-primary);outline-offset:6px;border-radius:8px}
     .h2s-drop{border:2px dashed var(--pico-muted-border-color);border-radius:12px;padding:2rem 1rem;text-align:center;cursor:pointer;transition:border-color .15s,background .15s}
     .h2s-drop:hover,.h2s-drop.drag{border-color:var(--pico-primary);background:var(--pico-card-background-color)}
     .h2s-drop p{margin:0}
@@ -217,18 +218,39 @@
       return 4 * (h - 1) * (w - 1) + 4 * (w - 1) + 4 * (h - 1);
     }
 
-    /* estimate STL bytes for the whole tile set at given (downsampled) dims */
+    /* tile counts per direction: whole numbers from 1 to MAX_TILES */
+    var MAX_TILES = 20;
+    function tilesValid(n) {
+      return Number.isInteger(n) && n >= 1 && n <= MAX_TILES;
+    }
+    function clampTiles(n) {
+      return Math.min(MAX_TILES, Math.max(1, Math.round(+n) || 1));
+    }
+
+    /* estimate STL bytes for the whole tile set at given (downsampled) dims.
+       maxFaces/maxBytes: largest tile, minW/minH: smallest tile in pixels */
     function estimate(W, H, tilesX, tilesY) {
       var perTile = [];
-      var total = 0;
+      var total = 0, maxFaces = 0, maxBytes = 0, minW = Infinity, minH = Infinity;
       for (var r = 0; r < tilesY; r++) for (var c = 0; c < tilesX; c++) {
         var s = tileSpan(W, H, tilesX, tilesY, r, c);
         var f = facesForSpan(s.w, s.h);
         var bytes = 84 + 50 * f;
         perTile.push({ faces: f, bytes: bytes, w: s.w, h: s.h });
         total += bytes;
+        if (f > maxFaces) maxFaces = f;
+        if (bytes > maxBytes) maxBytes = bytes;
+        if (s.w < minW) minW = s.w;
+        if (s.h < minH) minH = s.h;
       }
-      return { perTile: perTile, totalBytes: total };
+      return { perTile: perTile, totalBytes: total, maxFaces: maxFaces, maxBytes: maxBytes, minW: minW, minH: minH };
+    }
+
+    /* A dimple needs a few mesh cells. With one cell per wave every vertex sits
+       on a zero of the sine and the dimples disappear. est: from estimate() */
+    var MIN_CELLS_PER_WAVE = 4;
+    function dimplesTooFine(est, wavesX, wavesY) {
+      return (est.minW - 1) < wavesX * MIN_CELLS_PER_WAVE || (est.minH - 1) < wavesY * MIN_CELLS_PER_WAVE;
     }
 
     /* stride sampling, like numpy hm[::f, ::f] */
@@ -266,6 +288,49 @@
       return { min: mn, max: mx };
     }
 
+    /* Height range of the pixels that stride sampling keeps, transparent ones
+       left out. hm: {data, width, height, mask}. mask is null for an opaque
+       image, else 1 marks a fully transparent pixel. No valid pixel at all
+       gives min Infinity and max -Infinity. */
+    function sampleRange(hm, f) {
+      var d = hm.data, m = hm.mask, W = hm.width, H = hm.height;
+      var mn = Infinity, mx = -Infinity;
+      for (var y = 0; y < H; y += f) for (var i = y * W, e = i + W; i < e; i += f) {
+        if (m && m[i]) continue;
+        var v = d[i];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+      }
+      return { min: mn, max: mx };
+    }
+
+    /* Heights for the mesh: subsampled, with their own range. Transparent
+       pixels take the lowest terrain height, which is the brightest value when
+       inverted. An opaque image at f = 1 passes through without a copy. */
+    function sampleHeights(hm, f, invert) {
+      var r = sampleRange(hm, f);
+      var ds = downsample(hm.data, hm.width, hm.height, f);
+      var out = ds.data;
+      if (hm.mask) {
+        if (out === hm.data) out = new Float32Array(out);
+        var m = downsample(hm.mask, hm.width, hm.height, f).data;
+        var low = invert ? r.max : r.min;
+        for (var i = 0; i < out.length; i++) if (m[i]) out[i] = low;
+      }
+      return { data: out, W: ds.W, H: ds.H, min: r.min, max: r.max };
+    }
+
+    /* A terrain export from the Regensburg sun tool carries its scale in the
+       file name (..._{cols}x{rows}px_{cs}mpx_{lo}-{hi}m.png). Browsers add
+       " (1)" before the extension to a second download.
+       -> {cs: meters per pixel, lo, hi} | null */
+    function parseScaleName(name) {
+      var m = /_(\d+)x(\d+)px_([\d.]+)mpx_(\d+)-(\d+)m(?: ?\(\d+\))?\.png$/i.exec(name || '');
+      if (!m) return null;
+      var cs = parseFloat(m[3]), lo = parseInt(m[4], 10), hi = parseInt(m[5], 10);
+      return cs > 0 && hi > lo ? { cs: cs, lo: lo, hi: hi } : null;
+    }
+
     /* ---------- mesh generation (1:1 port of 3_3d_print_dellen.py) ---------- */
     /* opts: {tilesX, tilesY, widthMM, depthMM, baseMM, heightMM, hMin, hMax, invert: bool,
               dimples: null | {depthMM, wavesX, wavesY}, rotate: bool} */
@@ -290,7 +355,7 @@
         for (var c = 0; c < w; c++) {
           var x = w === 1 ? 0 : c * tileW / (w - 1);
           var hv = hm[(s.y0 + r) * W + (s.x0 + c)];
-          var t = (hv - opts.hMin) / range;
+          var t = range > 0 ? (hv - opts.hMin) / range : 0;   // flat: no NaN
           if (opts.invert) t = 1 - t;           // dark is high, bright is low
           var z = opts.baseMM + t * zSpan;
           var i = (r * w + c) * 3;
@@ -350,16 +415,15 @@
       }
 
       if (opts.rotate) {
-        // vase mode: (x, y, z) -> (z, y, x), winding flipped
+        // vase mode: 90 degree turn around the y axis, (x, y, z) -> (z, y, xMax - x).
+        // The tile stands on its right edge with the terrain facing +x. This is a
+        // true rotation (determinant +1), so the winding stays. Swapping x and z
+        // instead would print the mirror image of the terrain.
+        var xMax = verts[(w - 1) * 3];          // as computed above, so the bed is at exactly 0
         for (var v = 0; v < verts.length; v += 3) {
           var tmp = verts[v];
           verts[v] = verts[v + 2];
-          verts[v + 2] = tmp;
-        }
-        for (var f = 0; f < faces.length; f += 3) {
-          var t2 = faces[f];
-          faces[f] = faces[f + 2];
-          faces[f + 2] = t2;
+          verts[v + 2] = xMax - tmp;
         }
       }
 
@@ -420,8 +484,48 @@
       return out;
     }
 
-    /* img: result of UPNG.decode -> {data Float32Array, width, height, bitDepth} */
+    /* transp(i) -> true for a fully transparent pixel.
+       -> {mask: Uint8Array | null (nothing transparent), transparent: count} */
+    function buildMask(n, transp) {
+      var mask = null, count = 0;
+      for (var i = 0; i < n; i++) if (transp(i)) {
+        if (!mask) mask = new Uint8Array(n);
+        mask[i] = 1; count++;
+      }
+      return { mask: mask, transparent: count };
+    }
+
+    function maskFromRGBA8(rgba, n) {
+      return buildMask(n, function (i) { return rgba[i * 4 + 3] === 0; });
+    }
+
+    /* img: result of UPNG.decode
+       -> {data Float32Array, width, height, bitDepth, mask, transparent} */
     function heightmapFromUPNG(img, toRGBA8) {
+      var hm = heightsFromUPNG(img, toRGBA8);
+      var n = hm.width * hm.height, d = new Uint8Array(img.data);
+      var key = img.tabs ? img.tabs.tRNS : null;     // PNG transparency by color key, 0 is a valid key
+      var none = { mask: null, transparent: 0 }, m = none;
+      if (img.ctype === 0) {
+        if (key != null) {
+          // heights below 8 bit arrive scaled to 0..255
+          var kv = img.depth < 8 ? key * 255 / ((1 << img.depth) - 1) : key;
+          m = buildMask(n, function (i) { return hm.data[i] === kv; });
+        }
+      } else if (img.depth === 16) {
+        if (img.ctype === 4) m = buildMask(n, function (i) { return !d[i * 4 + 2] && !d[i * 4 + 3]; });
+        else if (img.ctype === 6) m = buildMask(n, function (i) { return !d[i * 8 + 6] && !d[i * 8 + 7]; });
+        else if (key) m = buildMask(n, function (i) {
+          var j = i * 6;
+          return ((d[j] << 8) | d[j + 1]) === key[0] && ((d[j + 2] << 8) | d[j + 3]) === key[1] && ((d[j + 4] << 8) | d[j + 5]) === key[2];
+        });
+      } else {
+        m = maskFromRGBA8(hm.rgba, n);
+      }
+      return { data: hm.data, width: hm.width, height: hm.height, bitDepth: hm.bitDepth, mask: m.mask, transparent: m.transparent };
+    }
+
+    function heightsFromUPNG(img, toRGBA8) {
       var W = img.width, H = img.height, n = W * H;
       var d = new Uint8Array(img.data);
       var out, i, j;
@@ -454,7 +558,7 @@
       }
       // everything else (palette, low bit depths, 8 bit RGB(A), gray+alpha): via RGBA8
       var rgba = new Uint8Array(toRGBA8(img)[0]);
-      return { data: lumFromRGBA8(rgba, n), width: W, height: H, bitDepth: 8 };
+      return { data: lumFromRGBA8(rgba, n), width: W, height: H, bitDepth: 8, rgba: rgba };
     }
 
     function formatBytes(b) {
@@ -469,14 +573,22 @@
       linIndices: linIndices,
       tileSpan: tileSpan,
       facesForSpan: facesForSpan,
+      MAX_TILES: MAX_TILES,
+      tilesValid: tilesValid,
+      clampTiles: clampTiles,
       estimate: estimate,
+      dimplesTooFine: dimplesTooFine,
       downsample: downsample,
       flipud: flipud,
       minMax: minMax,
+      sampleRange: sampleRange,
+      sampleHeights: sampleHeights,
+      parseScaleName: parseScaleName,
       buildTileMesh: buildTileMesh,
       writeSTL: writeSTL,
       sniffFormat: sniffFormat,
       lumFromRGBA8: lumFromRGBA8,
+      maskFromRGBA8: maskFromRGBA8,
       heightmapFromUPNG: heightmapFromUPNG,
       formatBytes: formatBytes
     };
@@ -495,18 +607,25 @@
   var H2SApp = {
     sleep: function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); },
 
-    /* -> Promise<{data, width, height, bitDepth, name}>, rejects with {code, fmt} */
+    /* -> Promise<{data, width, height, bitDepth, mask, transparent, name}>,
+       rejects with {code, fmt}; code is format, decode or transparent */
     decodeFile: async function (file) {
+      const hm = await H2SApp.decodePixels(file);
+      if (hm.transparent === hm.width * hm.height) throw { code: 'transparent' };
+      H2S.flipud(hm.data, hm.width, hm.height);
+      if (hm.mask) H2S.flipud(hm.mask, hm.width, hm.height);
+      hm.name = file.name;
+      return hm;
+    },
+
+    decodePixels: async function (file) {
       const buf = await file.arrayBuffer();
       const bytes = new Uint8Array(buf);
       const fmt = H2S.sniffFormat(bytes);
       if (fmt === 'tiff' || fmt === 'exr' || fmt === 'unknown') throw { code: 'format', fmt: fmt };
       if (fmt === 'png') {
         try {
-          const img = UPNG.decode(buf);
-          const hm = H2S.heightmapFromUPNG(img, UPNG.toRGBA8);
-          H2S.flipud(hm.data, hm.width, hm.height);
-          return { data: hm.data, width: hm.width, height: hm.height, bitDepth: hm.bitDepth, name: file.name };
+          return H2S.heightmapFromUPNG(UPNG.decode(buf), UPNG.toRGBA8);
         } catch (e) { /* fall through to canvas (8 bit) */ }
       }
       // JPEG, or a PNG that UPNG could not handle: browser decodes, 8 bit only
@@ -523,9 +642,9 @@
         const ctx = cv.getContext('2d', { willReadFrequently: true });
         ctx.drawImage(el, 0, 0);
         const rgba = ctx.getImageData(0, 0, cv.width, cv.height).data;
-        const data = H2S.lumFromRGBA8(rgba, cv.width * cv.height);
-        H2S.flipud(data, cv.width, cv.height);
-        return { data: data, width: cv.width, height: cv.height, bitDepth: 8, name: file.name };
+        const n = cv.width * cv.height;
+        return Object.assign({ data: H2S.lumFromRGBA8(rgba, n), width: cv.width, height: cv.height, bitDepth: 8 },
+          H2S.maskFromRGBA8(rgba, n));
       } finally {
         URL.revokeObjectURL(url);
       }
@@ -535,9 +654,8 @@
        cb: {onTile(i, total), onZip(), cancelled() -> bool, readme(W, H) -> string}
        -> Promise<{blob, size} | null (cancelled)> */
     generateAll: async function (hm, factor, tilesX, tilesY, meshOpts, cb) {
-      const ds = H2S.downsample(hm.data, hm.width, hm.height, factor);
-      const mm = H2S.minMax(ds.data);
-      const opts = Object.assign({}, meshOpts, { hMin: mm.min, hMax: mm.max });
+      const ds = H2S.sampleHeights(hm, factor, meshOpts.invert);
+      const opts = Object.assign({}, meshOpts, { hMin: ds.min, hMax: ds.max });
       const entries = [];
       const total = tilesX * tilesY;
       let i = 0;
@@ -546,12 +664,15 @@
           if (cb.cancelled()) return null;
           cb.onTile(++i, total);
           await H2SApp.sleep(0);
+          if (cb.cancelled()) return null;
           const mesh = H2S.buildTileMesh(ds.data, ds.W, ds.H, opts, r, c);
           entries.push({ name: 'tile_' + r + '_' + c + '.stl', data: new Uint8Array(H2S.writeSTL(mesh)) });
         }
       }
+      if (cb.cancelled()) return null;
       cb.onZip();
       await H2SApp.sleep(30);
+      if (cb.cancelled()) return null;
       entries.push({ name: 'README.txt', data: new TextEncoder().encode(cb.readme(ds.W, ds.H)) });
       const blob = new Blob(H2S.buildZipParts(entries), { type: 'application/zip' });
       return { blob: blob, size: blob.size };
@@ -600,7 +721,7 @@
         wavesX: 'Waves per tile (X)',
         wavesY: 'Waves per tile (Y)',
         rotate: 'Rotate tiles 90° for vase mode',
-        rotateHint: 'Use this to print each tile standing upright, e.g. in spiral or vase mode. The STL files then have every tile tipped onto its side (x and z swapped). The 3D preview always shows the terrain lying flat.',
+        rotateHint: 'Use this to print each tile standing upright, e.g. in spiral or vase mode. In the STL files, every tile is turned by 90° and stands on its right edge. The terrain then faces right. The 3D preview always shows the terrain lying flat.',
         estTile: (w, d, h) => `Tile footprint: ${w} × ${d} mm, up to ${h} mm tall`,
         estTileRot: (w, d, h) => `Tile in the rotated STL: up to ${h} × ${d} mm on the bed, ${w} mm tall`,
         estTris: (t) => `Triangles per tile: ~${t}`,
@@ -611,10 +732,16 @@
         errFlat: 'All pixels in this image have the same value. A completely flat image gives no terrain.',
         errBase: 'Z must be larger than the base thickness.',
         errDimple: 'Dimple depth must be smaller than the base thickness. Deeper dimples would cut through the terrain surface.',
-        errPositive: 'X, Y, Z, base thickness and tile counts must be positive numbers.',
+        errDimplePos: 'Dimple depth must be greater than 0.',
+        errWaves: 'Waves per tile must be whole numbers of at least 1.',
+        warnCoarse: 'The mesh is too coarse for this many dimples. The dimples become shallow or disappear. Choose a finer "Mesh resolution" or fewer "Waves per tile".',
+        errPositive: 'X, Y, Z and base thickness must be positive numbers.',
+        errTiles: (max) => `Tile columns and tile rows must be whole numbers from 1 to ${max}.`,
         errFormat: (fmt) => fmt === 'tiff' || fmt === 'exr'
           ? `This looks like a ${fmt.toUpperCase()} file. Please export your heightmap as PNG (16 bit recommended) and try again.`
           : 'This file format is not supported. Please use PNG (8 or 16 bit) or JPEG.',
+        errTransparent: 'This image is fully transparent. It contains no terrain.',
+        transparentNote: (n) => `Fully transparent pixels: ${n}. They do not count toward the height range. In the model they sit at the lowest terrain height.`,
         errDecode: 'The image could not be decoded. Please try a different export, ideally a non-interlaced PNG.',
         preview: '3D preview',
         previewHint: 'Drag to orbit, scroll to zoom. The preview uses a coarser mesh. The exported STLs use the chosen "Mesh resolution".',
@@ -628,6 +755,7 @@
         hobbyNote: 'Personal hobby project, non-commercial, no warranty.',
         doneNote: 'Files are named tile_ROW_COLUMN.stl. Row 0 is the lower edge of the image. The ZIP also contains a README with all parameters.',
         cancelled: 'Canceled.',
+        changed: 'Canceled because the settings or the image changed.',
         helpTitle: 'Notes on printing',
         help1h: 'Seams and heights.',
         help1: 'Neighboring tiles share their edge points, so the seams line up exactly. One height scale applies to the whole map. A tile full of lowland stays low.',
@@ -644,7 +772,7 @@
           `Heights: ${p.invert ? 'inverted (dark is high)' : 'bright is high'}`,
           `Tiles: ${p.tilesX} columns x ${p.tilesY} rows`,
           `Dimples: ${p.dimples ? `yes, depth ${p.dimpleDepth} mm, ${p.wavesX} x ${p.wavesY} waves per tile` : 'no'}`,
-          `Vase mode rotation: ${p.rotate ? 'yes (tiles tipped onto their side, x/z swapped)' : 'no'}`,
+          `Vase mode rotation: ${p.rotate ? 'yes (each tile stands on its right edge, terrain facing right)' : 'no'}`,
           '',
           'Naming: tile_ROW_COLUMN.stl. Row 0 is the lower edge of the source image,',
           'column 0 its left edge. Adjacent tiles share their edge vertices, so the',
@@ -679,7 +807,7 @@
         wavesX: 'Wellen pro Kachel (X)',
         wavesY: 'Wellen pro Kachel (Y)',
         rotate: 'Kacheln für den Vasenmodus um 90° drehen',
-        rotateHint: 'Damit lässt sich jede Kachel stehend drucken, z.B. im Spiral- oder Vasenmodus. In den STL-Dateien liegt dann jede Kachel auf der Seite (x und z getauscht). Die 3D-Vorschau zeigt das Gelände immer liegend.',
+        rotateHint: 'Damit lässt sich jede Kachel stehend drucken, z.B. im Spiral- oder Vasenmodus. In den STL-Dateien ist jede Kachel um 90° gedreht und steht auf ihrer rechten Kante. Das Gelände zeigt dann nach rechts. Die 3D-Vorschau zeigt das Gelände immer liegend.',
         estTile: (w, d, h) => `Kachelgrundfläche: ${w} × ${d} mm, bis zu ${h} mm hoch`,
         estTileRot: (w, d, h) => `Kachel in der gedrehten STL: bis zu ${h} × ${d} mm Grundfläche, ${w} mm hoch`,
         estTris: (t) => `Dreiecke pro Kachel: ~${t}`,
@@ -690,10 +818,16 @@
         errFlat: 'Alle Pixel dieses Bildes haben denselben Wert. Aus einem komplett flachen Bild entsteht kein Gelände.',
         errBase: 'Z muss größer sein als die Basisdicke.',
         errDimple: 'Die Dellentiefe muss kleiner sein als die Basisdicke. Tiefere Dellen würden die Geländeoberfläche durchstoßen.',
-        errPositive: 'X, Y, Z, Basisdicke und Kachelanzahl müssen positive Zahlen sein.',
+        errDimplePos: 'Die Dellentiefe muss größer als 0 sein.',
+        errWaves: 'Die Wellen pro Kachel müssen ganze Zahlen ab 1 sein.',
+        warnCoarse: 'Das Mesh ist zu grob für so viele Dellen. Die Dellen werden flacher oder verschwinden. Wähle eine feinere „Mesh-Auflösung“ oder weniger „Wellen pro Kachel“.',
+        errPositive: 'X, Y, Z und Basisdicke müssen positive Zahlen sein.',
+        errTiles: (max) => `Kachelspalten und Kachelreihen müssen ganze Zahlen von 1 bis ${max} sein.`,
         errFormat: (fmt) => fmt === 'tiff' || fmt === 'exr'
           ? `Das sieht nach einer ${fmt.toUpperCase()}-Datei aus. Bitte die Höhenkarte als PNG exportieren (16 Bit empfohlen) und erneut versuchen.`
           : 'Dieses Dateiformat wird nicht unterstützt. Bitte PNG (8 oder 16 Bit) oder JPEG verwenden.',
+        errTransparent: 'Dieses Bild ist vollständig transparent. Es enthält kein Gelände.',
+        transparentNote: (n) => `Vollständig transparente Pixel: ${n}. Sie zählen nicht zum Höhenbereich. Im Modell liegen sie auf der tiefsten Geländehöhe.`,
         errDecode: 'Das Bild ließ sich nicht lesen. Exportiere es erneut, am besten als PNG mit deaktivierter Option „Interlacing“.',
         preview: '3D-Vorschau',
         previewHint: 'Ziehen zum Drehen, Scrollen zum Zoomen. Die Vorschau nutzt ein gröberes Mesh. Die exportierten STLs nutzen die gewählte „Mesh-Auflösung“.',
@@ -707,6 +841,7 @@
         hobbyNote: 'Privates Hobbyprojekt, unkommerziell, ohne Gewähr.',
         doneNote: 'Dateien heißen tile_REIHE_SPALTE.stl. Reihe 0 ist der untere Bildrand. Im ZIP liegt außerdem eine README mit allen Parametern.',
         cancelled: 'Abgebrochen.',
+        changed: 'Abgebrochen, weil sich die Einstellungen oder das Bild geändert haben.',
         helpTitle: 'Hinweise zum Druck',
         help1h: 'Nähte und Höhen.',
         help1: 'Benachbarte Kacheln teilen sich ihre Randpunkte. Die Nähte passen deshalb exakt. Für die ganze Karte gilt ein gemeinsamer Höhenmaßstab. Eine Kachel voller Tiefland bleibt niedrig.',
@@ -723,7 +858,7 @@
           `Höhen: ${p.invert ? 'invertiert (dunkel ist hoch)' : 'hell ist hoch'}`,
           `Kacheln: ${p.tilesX} Spalten x ${p.tilesY} Reihen`,
           `Dellen: ${p.dimples ? `ja, Tiefe ${p.dimpleDepth} mm, ${p.wavesX} x ${p.wavesY} Wellen pro Kachel` : 'nein'}`,
-          `Drehung für den Vasenmodus: ${p.rotate ? 'ja (Kacheln auf die Seite gekippt, x/z getauscht)' : 'nein'}`,
+          `Drehung für den Vasenmodus: ${p.rotate ? 'ja (jede Kachel steht auf ihrer rechten Kante, Gelände zeigt nach rechts)' : 'nein'}`,
           '',
           'Benennung: tile_REIHE_SPALTE.stl. Reihe 0 ist der untere Rand des Quellbilds,',
           'Spalte 0 der linke Rand. Benachbarte Kacheln teilen sich ihre Randvertices,',
@@ -736,6 +871,7 @@
       const hostRef = useRef(null);
       const stateRef = useRef(null);
       const rebuildRef = useRef(null);
+      const viewRef = useRef(null);                // image and model size the camera was last set for
       const [webgl, setWebgl] = useState(true);
 
       useEffect(() => {
@@ -749,7 +885,8 @@
           } catch (e) { setWebgl(false); return; }
           const host = hostRef.current;
           const wpx = host.clientWidth || 600;
-          const hpx = Math.max(300, Math.round(wpx * 0.55));
+          const heightFor = (w) => Math.max(300, Math.round(w * 0.55));
+          const hpx = heightFor(wpx);
           renderer.setSize(wpx, hpx);
           renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
           host.style.height = hpx + 'px';
@@ -774,7 +911,21 @@
             controls.update();
             renderer.render(scene, camera);
           })();
-          stateRef.current.stop = () => cancelAnimationFrame(raf);
+          // The frame follows the page width (window size, phone rotation).
+          let lastW = wpx;
+          const ro = new ResizeObserver(() => {
+            const w = host.clientWidth;
+            if (!w || w === lastW) return;
+            lastW = w;
+            const h = heightFor(w);
+            host.style.height = h + 'px';
+            renderer.setSize(w, h);
+            camera.aspect = w / h;
+            camera.updateProjectionMatrix();
+            renderer.render(scene, camera);
+          });
+          ro.observe(host);
+          stateRef.current.stop = () => { cancelAnimationFrame(raf); ro.disconnect(); };
           if (rebuildRef.current) rebuildRef.current();
         }
         if (window.THREE) init();
@@ -813,12 +964,12 @@
           if (c.geometry) c.geometry.dispose();
           group.remove(c);
         }
+        if (!H2S.tilesValid(opts.tilesX) || !H2S.tilesValid(opts.tilesY) || !(opts.widthMM > 0 && opts.depthMM > 0)) return;
         // decimate so the whole preview stays below ~200 vertices across
         const f = Math.max(1, Math.ceil(Math.max(hm.width, hm.height) / 200));
-        const ds = H2S.downsample(hm.data, hm.width, hm.height, f);
-        const mm = H2S.minMax(ds.data);
-        if (mm.max <= mm.min) return;
-        const o = { ...opts, hMin: mm.min, hMax: mm.max, rotate: false };
+        const ds = H2S.sampleHeights(hm, f, opts.invert);
+        if (ds.max <= ds.min) return;
+        const o = { ...opts, hMin: ds.min, hMax: ds.max, rotate: false };
         if ((ds.W - 1) < o.tilesX || (ds.H - 1) < o.tilesY) return;
         const tileW = o.widthMM / o.tilesX, tileD = o.depthMM / o.tilesY;
         const gap = 0.02 * Math.min(tileW, tileD);
@@ -833,6 +984,10 @@
                          r * (tileD + gap) - (o.tilesY * tileD + (o.tilesY - 1) * gap) / 2, 0);
           group.add(m);
         }
+        // Every other setting leaves the camera where the user put it.
+        const v = viewRef.current;
+        if (v && v.hm === hm && v.w === o.widthMM && v.d === o.depthMM && v.h === o.heightMM) return;
+        viewRef.current = { hm, w: o.widthMM, d: o.depthMM, h: o.heightMM };
         const d = Math.max(o.widthMM, o.depthMM);
         s.camera.position.set(d * 0.55, d * 0.6, d * 0.85);
         s.controls.target.set(0, o.heightMM * 0.3, 0);
@@ -874,8 +1029,8 @@
         return () => { delete window.__setLang; };
       }, []);
 
-      const [hm, setHm] = useState(null);          // {data, width, height, bitDepth, name}
-      const [loadErr, setLoadErr] = useState(null); // {code:'format', fmt} | {code:'decode'}
+      const [hm, setHm] = useState(null);          // {data, width, height, bitDepth, mask, transparent, name}
+      const [loadErr, setLoadErr] = useState(null); // {code:'format', fmt} | {code:'decode'} | {code:'transparent'}
       const [drag, setDrag] = useState(false);
       const [p, setP] = useState({
         widthMM: 200, depthMM: 200, lockAspect: true,
@@ -886,7 +1041,9 @@
         rotate: false
       });
       const [job, setJob] = useState({ phase: 'idle' }); // idle | running | zipping | done
-      const cancelRef = useRef(false);
+      const jobNo = useRef(0);                     // a run whose number is no longer current is dead
+      const zipUrl = useRef(null);                 // the one live ZIP object URL
+      const fileNo = useRef(0);                    // only the last chosen file may arrive
       const fileInput = useRef(null);
 
       const set = (patch) => {
@@ -895,17 +1052,34 @@
           if (next.lockAspect && hm) next.depthMM = round2(next.widthMM * hm.height / hm.width);
           return next;
         });
-        setJob(j => (j.phase === 'done' || j.phase === 'error' ? { phase: 'idle' } : j));
+        dropJob();
       };
       const round2 = (x) => Math.round(x * 100) / 100;
+      const count = (s) => (s === '' ? '' : Math.round(+s));   // an emptied field stays empty while typing
+
+      function releaseZip() {
+        if (zipUrl.current) URL.revokeObjectURL(zipUrl.current);
+        zipUrl.current = null;
+      }
+
+      /* Settings or image changed: a running job is dead, a finished ZIP is outdated. */
+      function dropJob() {
+        jobNo.current++;
+        releaseZip();
+        setJob(j => (j.phase === 'running' || j.phase === 'zipping' ? { phase: 'idle', note: 'changed' }
+          : j.phase === 'idle' && j.note !== 'cancelled' ? j : { phase: 'idle' }));
+      }
 
       function onFile(file) {
+        const no = ++fileNo.current;
         setLoadErr(null);
+        dropJob();
         H2SApp.decodeFile(file).then(decoded => {
+          if (no !== fileNo.current) return;
           setHm(decoded);
-          setJob({ phase: 'idle' });
+          dropJob();
           setP(prev => {
-            const next = { ...prev };
+            const next = { ...prev, tilesX: H2S.clampTiles(prev.tilesX), tilesY: H2S.clampTiles(prev.tilesY) };
             if (next.lockAspect) next.depthMM = round2(next.widthMM * decoded.height / decoded.width);
             // pick the finest resolution that stays under the warning threshold
             next.factor = RES_FACTORS[RES_FACTORS.length - 1];
@@ -915,23 +1089,20 @@
               if (H2S.estimate(W, H, next.tilesX, next.tilesY).totalBytes <= WARN_BYTES / 2) { next.factor = f; break; }
             }
             /* A terrain export from the Regensburg sun tool carries its scale
-               in the file name (..._{cols}x{rows}px_{cs}mpx_{lo}-{hi}m.png).
-               Preselect the total height true to scale for the chosen width;
-               heightMM includes the base, the relief itself is heightMM minus
-               baseMM. Exaggerating stays a knob, this only sets the default. */
-            const m = /_(\d+)x(\d+)px_([\d.]+)mpx_(\d+)-(\d+)m\.png$/i.exec(decoded.name || '');
-            if (m) {
-              const cs = parseFloat(m[3]), lo = parseInt(m[4], 10), hi = parseInt(m[5], 10);
-              const spanM = decoded.width * cs;
-              if (cs > 0 && hi > lo && spanM > 0) {
-                next.heightMM = round2(next.baseMM + (hi - lo) * next.widthMM / spanM);
-              }
-            }
+               in the file name. Preselect the total height true to scale for
+               the chosen width; heightMM includes the base, the relief itself
+               is heightMM minus baseMM. Exaggerating stays a knob, this only
+               sets the default. */
+            const sc = H2S.parseScaleName(decoded.name);
+            if (sc) next.heightMM = round2(next.baseMM + (sc.hi - sc.lo) * next.widthMM / (decoded.width * sc.cs));
             return next;
           });
         }).catch(e => {
+          if (no !== fileNo.current) return;
           setHm(null);
-          setLoadErr(e && e.code === 'format' ? { code: 'format', fmt: e.fmt } : { code: 'decode' });
+          dropJob();
+          setLoadErr(e && e.code === 'format' ? { code: 'format', fmt: e.fmt }
+            : { code: e && e.code === 'transparent' ? 'transparent' : 'decode' });
         });
       }
 
@@ -943,31 +1114,68 @@
           : from === 'regensburg' ? 'heightmap' : null;
         if (!key) return;
         H2SApp.takeHandoff(key).then(f => {
-          if (f) onFile(f);
+          if (f && fileNo.current === 0) onFile(f);   // a file chosen meanwhile wins
           const url = new URL(location.href);
           url.searchParams.delete('from');
           history.replaceState(null, '', url.href);
         });
       }, []);
 
+      /* Drops count anywhere on the page. Without this the browser would open
+         the dropped file and the settings would be gone. */
+      useEffect(() => {
+        const hasFile = (e) => !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files');
+        const inField = (e) => /^(INPUT|TEXTAREA)$/.test(e.target.tagName || '');
+        const over = (e) => {
+          const file = hasFile(e);
+          if (!file && inField(e)) return;          // dragging text into a field stays possible
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = file ? 'copy' : 'none';
+          if (file) setDrag(true);
+        };
+        const leave = (e) => { if (!e.relatedTarget) setDrag(false); };
+        const drop = (e) => {
+          setDrag(false);
+          if (!hasFile(e) && inField(e)) return;
+          e.preventDefault();
+          if (e.dataTransfer && e.dataTransfer.files[0]) onFile(e.dataTransfer.files[0]);
+        };
+        window.addEventListener('dragover', over);
+        window.addEventListener('dragleave', leave);
+        window.addEventListener('drop', drop);
+        return () => {
+          window.removeEventListener('dragover', over);
+          window.removeEventListener('dragleave', leave);
+          window.removeEventListener('drop', drop);
+        };
+      }, []);
+
       /* derived values */
       const derived = useMemo(() => {
         if (!hm) return null;
         const W = Math.ceil(hm.width / p.factor), H = Math.ceil(hm.height / p.factor);
-        const est = ((W - 1) >= p.tilesX && (H - 1) >= p.tilesY) ? H2S.estimate(W, H, p.tilesX, p.tilesY) : null;
-        return { W, H, est };
+        const tilesOk = H2S.tilesValid(p.tilesX) && H2S.tilesValid(p.tilesY);
+        const est = (tilesOk && (W - 1) >= p.tilesX && (H - 1) >= p.tilesY) ? H2S.estimate(W, H, p.tilesX, p.tilesY) : null;
+        return { W, H, est, tilesOk };
       }, [hm, p.factor, p.tilesX, p.tilesY]);
 
-      const hmRange = useMemo(() => (hm ? H2S.minMax(hm.data) : null), [hm]);
+      // only the pixels the mesh will use: a coarse mesh can miss all the detail
+      const hmRange = useMemo(() => (hm ? H2S.sampleRange(hm, p.factor) : null), [hm, p.factor]);
 
       const problems = useMemo(() => {
         if (!hm || !derived) return [];
         const out = [];
-        if (!(p.widthMM > 0 && p.depthMM > 0 && p.heightMM > 0 && p.baseMM > 0 && p.tilesX >= 1 && p.tilesY >= 1
-              && Number.isInteger(p.tilesX) && Number.isInteger(p.tilesY))) out.push({ lvl: 'error', msg: T.errPositive });
+        if (!(p.widthMM > 0 && p.depthMM > 0 && p.heightMM > 0 && p.baseMM > 0)) out.push({ lvl: 'error', msg: T.errPositive });
         if (p.heightMM <= p.baseMM) out.push({ lvl: 'error', msg: T.errBase });
-        if (p.dimplesOn && p.dimpleDepth >= p.baseMM) out.push({ lvl: 'error', msg: T.errDimple });
-        if (!derived.est) out.push({ lvl: 'error', msg: T.errTiny });
+        if (p.dimplesOn) {
+          const wavesOk = p.wavesX >= 1 && p.wavesY >= 1;
+          if (!(p.dimpleDepth > 0)) out.push({ lvl: 'error', msg: T.errDimplePos });
+          else if (p.dimpleDepth >= p.baseMM) out.push({ lvl: 'error', msg: T.errDimple });
+          if (!wavesOk) out.push({ lvl: 'error', msg: T.errWaves });
+          else if (derived.est && H2S.dimplesTooFine(derived.est, p.wavesX, p.wavesY)) out.push({ lvl: 'warn', msg: T.warnCoarse });
+        }
+        if (!derived.tilesOk) out.push({ lvl: 'error', msg: T.errTiles(H2S.MAX_TILES) });
+        else if (!derived.est) out.push({ lvl: 'error', msg: T.errTiny });
         if (derived.est && derived.est.totalBytes > MAX_BYTES) out.push({ lvl: 'error', msg: T.errHuge });
         else if (derived.est && derived.est.totalBytes > WARN_BYTES) out.push({ lvl: 'warn', msg: T.warnBig });
         if (hmRange && hmRange.max <= hmRange.min) out.push({ lvl: 'error', msg: T.errFlat });
@@ -987,14 +1195,15 @@
 
       function generate() {
         if (!canGenerate) return;
-        cancelRef.current = false;
-        if (job.blobUrl) URL.revokeObjectURL(job.blobUrl);
+        const no = ++jobNo.current;
+        const stale = () => no !== jobNo.current;
+        releaseZip();
         const total = p.tilesX * p.tilesY;
         setJob({ phase: 'running', i: 0, total });
         H2SApp.generateAll(hm, p.factor, p.tilesX, p.tilesY, meshOpts, {
           onTile: (i, n) => setJob({ phase: 'running', i, total: n }),
           onZip: () => setJob({ phase: 'zipping' }),
-          cancelled: () => cancelRef.current,
+          cancelled: stale,
           readme: (W, H) => T.readme({
             file: hm.name, srcW: hm.width, srcH: hm.height, bitDepth: hm.bitDepth,
             factor: p.factor, W, H,
@@ -1004,19 +1213,23 @@
             rotate: p.rotate
           })
         }).then(res => {
-          if (!res) { setJob({ phase: 'idle', note: 'cancelled' }); return; }
-          const url = URL.createObjectURL(res.blob);
-          setJob({ phase: 'done', blobUrl: url, size: res.size, fname: `terrain_tiles_${p.tilesX}x${p.tilesY}.zip` });
+          if (!res || stale()) return;
+          zipUrl.current = URL.createObjectURL(res.blob);
+          setJob({ phase: 'done', blobUrl: zipUrl.current, size: res.size, fname: `terrain_tiles_${p.tilesX}x${p.tilesY}.zip` });
         }).catch(e => {
+          if (stale()) return;
           console.error(e);
           setJob({ phase: 'error', msg: String((e && e.message) || e) });
         });
       }
 
+      function cancelJob() {
+        jobNo.current++;
+        setJob({ phase: 'idle', note: 'cancelled' });
+      }
+
       const est = derived && derived.est;
       const tileW = round2(p.widthMM / p.tilesX), tileD = round2(p.depthMM / p.tilesY);
-      const maxTri = est ? Math.max(...est.perTile.map(t => t.faces)) : 0;
-      const maxBytes = est ? Math.max(...est.perTile.map(t => t.bytes)) : 0;
 
       return html`
         <div>
@@ -1028,15 +1241,12 @@
           <!-- upload -->
           ${!hm ? (
             html`<div className=${'h2s-drop' + (drag ? ' drag' : '')}
-                 onClick=${() => fileInput.current.click()}
-                 onDragOver=${e => { e.preventDefault(); setDrag(true); }}
-                 onDragLeave=${() => setDrag(false)}
-                 onDrop=${e => { e.preventDefault(); setDrag(false); if (e.dataTransfer.files[0]) onFile(e.dataTransfer.files[0]); }}>
+                 onClick=${() => fileInput.current.click()}>
               <p><b>${T.drop}</b></p>
               <p className="h2s-hint">${T.dropHint}</p>
             </div>`
           ) : (
-            html`<div className="h2s-stats" style=${{ alignItems: 'center', gap: '.5rem .9rem' }}>
+            html`<div className=${'h2s-stats' + (drag ? ' h2s-dragover' : '')} style=${{ alignItems: 'center', gap: '.5rem .9rem' }}>
               <span><b>${T.loaded(hm)}</b></span>
               <button type="button" className="tool-btn tool-btn-sm" onClick=${() => fileInput.current.click()}>
                 ${ToolIcons.el("upload")}${T.replace}</button>
@@ -1044,7 +1254,9 @@
           )}
           <input type="file" accept=".png,.jpg,.jpeg,image/png,image/jpeg" ref=${fileInput} style=${{ display: 'none' }}
                  onChange=${e => { if (e.target.files[0]) onFile(e.target.files[0]); e.target.value = ''; }} />
-          ${loadErr && html`<div className="h2s-msg error">${loadErr.code === 'format' ? T.errFormat(loadErr.fmt) : T.errDecode}</div>`}
+          ${loadErr && html`<div className="h2s-msg error">${loadErr.code === 'format' ? T.errFormat(loadErr.fmt)
+            : loadErr.code === 'transparent' ? T.errTransparent : T.errDecode}</div>`}
+          ${hm && hm.transparent > 0 && html`<div className="h2s-msg">${T.transparentNote(NUM.format(hm.transparent))}</div>`}
 
           ${hm && html`<div style=${{ marginTop: '1rem' }}>
             <!-- parameters, one card with hairline-separated sections -->
@@ -1084,11 +1296,13 @@
             <div className="h2s-grid">
               <label>${T.tilesX}
                 <input className="tool-input" type="number" min="1" max="20" step="1" value=${p.tilesX}
-                       onChange=${e => set({ tilesX: Math.round(+e.target.value) })} />
+                       onChange=${e => set({ tilesX: count(e.target.value) })}
+                       onBlur=${() => { const n = H2S.clampTiles(p.tilesX); if (n !== p.tilesX) set({ tilesX: n }); }} />
               </label>
               <label>${T.tilesY}
                 <input className="tool-input" type="number" min="1" max="20" step="1" value=${p.tilesY}
-                       onChange=${e => set({ tilesY: Math.round(+e.target.value) })} />
+                       onChange=${e => set({ tilesY: count(e.target.value) })}
+                       onBlur=${() => { const n = H2S.clampTiles(p.tilesY); if (n !== p.tilesY) set({ tilesY: n }); }} />
               </label>
               <label>${T.resolution}
                 <select className="tool-input" value=${p.factor} onChange=${e => set({ factor: +e.target.value })}>
@@ -1105,8 +1319,8 @@
             <!-- the estimates follow from exactly these three fields, so they sit in this section -->
             ${est && html`<div className="h2s-stats" style=${{ margin: '.2rem 0 .4rem' }}>
               <span>${(p.rotate ? T.estTileRot : T.estTile)(NUM.format(tileW), NUM.format(tileD), NUM.format(p.heightMM))}</span>
-              <span>${T.estTris(NUM.format(maxTri))}</span>
-              <span>${T.estSize(H2S.formatBytes(maxBytes), H2S.formatBytes(est.totalBytes), p.tilesX * p.tilesY)}</span>
+              <span>${T.estTris(NUM.format(est.maxFaces))}</span>
+              <span>${T.estSize(H2S.formatBytes(est.maxBytes), H2S.formatBytes(est.totalBytes), p.tilesX * p.tilesY)}</span>
             </div>`}
             </div>
 
@@ -1121,15 +1335,15 @@
               <div className="h2s-grid">
                 <label>${T.dimpleDepth}
                   <input className="tool-input" type="number" min="0.5" step="0.5" value=${p.dimpleDepth}
-                         onChange=${e => set({ dimpleDepth: +e.target.value })} />
+                         onChange=${e => set({ dimpleDepth: e.target.value === '' ? '' : +e.target.value })} />
                 </label>
                 <label>${T.wavesX}
                   <input className="tool-input" type="number" min="1" max="12" step="1" value=${p.wavesX}
-                         onChange=${e => set({ wavesX: Math.round(+e.target.value) })} />
+                         onChange=${e => set({ wavesX: count(e.target.value) })} />
                 </label>
                 <label>${T.wavesY}
                   <input className="tool-input" type="number" min="1" max="12" step="1" value=${p.wavesY}
-                         onChange=${e => set({ wavesY: Math.round(+e.target.value) })} />
+                         onChange=${e => set({ wavesY: count(e.target.value) })} />
                 </label>
               </div>
             </div>`}
@@ -1159,14 +1373,14 @@
                   </div>
                   <div className="h2s-stats" style=${{ alignItems: 'center', gap: '.5rem .9rem' }}>
                     <span>${job.phase === 'zipping' ? T.progressZip : T.progressTile(job.i, job.total)}</span>
-                    <button type="button" className="tool-btn tool-btn-sm" onClick=${() => { cancelRef.current = true; }}>
+                    <button type="button" className="tool-btn tool-btn-sm" onClick=${cancelJob}>
                       ${ToolIcons.el("remove")}${T.cancel}</button>
                   </div>
                 </div>`
               ) : (
                 html`<div>
                   <button className="tool-btn tool-btn-primary" disabled=${!canGenerate} onClick=${generate}>${T.generate}</button>
-                  ${job.note === 'cancelled' && html`<span className="h2s-sub" style=${{ marginLeft: '1rem' }}>${T.cancelled}</span>`}
+                  ${job.note && html`<span className="h2s-sub" style=${{ marginLeft: '1rem' }}>${job.note === 'changed' ? T.changed : T.cancelled}</span>`}
                 </div>`
               )}
               ${job.phase === 'done' && (
