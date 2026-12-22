@@ -493,10 +493,37 @@
       return { ms, offsetMin: fold ? offLate : offEarly, ambiguous: false, nonexistent: true };
     }
 
-    // Minute des Tages (0..1439) in Ortszeit -> julianisches Datum.
+    // Minute des Tages (0..1439) in Ortszeit -> julianisches Datum. Der
+    // Bruchteil geht als Millisekunden dazu: Date.UTC schneidet ihn ab, und
+    // dann sucht jede Bisektion unter einer Minute auf einer Treppe.
     function berlinMinuteToJd(year, month, day, minuteOfDay, fold) {
-      const r = berlinToUtc(year, month, day, Math.floor(minuteOfDay / 60), minuteOfDay % 60, fold);
-      return jdFromMs(r.ms);
+      const whole = Math.floor(minuteOfDay);
+      const r = berlinToUtc(year, month, day, Math.floor(whole / 60), whole % 60, fold);
+      return jdFromMs(r.ms + (minuteOfDay - whole) * 60000);
+    }
+
+    /* Ein Datum aus dem Eingabefeld, oder null.
+     *
+     * Während des Tippens liefert der Browser auch Unfertiges: '' für den
+     * 31. November, '0002-12-31' nach der ersten Ziffer der Jahreszahl. Beides
+     * ist kein Datum, für das jemand eine Karte will, und das leere darf die
+     * Seite nicht umwerfen (Intl wirft bei NaN).
+     */
+    function parseIsoDate(text) {
+      const p = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text || '');
+      if (!p) return null;
+      const y = +p[1], m = +p[2], d = +p[3];
+      if (y < 1000) return null;
+      const t = new Date(Date.UTC(y, m - 1, d));
+      return t.getUTCMonth() === m - 1 && t.getUTCDate() === d ? { y: y, m: m, d: d } : null;
+    }
+
+    // Der nächste Kalendertag. Nicht "24 Stunden später": an den beiden
+    // Umstellungstagen ist das zu manchen Uhrzeiten derselbe oder der
+    // übernächste Tag.
+    function nextDay(y, m, d) {
+      const t = new Date(Date.UTC(y, m - 1, d + 1));
+      return { y: t.getUTCFullYear(), m: t.getUTCMonth() + 1, d: t.getUTCDate() };
     }
 
     // ---------------------------------------------------------- Sonnenstand
@@ -612,7 +639,57 @@
     function mod(a, b) { return ((a % b) + b) % b; }
     function mod360(a) { return mod(a, 360); }
 
-    /* Azimut -> Schrittrichtung im Raster, (de, dn) in Metern pro Meter.
+    // -------------------------------------------------- Meridiankonvergenz
+
+    /* Geografisch Nord ist nicht oben auf der Karte.
+     *
+     * Alle Raster, die Basiskarte und das Fernhorizontprofil liegen in
+     * EPSG:25832, und dort heißt "oben" Gitternord. Regensburg liegt 3,1 Grad
+     * östlich des Mittelmeridians, deshalb ist Gitternord hier gegen
+     * geografisch Nord um rund 2,34 Grad nach Osten gedreht (2,28 bis 2,42
+     * über die Stadt). `solarPosition` rechnet ab geografisch Nord, und jeder
+     * Azimut, der ins Gitter geht, muss vorher genau einmal hier durch:
+     *
+     *   Gitterazimut = wahrer Azimut - Konvergenz
+     *
+     * Die Vereinbarung für alles darunter: Wer ein Raster oder ein
+     * Horizontprofil anfasst (directionVector, isSunlit, isSunlitExact,
+     * shadowMap, horizonProfile, horizonAt, farHorizonAt, sunlitAt), bekommt
+     * den Gitterazimut. Wer selbst nach dem Sonnenstand fragt (sunlitIntervals,
+     * sunHours, sunHoursMap, skyPatches), nimmt die Konvergenz als Option und
+     * rechnet um. Anzeige und Himmelsdiagramm behalten den wahren Azimut.
+     *
+     * Das Fernhorizontprofil gehört auf die Gitterseite: compute_farhorizon.py
+     * läuft mit Sinus und Kosinus über Ost- und Nordwerte, sein "Nord" ist also
+     * Gitternord. Nachgerechnet an 16 Stützstellen, alle Werte gleich.
+     *
+     * Reihe nach der Fußpunktbreite, GRS80. Gegen eine numerische Ableitung
+     * der UTM-Abbildung geprüft in notes/dev/sun-grid.test.mjs.
+     */
+    function meridianConvergence(e, n) {
+      const a = 6378137, f = 1 / 298.257222101, k0 = 0.9996;
+      const e2 = f * (2 - f), nn = f / (2 - f);
+      const A = a / (1 + nn) * (1 + nn * nn / 4 + nn * nn * nn * nn / 64);
+      const mu = n / (k0 * A);
+      const phi = mu + (3 * nn / 2 - 27 * nn * nn * nn / 32) * Math.sin(2 * mu)
+        + 21 * nn * nn / 16 * Math.sin(4 * mu) + 151 * nn * nn * nn / 96 * Math.sin(6 * mu);
+      const s = Math.sin(phi), c = Math.cos(phi), t = s / c, t2 = t * t;
+      const eta2 = e2 / (1 - e2) * c * c;
+      const x = (e - 500000) * Math.sqrt(1 - e2 * s * s) / (k0 * a);
+      const x2 = x * x;
+      return t * x * (1 - x2 / 3 * (1 + t2 - eta2 - 2 * eta2 * eta2)
+        + x2 * x2 / 15 * (2 + 5 * t2 + 3 * t2 * t2)) / DEG;
+    }
+
+    // Der Wert am Dom, für alles, was keinen eigenen Ort hat. Über die Stadt
+    // weicht er um höchstens 0,08 Grad ab.
+    const REF_CONVERGENCE = meridianConvergence(726448, 5434246);
+
+    function gridAzimuth(trueAzimuthDeg, convergence) {
+      return mod360(trueAzimuthDeg - (convergence === undefined ? REF_CONVERGENCE : convergence));
+    }
+
+    /* Gitterazimut -> Schrittrichtung im Raster, (de, dn) in Metern pro Meter.
      * Ost wächst nach rechts, Nord nach oben. Bei Azimut 90 läuft der Strahl
      * nach +Ost, bei 180 nach -Nord. Genau hier kippt eine Portierung gern das
      * Vorzeichen, und der Fehler fällt mittags kaum auf und ist morgens grotesk.
@@ -1147,7 +1224,8 @@
 
     /* Besonnte Zeiträume eines Ortstages, als Minuten seit Mitternacht.
      * horizon ist entweder ein Profil aus horizonProfile oder null für den
-     * freien Horizont. Die Ränder werden nicht verfeinert; bei einer Minute
+     * freien Horizont. Das Profil zählt ab Gitternord, deshalb gehört
+     * `convergence` dazu. Die Ränder werden nicht verfeinert; bei einer Minute
      * Schrittweite ist der Fehler kleiner als die Unsicherheit des Modells,
      * das Laubbäume für immer belaubt hält.
      *
@@ -1179,7 +1257,7 @@
         if (mm < 1440) {
           const jd = berlinMinuteToJd(year, month, day, mm, 0);
           const s = solarPosition(jd);
-          const hor = prof ? horizonAt(prof, s.az) : 0;
+          const hor = prof ? horizonAt(prof, gridAzimuth(s.az, opts.convergence)) : 0;
           lit = sunAboveHorizonAngle(s.elev, hor, mode);
         }
         if (lit && start === null) start = mm;
@@ -1524,6 +1602,59 @@
       return lerp(top, bot, fy) * fh.scale;
     }
 
+    /* Dasselbe für eine ganze Schattenkarte: wo die Sonne unter dem
+     * Fernhorizont steht, liegt Schatten, auch wenn der Sweep dort keinen
+     * Werfer gefunden hat. Der Sweep kennt nur, was in seinem Zuschlag steht.
+     *
+     * Bei festem Azimut ist das Profil zwischen den Stützstellen bilinear,
+     * deshalb genügt ein Wert je Stützstelle und danach vier Multiplikationen
+     * je Zelle. Steht die Sonne über dem höchsten beteiligten Wert, und das
+     * ist fast den ganzen Tag so, kostet der Aufruf nichts.
+     *
+     * Das Abstandsfeld bekommt den Winkelabstand als Höhe in einem Kilometer
+     * Entfernung. Der Betrag ist damit nur eine Maßzahl, das Vorzeichen
+     * stimmt, und die Grenze bleibt für Kante und Umriss stetig.
+     */
+    function shadeByFarHorizon(hm, data, spec, azimuthDeg, elevDeg, lit, margin) {
+      if (!data) return 0;
+      const fh = hm.farhorizon, cs = spec.cellsize;
+      const nc = fh.grid[1], nr = fh.grid[0], sp = fh.spacing;
+      const node = new Float64Array(nr * nc);
+      let top = 0;
+      for (let r = 0; r < nr; r++) {
+        for (let c = 0; c < nc; c++) {
+          const v = farHorizonAt(hm, data, fh.origin[0] + c * sp,
+                                 fh.origin[1] + (nr - 1 - r) * sp, azimuthDeg);
+          node[r * nc + c] = v;
+          if (v > top) top = v;
+        }
+      }
+      if (elevDeg > top) return 0;
+      const clamp = (v, hi) => (v < 0 ? 0 : (v > hi ? hi : v));
+      const north = fh.origin[1] + (nr - 1) * sp, topN = spec.originN + spec.rows * cs;
+      let hidden = 0;
+      for (let row = 0; row < spec.rows; row++) {
+        const gy = clamp((north - topN + (row + 0.5) * cs) / sp, nr - 1);
+        const r0 = Math.min(Math.floor(gy), nr - 2), fy = gy - r0;
+        for (let col = 0; col < spec.cols; col++) {
+          const gx = clamp((spec.originE + (col + 0.5) * cs - fh.origin[0]) / sp, nc - 1);
+          const c0 = Math.min(Math.floor(gx), nc - 2), fx = gx - c0;
+          const k = r0 * nc + c0;
+          const far = (node[k] * (1 - fx) + node[k + 1] * fx) * (1 - fy)
+            + (node[k + nc] * (1 - fx) + node[k + nc + 1] * fx) * fy;
+          const i = row * spec.cols + col;
+          const gap = (elevDeg - far) * DEG * 1000;
+          if (gap <= 0) {
+            if (lit[i]) hidden++;
+            lit[i] = 0;
+          }
+          // NaN bleibt NaN: der Vergleich ist dort falsch.
+          if (margin && margin[i] > gap) margin[i] = gap > 0 ? gap : Math.min(gap, -1e-6);
+        }
+      }
+      return hidden;
+    }
+
     /* Die Antwort des Tools auf die eigentliche Frage. Sie hat zwei Teile, und
      * beide müssen ja sagen: im Nahbereich darf kein Gebäude im Weg stehen, und
      * über dem Fernhorizont muss die Sonne stehen. Der Nahbereich braucht dafür
@@ -1548,6 +1679,38 @@
       // anzuheben, und spart dem Marsch einen zweiten Begriff.
       const r = isSunlitExact(grid, e, n, azimuthDeg, elevDeg + margin, opts);
       return { sunlit: r.sunlit, blocker: r.blocker, reason: r.sunlit ? null : 'near', farHorizon: far };
+    }
+
+    /* Das Nahbereichsraster einer Punktabfrage: rundherum `near` Meter, aber
+     * eingerastet auf das Modellraster. Ohne das Einrasten liegt der Klick
+     * genau auf einer Zellecke, und jede Zelle liest das Modell eine halbe
+     * Zelle weiter südöstlich. Der Strahl beginnt trotzdem am Klick selbst.
+     */
+    function pointSpec(e, n, near, cellsize) {
+      const e0 = Math.floor((e - near) / cellsize) * cellsize;
+      const n0 = Math.floor((n - near) / cellsize) * cellsize;
+      const cells = Math.round(2 * near / cellsize) + 1;
+      return { originE: e0, originN: n0, cellsize: cellsize, rows: cells, cols: cells };
+    }
+
+    /* Der Ausschnitt eines Höhenexports: das Bild, auf das Modellraster
+     * gerundet. Kein Zuschlag, und die Sonne kommt hier nicht vor.
+     */
+    function exportExtent(e0, n0, e1, n1, cellsize) {
+      const snap = v => Math.round(v / cellsize) * cellsize;
+      const a = snap(e0), b = snap(n0);
+      return { e0: a, n0: b, e1: Math.max(a + cellsize, snap(e1)), n1: Math.max(b + cellsize, snap(n1)) };
+    }
+
+    /* Der Maßstab beim Aufschlagen: die Innenstadt ganz, 3,5 km breit, und
+     * zwar auf jedem Bildschirm dieselbe. Gedeckelt nach beiden Seiten, weil
+     * aus einem sehr schmalen Fenster sonst ein Maßstab würde, in dem die
+     * Stadt ein Fleck ist, und aus einem sehr breiten einer, der schon in
+     * einzelne Häuser hineingeht. "Zurücksetzen" nimmt denselben Wert.
+     */
+    const START_WIDTH_M = 3500;
+    function startMPerPx(widthPx) {
+      return Math.max(1, Math.min(8, START_WIDTH_M / widthPx));
     }
 
     // -------------------------------------------------------------- Basiskarte
@@ -2384,6 +2547,7 @@
       // und ist das Gegenteil von 'der Mittelpunkt steht frei'.
       const mode = opts.mode === undefined ? 'center' : opts.mode;
       const prof = opts.horizon || null;
+      const conv = opts.convergence;
       const sampling = opts.sampling || 'terrain_max';
       // Nicht mit ||, aus demselben Grund wie oben beim Modus: die Null ist hier
       // eine Antwort ("auf der Oberfläche") und keine fehlende Angabe.
@@ -2401,7 +2565,7 @@
        */
       const litAt = (t) => {
         const s = solarPosition(berlinMinuteToJd(ymd.y, ymd.m, ymd.d, t, 0));
-        return sunAboveHorizonAngle(s.elev, prof ? horizonAt(prof, s.az) : 0, mode);
+        return sunAboveHorizonAngle(s.elev, prof ? horizonAt(prof, gridAzimuth(s.az, conv)) : 0, mode);
       };
 
       /* Die Grenzen des Fensters nachschärfen. Das Minutenraster liefert die
@@ -2426,7 +2590,7 @@
         }
         return (lo + hi) / 2;
       };
-      const windows = sunlitIntervals(ymd.y, ymd.m, ymd.d, { mode: mode, horizon: prof, stepMin: 1 })
+      const windows = sunlitIntervals(ymd.y, ymd.m, ymd.d, { mode: mode, horizon: prof, stepMin: 1, convergence: conv })
         .map(([a, b]) => [a > 0 ? bisect(a - 1, a) : a, b < 1440 ? bisect(b - 1, b) : b]);
       const dayMinutes = windows.reduce((a, [s, e]) => a + (e - s), 0);
       if (!windows.length) {
@@ -2460,7 +2624,7 @@
           const t = a + k * dt;
           const tg = Math.min(b - eps, Math.max(a + eps, t));
           const s = solarPosition(berlinMinuteToJd(ymd.y, ymd.m, ymd.d, tg, 0));
-          shadowMap(heights, rows, cols, cellsize, s.az, s.elev + elevationMargin(mode), {
+          shadowMap(heights, rows, cols, cellsize, gridAzimuth(s.az, conv), s.elev + elevationMargin(mode), {
             lit: lit, margin: cur, sampling: sampling, eyeHeight: eyeHeight
           });
           if (k > 0) {
@@ -2520,6 +2684,9 @@
      * Der Azimut wird zirkulär gemittelt, über Sinus und Kosinus. Ein
      * Mittelwert aus 355 und 5 Grad wäre sonst 180, also genau die
      * Gegenrichtung, und der Schatten fiele im Bild auf die falsche Seite.
+     *
+     * Die Fächer zählen ab Gitternord (`convergence`, siehe
+     * meridianConvergence): sie gehen ohne Umweg in den Sweep.
      */
     /* Die Sonnenstände eines Jahres im Abtastraster, einmal gerechnet.
      *
@@ -2588,8 +2755,9 @@
 
       for (let m = 1; m <= 12; m++) {
         for (let q = path.monthEnd[m - 1]; q < path.monthEnd[m]; q++) {
-          if (!sunAboveHorizonAngle(el[q], prof ? horizonAt(prof, az[q]) : 0, mode)) continue;
-          const z = mod360(az[q]);
+          // Ab hier Gitterazimut: Profil, Fächer und Sweep liegen im Gitter.
+          const z = gridAzimuth(az[q], opts.convergence);
+          if (!sunAboveHorizonAngle(el[q], prof ? horizonAt(prof, z) : 0, mode)) continue;
           const key = Math.floor(z / azBin) + ',' + Math.floor(el[q] / elBin);
           let b = bins.get(key);
           if (!b) { b = { sa: 0, ca: 0, el: 0, h: 0 }; bins.set(key, b); }
@@ -3719,10 +3887,6 @@
       const pending = new Map();
       const exists = new Set(tiles.map(([e, n]) => tileKey(e, n)));
       const LIMIT = limit || 64;
-      // Kacheln, die es geben müsste und die trotzdem nicht kamen. Nicht
-      // dasselbe wie eine Kachel, die es nie gab, und deshalb getrennt gezählt:
-      // die eine ist der Rand des Modells, die andere ein Fehler.
-      let lost = 0;
 
       function url(eKm, nKm) {
         return DATA + path.replace('{e}', eKm).replace('{n}', nKm);
@@ -3777,13 +3941,12 @@
                 .then(d => { cache.set(k, d); pending.delete(k); })
                 /* Eine Kachel, die auch beim zweiten Versuch nicht lädt, bleibt
                  * unbekannt: der Strahlmarsch bricht daran ab, statt Sonne zu
-                 * behaupten. Sie wird aber gezählt und gemeldet, und das ist
+                 * behaupten. Sie wird aber gemeldet, und das ist
                  * der Unterschied zu vorher. Ein Loch mitten in der Stadt sieht
                  * aus wie fehlende Daten, und wer nicht erfährt, dass da etwas
                  * schiefging, sucht den Fehler im Modell.
                  */
                 .catch(err => {
-                  lost++;
                   pending.delete(k);
                   console.warn('regensburg-sun: Kachel ' + k + ' kam nicht.', err);
                 }));
@@ -3793,15 +3956,18 @@
             jobs.push(pending.get(k).then(tick, tick));
           }
           if (onTiles) onTiles(0, jobs.length);
-          const before = lost;
           return Promise.all(jobs).then(() => {
+            // Was diesem Aufruf fehlt, nicht was je verlorenging: der Anrufer
+            // will wissen, ob *sein* Bild vollständig ist. Gezählt am Vorrat
+            // und nicht am Zähler der Fehlschläge, denn an dem zählt eine
+            // gleichzeitige Anfrage mit.
+            let missing = 0;
+            for (const k of keep) if (exists.has(k) && !cache.has(k)) missing++;
             for (const k of cache.keys()) {
               if (cache.size <= LIMIT) break;
               if (!keep.has(k)) cache.delete(k);
             }
-            // Was dieser Aufruf verloren hat, nicht was je verlorenging: der
-            // Anrufer will wissen, ob *sein* Bild vollständig ist.
-            return lost - before;
+            return missing;
           });
         }
       };
@@ -4002,10 +4168,18 @@
              * daraus wird.
              */
             const marg = new Float32Array(rows * cols);
-            const lit = shadowMap(heights, rows, cols, cs, req.az, req.elev + elevationMargin(req.mode), {
+            // Die Anfrage bringt den wahren Azimut mit, das Raster braucht den
+            // des Gitters. Ein Wert für die Fenstermitte.
+            const gaz = gridAzimuth(req.az,
+              meridianConvergence((hs.e0 + hs.e1) / 2, (hs.n0 + hs.n1) / 2));
+            const elevM = req.elev + elevationMargin(req.mode);
+            const lit = shadowMap(heights, rows, cols, cs, gaz, elevM, {
               eyeHeight: req.eyeHeight, margin: marg,
               onProgress: p => report(wLoad + rest * (0.2 + 0.65 * p))
             });
+            // Was jenseits des Zuschlags liegt, weiß nur der Fernhorizont.
+            // Vor den Deckungsbildern, damit alle Lesarten dasselbe zeigen.
+            shadeByFarHorizon(hm, far, spec, gaz, elevM, lit, marg);
             /* Beide Deckungsbilder entstehen hier und nicht in der App: hier
              * liegen die Daten schon, hier läuft es im Worker, und die App
              * bekommt fertige Felder, aus denen sie nur noch Farbe macht. Beide,
@@ -4033,7 +4207,7 @@
             report(1);
             return {
               lit: lit, cov: cov, edge: edge, heights: heights, obj: objBytes,
-              iso: iso, rows: rows, cols: cols, cellsize: cs, spec: spec
+              iso: iso, rows: rows, cols: cols, cellsize: cs, spec: spec, missing: hs.missing
             };
           });
         },
@@ -4056,7 +4230,7 @@
             const spec = { originE: hs.e0, originN: hs.n0, cellsize: cs, rows: rows, cols: cols };
             const heights = assembleHeights(hm, spec, hs.src);
             report(1);
-            return { heights: heights, rows: rows, cols: cols, cellsize: cs, spec: spec };
+            return { heights: heights, rows: rows, cols: cols, cellsize: cs, spec: spec, missing: hs.missing };
           });
         },
 
@@ -4090,6 +4264,7 @@
             report(wLoad + rest * 0.05);
             // Das Fernhorizontprofil für die Mitte des Fensters, einmal.
             const ce = (hs.e0 + hs.e1) / 2, cn = (hs.n0 + hs.n1) / 2;
+            const conv = meridianConvergence(ce, cn);
             const prof = new Float32Array(360);
             for (let b = 0; b < 360; b++) prof[b] = farHorizonAt(hm, far, ce, cn, b);
             const tell = p => report(wLoad + rest * (0.05 + 0.95 * p));
@@ -4102,7 +4277,7 @@
                */
               const sp = skyPatches(req.y, {
                 stepMin: req.stepMin, mode: req.mode, horizon: prof,
-                azBin: req.azBin, elBin: req.elBin,
+                azBin: req.azBin, elBin: req.elBin, convergence: conv,
                 onProgress: p => tell(0.15 * p)
               });
               const ry = sunYearMap(heights, rows, cols, cs, sp.patches, {
@@ -4110,17 +4285,17 @@
               });
               return {
                 hours: ry.hours, dayHours: sp.total, steps: ry.steps, stepMin: req.stepMin,
-                span: 'year', rows: rows, cols: cols, cellsize: cs, spec: spec
+                span: 'year', rows: rows, cols: cols, cellsize: cs, spec: spec, missing: hs.missing
               };
             }
 
             const r = sunHoursMap(heights, rows, cols, cs, { y: req.y, m: req.m, d: req.d }, {
-              stepMin: req.stepMin, mode: req.mode, horizon: prof,
+              stepMin: req.stepMin, mode: req.mode, horizon: prof, convergence: conv,
               eyeHeight: req.eyeHeight, onProgress: tell
             });
             return {
               hours: r.hours, dayHours: r.dayHours, steps: r.steps, stepMin: req.stepMin,
-              span: 'day', rows: rows, cols: cols, cellsize: cs, spec: spec
+              span: 'day', rows: rows, cols: cols, cellsize: cs, spec: spec, missing: hs.missing
             };
           });
         },
@@ -4233,7 +4408,9 @@
           const fineHere = !!(fineStore &&
             feinSet.has(tileKey(Math.floor(e / hm.tile_m), Math.floor(n / hm.tile_m))));
           const cs = fineHere ? fineMeta.cellsize : hm.ndom.cellsize;
-          const list = tilesForExtent(hm, e - NEAR_M, n - NEAR_M, e + NEAR_M, n + NEAR_M);
+          const spec = pointSpec(e, n, NEAR_M, cs);
+          const list = tilesForExtent(hm, spec.originE, spec.originN,
+            spec.originE + spec.cols * cs, spec.originN + spec.rows * cs);
           const jobs = [store.ensure(list)];
           if (fineHere) jobs.push(fineStore.ensure(list));
           return Promise.all(jobs).then(lost => {
@@ -4244,11 +4421,6 @@
              * vollständiges Raster: fehlt eine Kachel, soll der nächste
              * Versuch sie nachholen dürfen, statt das Loch festzuhalten.
              */
-            const cells = Math.round(NEAR_M * 2 / cs);
-            const spec = {
-              originE: e - NEAR_M, originN: n - NEAR_M,
-              cellsize: cs, rows: cells, cols: cells
-            };
             const memoKey = e + '|' + n + '|' + cs;
             let grid = pointMemo && pointMemo.key === memoKey ? pointMemo.grid : null;
             if (!grid) {
@@ -4262,8 +4434,17 @@
                 pointMemo = { key: memoKey, grid: grid };
               }
             }
+            /* Was wirklich fehlt: Kacheln, die es geben müsste und für die
+             * auch der feine Satz nicht einspringt. Umgekehrt ist eine feine
+             * Kachel, die nicht kam, kein Loch, solange die grobe da ist, aber
+             * die Antwort steht dann auf 1 m und nicht auf 0,5 m.
+             */
+            const missing = list.filter(([te, tn]) => hasNdomTile(te, tn)
+              && !store.tileAt(te, tn) && !(fineHere && fineStore.tileAt(te, tn))).length;
+            const fineUsed = fineHere &&
+              !!fineStore.tileAt(Math.floor(e / hm.tile_m), Math.floor(n / hm.tile_m));
             const ground = grid.heightAt(e, n);
-            if (ground === null || Number.isNaN(ground)) return { known: false };
+            if (ground === null || Number.isNaN(ground)) return { known: false, missing: missing };
 
             /* Die Höhe kommt aus der Anfrage und steht nicht mehr hier.
              *
@@ -4278,7 +4459,10 @@
              */
             const eye = req.eyeHeight === undefined ? 0 : req.eyeHeight;
             const opts = { mode: req.mode, eyeHeight: eye, maxDistance: NEAR_M - 20 };
-            const now = sunlitAt(grid, hm, far, e, n, req.az, req.elev, opts);
+            // Der wahre Azimut aus der Anfrage, einmal ins Gitter gedreht.
+            const conv = meridianConvergence(e, n);
+            const gaz = gridAzimuth(req.az, conv);
+            const now = sunlitAt(grid, hm, far, e, n, gaz, req.elev, opts);
 
             /* Der eigentliche Gewinn des Horizontprofils: es kostet einmal so
              * viel wie ein paar hundert Punktabfragen, und danach ist jede
@@ -4292,16 +4476,16 @@
                 if (f > prof[b]) prof[b] = f;
               }
             }
-            const iv = prof ? sunlitIntervals(req.y, req.m, req.d, { mode: req.mode, horizon: prof }) : [];
+            const iv = prof ? sunlitIntervals(req.y, req.m, req.d, { mode: req.mode, horizon: prof, convergence: conv }) : [];
             return {
-              known: true, ground: ground, lit: now.sunlit, reason: now.reason,
+              known: true, missing: missing, ground: ground, lit: now.sunlit, reason: now.reason,
               blocker: now.blocker, farHorizon: now.farHorizon,
-              horizonHere: prof ? horizonAt(prof, req.az) : 0,
+              horizonHere: prof ? horizonAt(prof, gaz) : 0,
               hours: iv.reduce((a, [s, x]) => a + (x - s), 0) / 60,
               // Auf welchem Raster geantwortet wurde. Die Ablesezeile sagt es
               // dazu, wenn es das feine war -- ein Unterschied in der Antwort
               // an einer Hauswand ist sonst nicht einzuordnen.
-              fine: fineHere,
+              fine: fineUsed,
               intervals: iv
             };
           });
@@ -4315,6 +4499,11 @@
     function mapWorkerMain(ev) {
       const msg = ev.data;
       if (msg.type === 'init') {
+        /* Das Lebenszeichen, vor allem Laden. Nur darauf wartet die Frist des
+         * Hauptfadens: ob der Worker überhaupt läuft, weiß man nach einem
+         * Augenblick, wie lange das Gelände braucht, hängt an der Leitung.
+         */
+        postMessage({ type: 'alive' });
         if (msg.origin) setDataOrigin(msg.origin);
         WORKER_ENGINE = makeEngine(msg.hm, msg.sunyear);
         WORKER_ENGINE.loadHeavy()
@@ -4339,7 +4528,7 @@
           if (r.iso) move.push(r.iso.xy.buffer, r.iso.starts.buffer);
           postMessage({
             type: 'shadow', token: msg.token, lit: r.lit, cov: r.cov, edge: r.edge,
-            heights: r.heights, obj: r.obj, iso: r.iso,
+            heights: r.heights, obj: r.obj, iso: r.iso, missing: r.missing,
             rows: r.rows, cols: r.cols, cellsize: r.cellsize, spec: r.spec
           }, move);
         }).catch(err => postMessage({ type: 'shadow', token: msg.token, error: String(err) }));
@@ -4350,8 +4539,8 @@
         WORKER_ENGINE.sunhours(msg, tell).then(r => {
           postMessage({
             type: 'sunhours', token: msg.token, hours: r.hours, dayHours: r.dayHours,
-            steps: r.steps, stepMin: r.stepMin, span: r.span, rows: r.rows, cols: r.cols,
-            cellsize: r.cellsize, spec: r.spec
+            steps: r.steps, stepMin: r.stepMin, span: r.span, missing: r.missing,
+            rows: r.rows, cols: r.cols, cellsize: r.cellsize, spec: r.spec
           }, [r.hours.buffer]);
         }).catch(err => postMessage({ type: 'sunhours', token: msg.token, error: String(err) }));
         return;
@@ -4360,7 +4549,7 @@
         const tell = p => postMessage({ type: 'progress', token: msg.token, p: p });
         WORKER_ENGINE.heights(msg, tell).then(r => {
           postMessage({
-            type: 'heights', token: msg.token, heights: r.heights,
+            type: 'heights', token: msg.token, heights: r.heights, missing: r.missing,
             rows: r.rows, cols: r.cols, cellsize: r.cellsize, spec: r.spec
           }, [r.heights.buffer]);
         }).catch(err => postMessage({ type: 'heights', token: msg.token, error: String(err) }));
@@ -4495,7 +4684,7 @@
         optImage:     'Bild',
         optVideo:     'Film',
         pngLabel:     'PNG',
-        pngHint:      'Das Kartenbild als PNG herunterladen, mit Datum, Uhrzeit und Quellenangabe im Bild.',
+        pngHint:      'Das Kartenbild als PNG herunterladen, mit Datum, Uhrzeit und Quellenangabe im Bild. Datum und Uhrzeit sind die des gezeigten Bildes, auch wenn es veraltet ist.',
         scaleHint:    'Auflösung des Bildes, rund {w} Pixel breit. Linien und Schrift werden dafür neu gezeichnet und werden wirklich schärfer. Schatten- und Stundenfläche werden nur vergrößert: sie bleiben in der Rasterweite, in der sie gerechnet wurden.',
         pngSun:       'Sonne {a} / {e}',
         // Die Höhenkarte ist kein Bild der Ansicht, sondern das gerechnete
@@ -4506,7 +4695,9 @@
         hmHint:       'Lädt den aktuellen Kartenausschnitt als 16-Bit-Graustufen-PNG herunter. Jede Zelle trägt ihre Höhe in Metern über NN, skaliert auf die Spanne der vorkommenden Werte. Fehlende Kacheln werden dafür kurz nachgeladen.',
         hmToStl:      'In Heightmap to STL öffnen',
         hmToStlHint:  'Übergibt dieselbe Höhenkarte direkt an das Werkzeug Heightmap to STL, ohne Umweg über einen Download.',
-        hmNote:       '0..65535 entspricht {lo}..{hi} m, 1 Pixel = {cs} m.',
+        hmNote:       'Exportiert: 0..65535 entspricht {lo}..{hi} m, 1 Pixel = {cs} m.',
+        hmLost:       'Nicht exportiert: Die Höhendaten sind nicht vollständig angekommen (fehlende Kacheln: {n}). Bitte noch einmal versuchen.',
+        hmFailed:     'Nicht exportiert: Für diesen Ausschnitt gibt es keine Höhendaten, oder sie sind nicht angekommen.',
         animLabel:    'Film des Tages',
         animHint:     'Der ganze Tag als Video: der Schatten wird für jede Uhrzeit gerechnet und danach abgespielt. Das dauert. Jedes Bild kostet so viel wie die aktuelle Karte, und es sind ein paar Dutzend Bilder. Ausschnitt, Rasterweite und Lesart werden von der aktuellen Karte übernommen.',
         animStepHint: 'Abstand zwischen zwei Bildern. Der Film dauert immer sechs Sekunden. Zehn Minuten statt dreißig ergeben einen flüssigeren Film und kosten die dreifache Rechenzeit.',
@@ -4514,6 +4705,7 @@
         animEncoding: 'Film wird aufgenommen: Bild {d} von {n}.',
         animNone:     'An diesem Tag geht die Sonne nicht auf.',
         animFailed:   'Der Film ist nicht zustande gekommen. Die Konsole sagt, woran es lag.',
+        animLost:     'Kein Film: Die Höhendaten sind nicht vollständig angekommen (fehlende Kacheln: {n}). Bitte den Film noch einmal starten.',
         animNoRec:    'Der Videoexport als WebM ist hier nicht verfügbar.',
         animCancel:   'Abbrechen',
         animClose:    'Schließen',
@@ -4546,7 +4738,11 @@
         yearWhyCs:    'Gerechnet, weil 0,5 m gewählt sind. Die vorberechnete Karte gibt es nur in 1 m. Mit "Auto" oder einer ganzen Meterstufe wird die Karte wieder nachgeschlagen.',
         cellHalfOrders: 'Die vorberechnete Jahreskarte gibt es nur in 1 m. Mit 0,5 m wird die Karte auf Ansage gerechnet und braucht Sekunden.',
         yearFetch:    'wird geholt',
-        tilesLost:    '{n} Kacheln sind nicht angekommen; dort hat die Karte Löcher. Noch einmal holen hilft meistens.',
+        // Eine Zahl hinter dem Doppelpunkt statt davor: es kann auch eine sein.
+        tilesLost:    'Nicht geladene Kacheln: {n}. An diesen Stellen ist nichts bekannt. Ein Klick auf {b} versucht es noch einmal.',
+        runFailed:    'Die Daten für diese Karte sind nicht angekommen. Ein Klick auf {b} versucht es noch einmal.',
+        runLost:      'unvollständig',
+        unknownNote:  'Schraffiert: Hier fehlen Höhendaten. Ob dort Sonne oder Schatten ist, weiß die Karte nicht.',
         optDirs:      'Richtungen',
         dirsCoarse:   'grob',
         dirsMid:      'mittel',
@@ -4569,6 +4765,9 @@
         verdictShade: 'Hier ist Schatten.',
         verdictNight: 'Die Sonne steht unter dem Horizont.',
         verdictNone:  'Für diese Stelle liegen keine Höhendaten vor.',
+        verdictLost:  'Die Höhendaten für diese Stelle sind nicht angekommen.',
+        pickLost:     'Nicht geladene Kacheln in der Umgebung: {n}. Ein Schatten von dort fehlt in dieser Antwort.',
+        pickRetry:    'Noch einmal versuchen',
         byNear:       'Verdeckt von etwas in {d} Entfernung.',
         fineNote:     'gerechnet auf dem 0,5-m-Modell der Altstadt',
         byFar:        'Die Sonne steht unter dem Geländehorizont, der hier bei {a} liegt.',
@@ -4579,6 +4778,9 @@
         eyeNoteH:     'Gerechnet {h} m über der Oberfläche.',
         optEye:       'Höhe',
         pngEye:       'über der Oberfläche',
+        pngDisc:      'ab {m} der Sonnenscheibe',
+        pngPlain:     'Karte',
+        pngFilePlain: 'karte-regensburg',
         eyeHint:      'Höhe über der Oberfläche in Metern, für die Karten und für den angeklickten Ort. 0 ist die Oberfläche selbst, 1,7 m ein stehender Mensch. Das Modell kennt nur Oberflächen: auf einem Haus zählt die Höhe ab dem Dach, unter einem Baum ab der Krone. Mehr Höhe heißt mehr Sonne: bei flacher Sonne holen 1,7 m rund zehn Meter Boden zurück.',
         legendSun:    'besonnt',
         legendShade:  'verschattet',
@@ -4594,7 +4796,7 @@
         caveatHead:   'Was diese Karte nicht weiß, und woher sie kommt',
         caveatHours:  'Sonnenstundenkarte und Punktabfrage sehen nur, was im geladenen Ausschnitt und 400 m darum herum steht. Ein Hochhaus einen Kilometer weiter westlich kann Abendsonne nehmen, ohne dass die Karte davon weiß. Weiter draußen zählt nur das Gelände, ohne Häuser.',
         srcHead:      'Quellen und Genauigkeit',
-        srcAlgo:      'Sonnenstand nach dem NOAA-Verfahren, genau auf rund 0,01 Grad für die Jahre 1800 bis 2100. Refraktion mit Standardatmosphäre. Bei Inversionswetterlagen weicht der wahre Wert am Horizont um Bogenminuten ab.',
+        srcAlgo:      'Sonnenstand nach dem NOAA-Verfahren, genau auf rund 0,01 Grad für die Jahre 1800 bis 2100. Refraktion mit Standardatmosphäre. Bei Inversionswetterlagen weicht der wahre Wert am Horizont um Bogenminuten ab. Oben auf der Karte ist Gitternord. In Regensburg liegt das rund 2,3 Grad östlich von geografisch Nord. Der Schattenwurf berücksichtigt das.',
         srcTz:        'Zeitzone Europe/Berlin aus der Zonendatenbank des Browsers.',
         srcData:      'Datenquelle Höhenmodell: Bayerische Vermessungsverwaltung, www.geodaten.bayern.de, CC BY 4.0. Basiskarte: © OpenStreetMap contributors, ODbL.',
         disclaimer:   'Privates Hobbyprojekt, unkommerziell, ohne Gewähr. Kein Ersatz für einen Blick aus dem Fenster.',
@@ -4683,7 +4885,9 @@
         hmHint:       'Downloads the current map extent as a 16 bit grayscale PNG. Every cell carries its height in meters above sea level, scaled to the span of the values present. Missing tiles are fetched briefly for this.',
         hmToStl:      'Open in Heightmap to STL',
         hmToStlHint:  'Hands the same height map straight to the Heightmap to STL tool, without a detour through a download.',
-        hmNote:       '0..65535 maps to {lo}..{hi} m, 1 pixel = {cs} m.',
+        hmNote:       'Exported: 0..65535 maps to {lo}..{hi} m, 1 pixel = {cs} m.',
+        hmLost:       'Not exported: the height data did not arrive completely (missing tiles: {n}). Please try again.',
+        hmFailed:     'Not exported: there is no height data for this view, or it did not arrive.',
         animLabel:    'Film of the day',
         animHint:     'The whole day as a video: the shadow is computed for every time of day, then played back. This takes a while. Each frame costs as much as the current map, and there are a few dozen frames. View, cell size and reading are taken from the current map.',
         animStepHint: 'Gap between two frames. The film always runs six seconds. Ten minutes instead of thirty gives a smoother film and costs three times the computing time.',
@@ -4691,6 +4895,7 @@
         animEncoding: 'Recording the film: frame {d} of {n}.',
         animNone:     'The sun does not rise on this day.',
         animFailed:   'The film did not come together. The console says why.',
+        animLost:     'No film: the height data did not arrive completely (missing tiles: {n}). Please start the film again.',
         animNoRec:    'WebM video export is unavailable here.',
         animCancel:   'Cancel',
         animClose:    'Close',
@@ -4723,7 +4928,10 @@
         yearWhyCs:    'Computed, because 0.5 m is selected. The precomputed map only exists at 1 m. With "Auto" or a whole meter step, the map is looked up again.',
         cellHalfOrders: 'The precomputed year map only exists at 1 m. With 0.5 m the map is computed on request and takes seconds.',
         yearFetch:    'loading',
-        tilesLost:    '{n} tiles did not arrive; the map has holes there. Fetching again usually helps.',
+        tilesLost:    'Tiles not loaded: {n}. Nothing is known at these places. Click {b} to try again.',
+        runFailed:    'The data for this map did not arrive. Click {b} to try again.',
+        runLost:      'incomplete',
+        unknownNote:  'Hatched: height data is missing here. The map does not know whether these places are in sun or shade.',
         optDirs:      'Directions',
         dirsCoarse:   'coarse',
         dirsMid:      'medium',
@@ -4746,6 +4954,9 @@
         verdictShade: 'This spot is in shadow.',
         verdictNight: 'The sun is below the horizon.',
         verdictNone:  'No height data for this spot.',
+        verdictLost:  'The height data for this spot did not arrive.',
+        pickLost:     'Tiles not loaded nearby: {n}. A shadow from there is missing in this answer.',
+        pickRetry:    'Try again',
         byNear:       'Blocked by something {d} away.',
         fineNote:     'computed on the 0.5 m model of the old town',
         byFar:        'The sun is below the terrain horizon, which sits at {a} here.',
@@ -4756,6 +4967,9 @@
         eyeNoteH:     'Computed {h} m above the surface.',
         optEye:       'Height',
         pngEye:       'above the surface',
+        pngDisc:      'from {m} of the solar disc',
+        pngPlain:     'Map',
+        pngFilePlain: 'map-regensburg',
         eyeHint:      'Height above the surface in meters, for the maps and for the picked spot. 0 is the surface itself, 1.7 m a standing person. The model only knows surfaces: on a building the height counts from the roof, under a tree from the crown. More height means more sun: with a low sun, 1.7 m wins back about ten meters of ground.',
         legendSun:    'sunlit',
         legendShade:  'shaded',
@@ -4771,7 +4985,7 @@
         caveatHead:   'What this map does not know, and where it comes from',
         caveatHours:  'The hours-of-sun map and the point query only see what stands inside the loaded view and 400 m around it. A tower block a kilometer to the west can take evening sun without the map knowing. Further out only terrain counts, no buildings.',
         srcHead:      'Sources and accuracy',
-        srcAlgo:      'Solar position by the NOAA method, accurate to about 0.01 degrees for the years 1800 to 2100. Refraction assumes a standard atmosphere. Under an inversion the true value near the horizon is off by arcminutes.',
+        srcAlgo:      'Solar position by the NOAA method, accurate to about 0.01 degrees for the years 1800 to 2100. Refraction assumes a standard atmosphere. Under an inversion the true value near the horizon is off by arcminutes. The top of the map is grid north. In Regensburg this lies about 2.3 degrees east of true north. The shadows account for it.',
         srcTz:        'Time zone Europe/Berlin from the time zone database of the browser.',
         srcData:      'Height model: Bavarian survey authority, www.geodaten.bayern.de, CC BY 4.0. Base map: © OpenStreetMap contributors, ODbL.',
         disclaimer:   'A private hobby project, non-commercial, no warranty. No substitute for looking out of the window.',
@@ -5047,6 +5261,7 @@
       let hm = null;
       let ymeta = null;
       let settled = false;
+      let alive = false;
       const queued = { shadow: null, point: null, sunhours: null, sunyear: null, upsample: null, heights: null };
       const busy = { shadow: false, point: false, sunhours: false, sunyear: false, upsample: false, heights: false };
 
@@ -5072,6 +5287,7 @@
       if (worker) {
         worker.onmessage = (ev) => {
           const msg = ev.data;
+          if (msg.type === 'alive') { alive = true; return; }
           if (msg.type === 'ready') { done(true); return; }
           if (msg.type === 'failed') { fallBack(msg.message); return; }
           // Fortschritt vor allem anderen: er trägt zwar ein Token, ist aber
@@ -5117,11 +5333,17 @@
           ymeta = sunyearMeta || null;
           if (worker) {
             worker.postMessage({ type: 'init', hm: hm, sunyear: ymeta, origin: location.origin });
-            // Ein Worker, der nach dieser Frist weder fertig noch kaputt ist,
-            // kommt auch nicht mehr. Ohne die Frist bliebe die Karte für immer
-            // bei "wird geladen" stehen, und genau das ist schwerer zu
-            // erkennen als ein Fehler.
-            setTimeout(() => { if (!settled) fallBack('keine Antwort binnen 20 s'); }, 20000);
+            /* Ein Worker, der nach dieser Frist kein Lebenszeichen gegeben hat,
+             * kommt auch nicht mehr. Ohne die Frist bliebe die Karte für immer
+             * bei "wird geladen" stehen, und genau das ist schwerer zu
+             * erkennen als ein Fehler.
+             *
+             * Gewartet wird auf 'alive' und nicht auf 'ready': dazwischen liegt
+             * das Laden des Geländes, und das dauert an einer langsamen Leitung
+             * länger als jede Frist, ohne dass etwas kaputt wäre. Scheitert es,
+             * meldet sich der Worker mit 'failed'.
+             */
+            setTimeout(() => { if (!settled && !alive) fallBack('kein Lebenszeichen binnen 20 s'); }, 20000);
           } else {
             fallBack('kein Worker oder kein OffscreenCanvas');
           }
@@ -5175,6 +5397,9 @@
         // keine eigene Karte, und der Schatten legt sich darüber und dunkelt
         // sie ab wie alles andere.
         veg: [96, 178, 108, 0.32],
+        // Die Schraffur über Zellen ohne Höhendaten. Weder Schattenton noch
+        // Kartengrund: beides wäre eine Aussage über die Sonne.
+        unknown: [160, 172, 190, 0.6],
         marker: '#f2b544', ray: '#f2b544'
       },
       light: {
@@ -5183,6 +5408,7 @@
         building: '#dcd6cb', buildingEdge: '#c3bbac',
         shadow: [46, 58, 82, 0.34], label: '#6f6a5e', labelHalo: '#f5f3ed',
         veg: [86, 148, 84, 0.30],
+        unknown: [111, 106, 94, 0.6],
         marker: '#b34700', ray: '#b34700'
       },
       /* Der graue Skin nimmt der Karte die Farbe und gibt sie dem Schatten:
@@ -5224,6 +5450,7 @@
          * trennen, ohne dem Türkis den Rang abzulaufen.
          */
         veg: [118, 142, 112, 0.38],
+        unknown: [238, 241, 242, 0.5],
         marker: '#ffffff', ray: '#ffffff'
       }
     };
@@ -5510,8 +5737,8 @@
 
     /* Die Schattenkarte als Bild. Verschattete Zellen bekommen Farbe,
      * besonnte bleiben durchsichtig, damit die Basiskarte darunter sichtbar
-     * bleibt. Unbekannte Zellen bleiben ebenfalls durchsichtig: dort ist
-     * nichts bekannt, und eine eingefärbte Fläche würde als Aussage gelesen.
+     * bleibt. Unbekannte Zellen bekommen eine Schraffur (`unknownCanvas`):
+     * durchsichtig sähen sie aus wie besonnt.
      */
     /* Drei Lesarten desselben Sweeps, und zwar wirklich drei und nicht eine mit
      * Stärkeregler:
@@ -5551,6 +5778,36 @@
         if (f <= 0) continue;
         img.data[i * 4] = r; img.data[i * 4 + 1] = g;
         img.data[i * 4 + 2] = b; img.data[i * 4 + 3] = Math.round(alpha * f);
+      }
+      ctx.putImageData(img, 0, 0);
+      return cv;
+    }
+
+    /* Zellen ohne Höhendaten, schraffiert; null, wenn alles bekannt ist.
+     *
+     * Eigenes Bild und nicht ein Zweig in shadowCanvas, weil es für alle vier
+     * Lesarten gilt, auch für den Umriss, der gar kein Bild hat. Der Abstand
+     * der Striche richtet sich nach dem Maßstab, in dem gerechnet wurde: rund
+     * zwölf Bildpunkte, ob die Zelle einen halben Meter misst oder acht.
+     */
+    function unknownCanvas(shade, colors, mPerPx) {
+      const n = shade.rows * shade.cols;
+      let any = false;
+      for (let i = 0; i < n && !any; i++) any = shade.heights[i] !== shade.heights[i];
+      if (!any) return null;
+      const cv = document.createElement('canvas');
+      cv.width = shade.cols; cv.height = shade.rows;
+      const ctx = cv.getContext('2d');
+      const img = ctx.createImageData(shade.cols, shade.rows);
+      const [r, g, b, a] = colors.unknown;
+      const period = Math.max(4, Math.round(12 * mPerPx / shade.cellsize));
+      const line = Math.max(1, Math.round(period / 5));
+      for (let i = 0, row = 0; row < shade.rows; row++) {
+        for (let col = 0; col < shade.cols; col++, i++) {
+          if (shade.heights[i] === shade.heights[i] || (row + col) % period >= line) continue;
+          img.data[i * 4] = r; img.data[i * 4 + 1] = g;
+          img.data[i * 4 + 2] = b; img.data[i * 4 + 3] = Math.round(a * 255);
+        }
       }
       ctx.putImageData(img, 0, 0);
       return cv;
@@ -5950,10 +6207,14 @@
       const canvasRef = useRef(null);
       const [stage, setStage] = useState('base');
       const [failed, setFailed] = useState(false);
-      const [size, setSize] = useState({ w: 900, h: 520 });
-      const [view, setView] = useState({ cx: HOME.e - 721000, cy: HOME.n - 5428000, mPerPx: 1.1 });
+      // `measured` trennt die Vorgabe vom gemessenen Kasten: der Startmaßstab
+      // hängt an der Breite und darf nicht aus der Vorgabe entstehen.
+      const [size, setSize] = useState({ w: 900, h: 520, measured: false });
+      const [view, setView] = useState({ cx: HOME.e - 721000, cy: HOME.n - 5428000, mPerPx: startMPerPx(900) });
       const [pick, setPick] = useState(null);
       const [answer, setAnswer] = useState(null);
+      // Zählt die Wiederholversuche der Punktabfrage, falls Kacheln fehlten.
+      const [pickTry, setPickTry] = useState(0);
       const [shadow, setShadow] = useState(null);
       // Gilt für die jeweils gewählte Ebene und nicht nur für den Schatten:
       // beide legen sich über die Basiskarte, und beide will man beim
@@ -5990,8 +6251,28 @@
        * denn die Basiskarte kennt nur Gebäude und der Werfer ist ein Baum.
        */
       const [vegOn, setVegOn] = useState(true);
-      const [busy, setBusy] = useState(false);
-      const [progress, setProgress] = useState(0);
+      /* Was gerade läuft, je Karte einzeln: { n, p } mit der Zahl der offenen
+       * Anfragen und dem Fortschritt, oder null.
+       *
+       * Ein gemeinsames Ja-Nein für alle drei Karten ließ sich von der falschen
+       * löschen: wer während einer Stundenrechnung die Karte schob, nahm ihr
+       * den Balken weg, sie lief unsichtbar weiter, und der wieder scharfe
+       * Knopf stellte eine zweite daneben. Gezählt statt geschaltet, weil die
+       * nachgeschlagene Jahreskarte beim Schieben mehrere Anfragen zugleich
+       * offen hat und die überholte nicht für die laufende aufräumen darf.
+       */
+      const [jobs, setJobs] = useState({ shadow: null, day: null, year: null });
+      const jobStart = (k, pre) => setJobs(j => Object.assign({}, j,
+        { [k]: { n: (j[k] ? j[k].n : 0) + 1, p: 0, pre: !!pre } }));
+      const jobTell = (k, p) => setJobs(j => j[k]
+        ? Object.assign({}, j, { [k]: Object.assign({}, j[k], { p: p }) }) : j);
+      const jobEnd = k => setJobs(j => Object.assign({}, j,
+        { [k]: j[k] && j[k].n > 1 ? Object.assign({}, j[k], { n: j[k].n - 1 }) : null }));
+      /* Der Schlüssel, für den die letzte Rechnung ohne Ergebnis zurückkam, je
+       * Karte. Solange er passt, sagt die Statuszeile das, und der Knopf bietet
+       * den nächsten Versuch an. */
+      const [failedBy, setFailedBy] = useState({ shadow: null, day: null, year: null });
+      const setFailedKey = (k, key) => setFailedBy(f => f[k] === key ? f : Object.assign({}, f, { [k]: key }));
       /* Der Reiter, mit dem die Karte aufschlägt.
        *
        * Bis zur elften Session war es der Schatten, und das war richtig,
@@ -6124,20 +6405,18 @@
        * einem Telefon vierhundert Meter -- also einmal die Altstadt und einmal
        * drei Straßenzüge. Was gemeint war, ist eine Breite in der Welt und
        * nicht eine Zahl im Nenner: dreieinhalb Kilometer fassen die Innenstadt
-       * von Prüfening bis zum Ostenviertel.
+       * von Prüfening bis zum Ostenviertel (`startMPerPx` in mapcore).
        *
-       * Gedeckelt nach beiden Seiten, weil aus einem sehr schmalen Fenster
-       * sonst ein Maßstab würde, in dem die Stadt ein Fleck ist, und aus einem
-       * sehr breiten einer, der schon in einzelne Häuser hineingeht.
+       * Erst nach der ersten Messung: im allerersten Durchlauf steht in `size`
+       * noch die Vorgabe, und mit ihr bekam jedes Telefon den Maßstab eines
+       * 900 Pixel breiten Fensters.
        */
-      const START_WIDTH_M = 3500;
       const startZoom = useRef(false);
       useEffect(() => {
-        if (startZoom.current || !size.w) return;
+        if (startZoom.current || !size.measured) return;
         startZoom.current = true;
-        const mpp = Math.max(1.0, Math.min(8, START_WIDTH_M / size.w));
-        setView(v => Object.assign({}, v, { mPerPx: mpp }));
-      }, [size.w]);
+        setView(v => Object.assign({}, v, { mPerPx: startMPerPx(size.w) }));
+      }, [size.measured, size.w]);
 
       useEffect(() => {
         const el = wrapRef.current;
@@ -6146,7 +6425,7 @@
           const w = el.clientWidth;
           // Hochformatiger als das übliche Kartenverhältnis: Schatten laufen
           // in Nord-Süd-Richtung am weitesten, und genau die will man sehen.
-          setSize({ w: w, h: Math.round(Math.max(380, Math.min(760, w * 0.78))) });
+          setSize({ w: w, h: Math.round(Math.max(380, Math.min(760, w * 0.78))), measured: w > 0 });
         };
         measure();
         const ro = new ResizeObserver(measure);
@@ -6298,19 +6577,6 @@
         setEyeText(fmtEye(r));
       };
 
-      /* Die Abbruchwege löschen die Anzeige "wird gerechnet" mit. Eine Anfrage,
-       * die während der Rechnung überflüssig wird -- weil die Ebene gewechselt
-       * hat, weil jemand den Schatten weggeschaltet hat, weil die Sonne unter
-       * den Horizont gerutscht ist -- kommt zwar noch zurück, wird aber
-       * verworfen und räumt deshalb nicht mehr auf. Ohne das steht der
-       * Fortschrittsbalken danach für immer da.
-       *
-       * Weggeworfen wird das Bild dabei nicht mehr. Solange die Karte von
-       * selbst nachrechnete, war das folgenlos; jetzt hieße es, bei der
-       * Rückkehr eine Rechnung zu erzwingen, die niemand bestellt hat.
-       */
-      const pauseBusy = () => { setBusy(false); };
-
       /* Der Umriss wird gerechnet, sobald ihn zum ersten Mal jemand sehen
        * will, und danach weiter -- auch wenn zwischendurch eine andere Lesart
        * eingestellt ist.
@@ -6387,114 +6653,69 @@
            mode, eye, isoWanted ? 'i' : ''].join('|')
         : null;
 
-      /* Der Schlüssel, für den jemand auf "Rechnen" gedrückt hat. Als Zustand
-       * und nicht als Merker, denn der Effekt unten muss davon erfahren.
-       *
-       * Und mit einer laufenden Nummer daneben, sonst ist der zweite Klick auf
-       * denselben Knopf folgenlos: eine Rechnung, die scheitert, lässt den
-       * gedrückten Schlüssel stehen, und `setState` mit demselben Wert weckt
-       * keinen Effekt. Der Knopf sähe dann aus, als sei er kaputt, und wäre es
-       * genau einmal -- nach dem einen Fall, in dem man ihn wirklich noch
-       * einmal drücken will.
-       */
-      const [shadowRun, setShadowRun] = useState({ key: null, n: 0 });
       const shadowStale = !!shadowKey && (!shadow || shadow.key !== shadowKey);
+      const shadowFailed = !!shadowKey && failedBy.shadow === shadowKey;
+      const shadowLost = !!(shadow && shadow.missing) && shadow.key === shadowKey;
 
-      /* Der Schlüssel, für den zuletzt eine Rechnung losgeschickt wurde. Er
-       * hält den Fall in Schach, dass sie scheitert: ohne ihn finge das erste
-       * Bild bei jeder Mausbewegung von vorn an. Dasselbe Mittel wie bei den
-       * Stundenkarten.
+      /* Ein Schattenbild rechnen, für die Einstellungen dieses Augenblicks.
+       *
+       * Die Anfrage hängt an keinem Effekt. Früher verwarf jede Bewegung am
+       * Schieber die laufende Antwort: der Motor rechnete zu Ende, der Balken
+       * war weg, und das Bild kam nie an. Jetzt kommt es an, trägt seinen
+       * Schlüssel und seinen Zeitpunkt, und wenn beides nicht mehr passt, steht
+       * es als veraltet da wie jedes andere.
+       *
+       * `at` ist, was der Export in den Titel schreibt: das Bild gehört zu
+       * diesem Sonnenstand und nicht zu dem, der gerade am Schieber steht.
        */
-      const shadowTried = useRef(null);
-      const shadowAuto = useRef(false);
+      const computeShadow = useCallback(() => {
+        if (!shadowKey || tooFar || !model || !model.ready) return;
+        const key = shadowKey, mPerPx = vw.mPerPx;
+        const at = { y: ymd.y, m: ymd.m, d: ymd.d, minute: minute, sun: sun, mode: mode, eye: eye };
+        jobStart('shadow');
+        model.client.ask('shadow', {
+          e0: tilesNeeded.e0, n0: tilesNeeded.n0, e1: tilesNeeded.e1, n1: tilesNeeded.n1,
+          // Ohne eigene Wahl gilt die gedeckelte automatische Weite, nicht
+          // die rohe Regel "eine Zelle je Bildschirmpixel".
+          cellsize: csUsed, az: sun.az, elev: sun.elev, mode: mode, eyeHeight: eye,
+          iso: isoWanted
+        }, p => jobTell('shadow', p)).then(r => {
+          jobEnd('shadow');
+          if (r.superseded) return;
+          setFailedKey('shadow', r.error ? key : null);
+          if (r.error) { console.warn('regensburg-sun: Schattenkarte gescheitert.', r.error); return; }
+          // Das Ergebnis trägt seinen Schlüssel mit sich. Ihn danebenzulegen
+          // ginge schief, sobald zwei Rechnungen unterwegs sind.
+          setShadow(Object.assign({}, r, { key: key, at: at, mPerPx: mPerPx }));
+        });
+      }, [shadowKey, tooFar, model, vw, tilesNeeded, csUsed, sun, mode, eye, isoWanted,
+          ymd.y, ymd.m, ymd.d, minute]);
 
+      /* Von selbst gerechnet wird genau ein Bild: das erste. Danach wartet die
+       * Karte auf "Rechnen", wie die beiden Stundenkarten auch. Das vorhandene
+       * Bild bleibt stehen und wird als veraltet gemeldet, statt zu
+       * verschwinden: ein Bild, das nicht mehr ganz passt, ist mehr wert als
+       * eine leere Fläche, und der Unterschied steht daneben.
+       *
+       * Warum überhaupt, nachdem der Schatten lange von selbst nachrechnete:
+       * das ging nur tagsüber und auf einem schnellen Rechner. Bei tiefer
+       * Sonne wird über das Sechzehnfache der Fläche gerechnet, und dann ist
+       * jede Handbewegung eine Rechnung, die niemand bestellt hat.
+       *
+       * Der Merker ist ein Ja/Nein und kein Schlüssel. Ein weggeschobenes Bild
+       * wird verworfen, und mit einem Schlüsselvergleich wäre jedes
+       * Wegschieben wieder "das erste Mal". Während der Film rechnet, wartet
+       * die Karte: beide fragen dieselbe Art beim Motor, und der hält je Art
+       * nur eine Anfrage vor.
+       */
+      const shadowAuto = useRef(false);
       useEffect(() => {
-        /* Alle Abbrüche lassen das vorhandene Bild stehen, seit die Karte auf
-         * Ansage rechnet. Früher warf jeder von ihnen es weg, und das war im
-         * Live-Betrieb richtig: was weggeworfen wurde, war einen Wimpernschlag
-         * später von selbst wieder da. Jetzt nicht mehr -- wer nach
-         * Sonnenuntergang schaut und zurückgeht, bekäme sonst eine Rechnung,
-         * die er nicht bestellt hat, und genau die sollte hier verschwinden.
-         */
-        if (layer !== 'shadow') { pauseBusy(); return; }
-        if (!tilesNeeded || tooFar || !model || !model.ready) { pauseBusy(); return; }
-        if (!sunUp) { pauseBusy(); return; }
-        /* Während der Film rechnet, rechnet die Karte nicht. Beide fragen
-         * dieselbe Art beim Motor, und der hält je Art nur eine Anfrage vor:
-         * wer dazwischenfunkt, überholt den Film (der es mit zwei Versuchen
-         * heilt) und bekommt selbst eine überholte Antwort zurück, die den
-         * Fortschrittsbalken für immer stehen ließe.
-         */
-        if (anim) { pauseBusy(); return; }
-        /* Von selbst gerechnet wird genau ein Bild: das erste. Danach wartet
-         * die Karte auf "Rechnen", wie die beiden Stundenkarten auch. Das
-         * vorhandene Bild bleibt stehen und wird als veraltet gemeldet, statt
-         * zu verschwinden -- ein Bild, das nicht mehr ganz passt, ist mehr
-         * wert als eine leere Fläche, und der Unterschied steht daneben.
-         *
-         * Warum überhaupt, nachdem der Schatten lange von selbst nachrechnete:
-         * das ging nur tagsüber und auf einem schnellen Rechner. Bei tiefer
-         * Sonne wird über das Sechzehnfache der Fläche gerechnet, und dann ist
-         * jede Handbewegung eine Rechnung, die niemand bestellt hat. Ein
-         * Verhalten, das je nach Tageszeit ein anderes ist, ist schwerer zu
-         * bedienen als eines, das immer dasselbe tut.
-         */
-        /* Was schon dasteht, wird nicht noch einmal gerechnet. Diese Zeile ist
-         * nicht nur Sparsamkeit, sie hält die Schleife an: der Effekt hängt am
-         * Ergebnis (er muss wissen, ob schon eines da ist), und nach einer
-         * Rechnung auf Knopfdruck stünde der gedrückte Schlüssel noch immer
-         * auf dem gerechneten -- ohne diese Zeile fiele die Rechnung sofort
-         * wieder in sich selbst.
-         */
-        if (shadow && shadow.key === shadowKey) { pauseBusy(); return; }
-        /* Von selbst gerechnet wird genau einmal, und der Merker dafür ist
-         * kein Schlüssel, sondern ein Ja/Nein. Ein Schlüsselvergleich reichte,
-         * solange das gerechnete Bild ewig stehenblieb: dann war `shadow` nach
-         * dem ersten Mal nie mehr null. Seit es beim Wegschieben verworfen
-         * wird, wäre jedes Wegschieben wieder "das erste Mal", und aus dem
-         * Verwerfen würde eine Rechnung, die niemand bestellt hat.
-         */
-        const first = !shadow && !shadowAuto.current && shadowTried.current !== shadowKey;
-        if (first) shadowAuto.current = true;
-        if (!first && shadowRun.key !== shadowKey) { pauseBusy(); return; }
-        shadowTried.current = shadowKey;
-        let alive = true;
-        setBusy(true);
-        setProgress(0);
-        /* Eine kurze Ruhepause vor dem Losschicken. Am Zeitschieber kommen
-         * zwanzig Werte pro Sekunde; ohne die Pause stünde am Ende jedes
-         * Ziehens eine Warteschlange überholter Ausschnitte. Der Klient hält
-         * ohnehin nur die jeweils neueste Anfrage vor, die Pause spart ihm nur
-         * die Arbeit, sie zu verwerfen.
-         */
-        const key = shadowKey;
-        const timer = setTimeout(() => {
-          model.client.ask('shadow', {
-            e0: tilesNeeded.e0, n0: tilesNeeded.n0, e1: tilesNeeded.e1, n1: tilesNeeded.n1,
-            // Ohne eigene Wahl gilt die gedeckelte automatische Weite, nicht
-            // die rohe Regel "eine Zelle je Bildschirmpixel".
-            cellsize: csUsed, az: sun.az, elev: sun.elev, mode: mode, eyeHeight: eye,
-            iso: isoWanted
-          }, p => { if (alive) setProgress(p); }).then(r => {
-            // Überholt heißt: eine neuere Anfrage läuft schon, also bleibt die
-            // Anzeige auf "wird gerechnet" stehen und wartet auf die.
-            if (!alive || r.superseded) return;
-            // Das Ergebnis trägt seinen Schlüssel mit sich. Ihn danebenzulegen
-            // ginge schief, sobald zwei Rechnungen unterwegs sind.
-            if (!r.error) setShadow(Object.assign({ key: key }, r));
-            setBusy(false);
-          });
-        }, 140);
-        return () => { alive = false; clearTimeout(timer); };
-        /* `showLayer` steht mit Absicht nicht mehr in dieser Liste und nicht
-         * mehr in den Abbrüchen oben. Eine weggeschaltete Ebene ist eine Frage
-         * ans Zeichnen und keine ans Rechnen: wer sie wegnimmt, um kurz auf
-         * die Straße darunter zu sehen, und dann auf "Rechnen" drückt, hatte
-         * vorher einen Knopf vor sich, der nichts tat. Die beiden
-         * Stundenkarten haben es nie anders gemacht.
-         */
-      }, [layer, tilesNeeded, tooFar, sun.az, sun.elev, mode, model, vw, csUsed, eye,
-          isoWanted, anim, shadow, shadowKey, shadowRun]);
+        if (layer !== 'shadow' || !shadowKey || tooFar || !model || !model.ready || anim) return;
+        if (shadow || shadowAuto.current) return;
+        // Eine kurze Ruhepause: am Schieber kommen zwanzig Werte pro Sekunde.
+        const timer = setTimeout(() => { shadowAuto.current = true; computeShadow(); }, 140);
+        return () => clearTimeout(timer);
+      }, [layer, shadowKey, tooFar, model, anim, shadow, computeShadow]);
 
       // ---------------------------------------------- Sonnenstundenkarte rechnen
 
@@ -6734,28 +6955,28 @@
        */
       const hoursStale = !!hoursReq && (!hours || hours.key !== hoursReq.key);
 
+      const hoursFailed = !!hoursReq && failedBy[span] === hoursReq.key;
+      const hoursLost = !!(hours && hours.missing) && !!hoursReq && hours.key === hoursReq.key;
+
       /* Ob jemand gefragt werden muss. Veraltet ist die vorberechnete Karte
        * genauso wie die gerechnete, nur ist das keine Nachricht wert: sie holt
        * sich in zwei Zehntelsekunden selbst nach. Ein Knopf mit der Aufschrift
        * "Neu rechnen" und ein Hinweis, das Bild sei veraltet, wären hier eine
        * Aufforderung zu etwas, das schon läuft.
+       *
+       * Dazu kommen zwei Fälle, die es in jedem Reiter gibt: sind Kacheln nicht
+       * angekommen, hat die Karte Löcher und ist nach dem Schlüssel trotzdem
+       * aktuell; ist die Rechnung gescheitert, gibt es gar keine. Von selbst
+       * passiert in beiden nichts mehr.
        */
-      /* Zwei Fälle, und der zweite ist der Grund, warum das nicht einfach
-       * `hoursStale && !yearPre` heißen kann: sind Kacheln nicht angekommen,
-       * hat die vorhandene Karte Löcher, ist aber nach dem Schlüssel aktuell.
-       * Von selbst holt sie sich dann nichts mehr, und ohne diesen Zweig
-       * stünde daneben die Aufforderung "noch einmal holen hilft" und ein
-       * grauer Knopf.
-       */
-      const hoursAsk = (hoursStale && !yearPre)
-        || !!(hours && hours.missing && span === 'year');
+      const hoursAsk = (hoursStale && !yearPre) || hoursLost || hoursFailed;
 
       const computeHours = useCallback(() => {
         if (!hoursReq || hoursFar || !model || !model.ready) return;
         const key = hoursReq.key;
+        const at = { y: ymd.y, m: ymd.m, d: ymd.d, mode: mode, eye: eye };
         hoursTried.current = key;
-        setBusy(true);
-        setProgress(0);
+        jobStart(span, hoursReq.pre);
         // Zwei Arten, eine Antwortform. Welche gefragt wird, entscheidet allein
         // `pre`; der Rest dieser Funktion weiß davon nichts, und die Karte
         // darunter auch nicht.
@@ -6764,10 +6985,12 @@
           cellsize: hoursReq.cellsize, mode: mode, stepMin: stepMin, span: span,
           azBin: hoursReq.azBin, elBin: hoursReq.elBin, eyeHeight: eye,
           y: ymd.y, m: ymd.m, d: ymd.d
-        }, p => setProgress(p)).then(r => {
+        }, p => jobTell(span, p)).then(r => {
+          jobEnd(span);
           if (r.superseded) return;
-          setBusy(false);
-          if (!r.error) setHoursBy(h => Object.assign({}, h, { [span]: Object.assign({ key: key }, r) }));
+          setFailedKey(span, r.error ? key : null);
+          if (r.error) { console.warn('regensburg-sun: Stundenkarte gescheitert.', r.error); return; }
+          setHoursBy(h => Object.assign({}, h, { [span]: Object.assign({}, r, { key: key, at: at }) }));
         });
       }, [hoursReq, hoursFar, model, mode, stepMin, span, ymd.y, ymd.m, ymd.d, eye]);
 
@@ -6874,7 +7097,7 @@
           setAnswer(r.error ? null : r.answer);
         });
         return () => { alive = false; };
-      }, [pick, model, stage, sun.az, sun.elev, mode, ymd.y, ymd.m, ymd.d, eye]);
+      }, [pick, pickTry, model, stage, sun.az, sun.elev, mode, ymd.y, ymd.m, ymd.d, eye]);
 
       // -------------------------------------------------------------- Zeichnen
 
@@ -6910,7 +7133,7 @@
       const vegFor = (sh) => {
         if (!sh || !sh.obj || !model || !model.index) return null;
         const key = [sh.spec.originE, sh.spec.originN, sh.cellsize, sh.cols,
-                     sh.rows, colors.veg.join(',')].join('|');
+                     sh.rows, sh.missing, colors.veg.join(',')].join('|');
         const cache = vegCacheRef.current;
         let hit = cache.get(key);
         if (!hit) {
@@ -6921,6 +7144,38 @@
         return hit;
       };
 
+      // Die Schraffur über Zellen ohne Höhendaten. Ein Eintrag genügt: sie
+      // hängt am Ergebnis und an der Farbe, und gemalt wird immer das jüngste.
+      const unknownRef = useRef(null);
+      const unknownFor = (sh, mPerPx) => {
+        const u = unknownRef.current;
+        if (u && u.of === sh && u.colors === colors) return u.cv;
+        const cv = unknownCanvas(sh, colors, mPerPx);
+        unknownRef.current = { of: sh, colors: colors, cv: cv };
+        return cv;
+      };
+
+      /* Ob im sichtbaren Bild unbekannte Zellen liegen, für den Satz unter der
+       * Karte. Stichproben auf einem Gitter von höchstens 100 x 100 Punkten,
+       * denn die Frage stellt sich bei jedem Verschieben neu.
+       */
+      const unknownSeen = useMemo(() => {
+        if (!shadow || !vw || !model) return false;
+        const g = shadow.spec, ext = vw.extent(0), c = shadow.cellsize;
+        const x0 = g.originE - model.hm.bounds[0], y1 = g.originN - model.hm.bounds[1] + shadow.rows * c;
+        for (let j = 0; j < 100; j++) {
+          const row = Math.floor((y1 - (ext[3] - (j + 0.5) / 100 * (ext[3] - ext[1]))) / c);
+          if (row < 0 || row >= shadow.rows) continue;
+          for (let i = 0; i < 100; i++) {
+            const col = Math.floor((ext[0] + (i + 0.5) / 100 * (ext[2] - ext[0]) - x0) / c);
+            if (col < 0 || col >= shadow.cols) continue;
+            const h = shadow.heights[row * shadow.cols + col];
+            if (h !== h) return true;
+          }
+        }
+        return false;
+      }, [shadow, vw, model]);
+
       const ramp = useMemo(() => hoursRamp(rampId), [rampId]);
 
       /* Der längste Tag des Jahres am freien Horizont, gerechnet und nicht als
@@ -6928,7 +7183,11 @@
        * sichtbar sein muss, und verschiebt sich damit um Minuten. Kostet 1440
        * Sonnenstände, also nichts.
        */
-      const yearHours = useMemo(() => sunHours(ymd.y, 6, 21, { mode: mode }), [ymd.y, mode]);
+      // Jahr und Schwelle kommen vom Ergebnis: ein veraltetes Bild behält so
+      // die Skala, mit der es gerechnet wurde.
+      const refYear = hours && !hours.precomputed ? hours.at.y : ymd.y;
+      const refMode = hours && !hours.precomputed ? hours.at.mode : mode;
+      const yearHours = useMemo(() => sunHours(refYear, 6, 21, { mode: refMode }), [refYear, refMode]);
       // Bei der Jahreskarte ist der Bezugswert immer die im Jahr moegliche
       // Sonnenscheindauer: 'Anteil' und 'Stunden' waeren dort dieselbe Zahl.
       const hoursMax = hours ? (span === 'day' && norm === 'year' ? yearHours : hours.dayHours) : 0;
@@ -6937,7 +7196,7 @@
       // Die Tage des gerechneten Jahres, nicht 365: die Jahreskarte summiert
       // im Schaltjahr über 366 Tage, und der Tagesschnitt daneben käme sonst
       // um vier Minuten zu hoch heraus.
-      const yearDays = daysInMonth(ymd.y, 2) === 29 ? 366 : 365;
+      const yearDays = daysInMonth(refYear, 2) === 29 ? 366 : 365;
 
       // `smoothBy.hours` stand hier einmal, und diesen Schlüssel gab es nie:
       // die Stundenkarte wurde also nie geglättet, egal was der Knopf sagte.
@@ -7175,6 +7434,8 @@
           const view = shot ? shot.view : shadowView;
           if (view === 'iso') drawIso(sh);
           else if (shot ? shot.bitmap : shadowBitmap) drawGrid(shot ? shot.bitmap : shadowBitmap, sh, view);
+          const unknown = unknownFor(sh, shot ? vw.mPerPx : sh.mPerPx);
+          if (unknown) drawGrid(unknown, sh, 'unknown');
         }
 
         /* Unter dem Horizont liegt alles im Schatten, und die Statuszeile sagt
@@ -7222,7 +7483,9 @@
            * ist.
            */
           if (sunUp) {
-            const d = directionVector(sun.az);
+            // Die Karte steht auf Gitternord, der Sonnenstand zählt ab
+            // geografisch Nord.
+            const d = directionVector(gridAzimuth(sun.az, meridianConvergence(pick.e, pick.n)));
             // Ost nach rechts, Nord nach oben, deshalb steht vor dn ein Minus.
             const toPx = (m) => [px + d.de * m / vw.mPerPx, py - d.dn * m / vw.mPerPx];
             const hit = answer && answer.known && !answer.lit
@@ -7307,7 +7570,7 @@
          * geht: die Schwelle hängt am Sichtbarkeitsanteil, also ist der Anteil
          * ein Grund, neu zu malen.
          */
-      }, [vw, model, stage, shadowBitmap, shadow, showLayer, viewBy, showLabels, colors, size.w, size.h,
+      }, [vw, model, stage, shadowBitmap, shadow, showLayer, viewBy, showLabels, vegOn, colors, size.w, size.h,
           pick, answer, sun.az, sun.elev, mode, layer, hoursBmp, hours]);
 
       // ------------------------------------------------------------ Bedienung
@@ -7409,12 +7672,25 @@
         setAnswer(null);
         setShadow(null);
         setHoursBy({ day: null, year: null });
-        shadowTried.current = null;
+        setFailedBy({ shadow: null, day: null, year: null });
         hoursTried.current = null;
         shadowAuto.current = false;
         hoursAuto.current = { day: false, year: false };
-        goto(HOME, 1.1);
-      }, []);
+        goto(HOME, startMPerPx(size.w));
+      }, [size.w]);
+
+      // Bausteine der Titelstreifen von PNG und Film. `at` ist der Zeitpunkt
+      // mit den Einstellungen, für die das Bild gerechnet wurde.
+      const dayOf = at => pad2(at.d) + '.' + pad2(at.m) + '.' + at.y;
+      // Höhe und Scheibenanteil nur, wenn sie das Bild von dem unterscheiden,
+      // was jemand ohne Angabe erwartet.
+      const extrasOf = at => (at.eye > 0 ? ' · ' + fmtEye(at.eye) + ' m ' + t.pngEye : '')
+        + (at.mode !== 0.5 ? ' · ' + t.pngDisc.replace('{m}', Math.round(at.mode * 100) + ' %') : '');
+      const shadowTitle = (at, mm, s, cs) =>
+        t.mapTitle + ' · ' + dayOf(at) + ', ' + hhmm(mm)
+        + ' · ' + t.pngSun.replace('{a}', fmtDeg(s.az)).replace('{e}', fmtDeg(s.elev))
+        // Nachts wird nichts gerechnet, also gibt es auch keine Rasterweite.
+        + (cs ? ' · ' + fmtCs(cs) + ' m' : '') + extrasOf(at);
 
       /* Der Dateiname trägt die Herkunft und den gezeigten Zeitpunkt, nicht den
        * des Klicks: er soll sagen, was auf dem Bild ist. Zwei Exporte
@@ -7454,29 +7730,32 @@
         mctx.setTransform(scale, 0, 0, scale, 0, 0);
         paint(mctx, false);
         mctx.setTransform(1, 0, 0, 1, 0, 0);
-        const day = pad2(ymd.d) + '.' + pad2(ymd.m) + '.' + ymd.y;
-        const iso = ymd.y + '-' + pad2(ymd.m) + '-' + pad2(ymd.d);
+        /* Titel und Dateiname kommen vom gezeigten Bild und nicht von den
+         * Reglern. Die Karte rechnet auf Ansage, also kann beides
+         * auseinanderliegen: am Schirm steht dann "veraltet" daneben, auf dem
+         * weitergereichten Bild stünde sonst nur eine falsche Uhrzeit.
+         *
+         * Drei Fälle ohne gerechnetes Bild: nachts ist die dunkle Fläche die
+         * Aussage zur eingestellten Uhrzeit. Ist die Ebene weggeschaltet oder
+         * noch nichts gerechnet, zeigt das Bild nur die Karte, und dann steht
+         * auch keine Zeit darauf. Und die nachgeschlagene Jahreskarte gilt für
+         * jedes Jahr, also auch für das eingestellte.
+         */
         const isHours = layer !== 'shadow';
-        // Die Jahreskarte trägt das Jahr im Namen und im Titel, nicht den Tag:
-        // sie gilt für jeden Tag darin gleich.
-        const stamp = layer === 'year' ? String(ymd.y)
-          : layer === 'day' ? iso
-          : iso + '-' + pad2(Math.floor(minute / 60)) + pad2(minute % 60);
-        const how = hours ? ' ' + '·' + ' ' + hours.stepMin + ' min ' + '·' + ' ' + fmtCs(hours.cellsize) + ' m' : '';
-        // Die Höhe nur, wenn sie nicht die Voreinstellung ist: ein Bild von der
-        // Oberfläche braucht die Null nicht im Titel, ein Bild aus 1,7 m schon,
-        // weil es sonst als dieselbe Karte durchginge.
-        const hi = eye > 0 ? ' ' + '·' + ' ' + fmtEye(eye) + ' m ' + t.pngEye : '';
-
-        const title = (layer === 'year' ? t.yearLabel + ' ' + '·' + ' ' + ymd.y + how
-          : layer === 'day' ? t.hoursLabel + ' ' + '·' + ' ' + day + how
-          : t.mapTitle + ' ' + '·' + ' ' + day + ', ' + hhmm(minute)
-            + ' ' + '·' + ' ' + t.pngSun.replace('{a}', fmtDeg(sun.az)).replace('{e}', fmtDeg(sun.elev))
-            // Die Rasterweite steht seit dem Regler auch hier: sie ist jetzt
-            // eine Einstellung und nicht mehr eine Folge des Maßstabs, und ohne
-            // sie ließe sich auf dem weitergereichten Bild nicht ablesen, wie
-            // fein gerechnet wurde.
-            + (shadow ? ' ' + '·' + ' ' + fmtCs(shadow.cellsize) + ' m' : '')) + hi;
+        const pic = !showLayer ? null
+          : isHours ? (hoursBmp && hoursBmp.of)
+          : !sunUp ? { at: { y: ymd.y, m: ymd.m, d: ymd.d, minute: minute, sun: sun, mode: mode, eye: eye } }
+          : shadow;
+        const at = pic && pic.at;
+        const picYear = at && (pic.precomputed ? ymd.y : at.y);
+        const stamp = !pic ? ''
+          : layer === 'year' ? '-' + picYear
+          : '-' + isoOf(at.y, at.m, at.d)
+            + (isHours ? '' : '-' + pad2(Math.floor(at.minute / 60)) + pad2(at.minute % 60));
+        const title = !pic ? t.pngPlain
+          : !isHours ? shadowTitle(at, at.minute, at.sun, pic.cellsize)
+          : (layer === 'year' ? t.yearLabel + ' · ' + picYear : t.hoursLabel + ' · ' + dayOf(at))
+            + ' · ' + pic.stepMin + ' min · ' + fmtCs(pic.cellsize) + ' m' + extrasOf(at);
 
         // Der Streifen bekommt denselben Maßstab wie die Karte, sonst schrumpft
         // die Beschriftung mit wachsender Auflösung relativ zum Bild.
@@ -7484,50 +7763,58 @@
           title: title,
           credit: t.srcData + ' ' + '·' + ' ' + 'alber.me',
           bg: colors.land, fg: colors.label, muted: colors.label, hairline: colors.buildingEdge,
-          ramp: isHours && hours ? ramp : null,
+          ramp: isHours && pic ? ramp : null,
           // Im Bild steht nicht nur die Zahl, sondern wofür sie steht: eine
           // Skala ohne ihre Bezugsgröße ist auf einem weitergereichten Bild
           // eine Einladung, sie mit einer anderen zu vergleichen.
           rampLo: '0 h',
           rampHi: hours ? fmtHours(hoursMax) + ' ' + '·' + ' ' + hoursMaxLabel : ''
         });
-        const stem = layer === 'year' ? t.pngFileYear : layer === 'day' ? t.pngFileHours : t.pngFileShadow;
-        downloadCanvas(out, 'alber.me-' + stem + '-' + stamp + '.png');
+        const stem = !pic ? t.pngFilePlain : layer === 'year' ? t.pngFileYear : layer === 'day' ? t.pngFileHours : t.pngFileShadow;
+        downloadCanvas(out, 'alber.me-' + stem + stamp + '.png');
       };
 
-      /* Die Höhenkarte des aktuellen Kartenausschnitts, nicht neu gerechnet:
-       * `shadow` trägt bereits das fertige Gitter (Meter über NN) aus dem
-       * zuletzt gerechneten Schattenwurf. Nur der ist geeignet, weil nur er
-       * absolute Höhen mitführt; Sonnenstunden- und Jahreskarte tragen Stunden.
-       * Ohne Ergebnis (noch nichts gerechnet, oder alles außerhalb bekannter
-       * Kacheln) bleibt es bei null, und die Knöpfe unten sind dann aus.
+      /* Die Höhenkarte des Bildes, und nur des Bildes.
+       *
+       * Sie kommt als eigene 'heights'-Anfrage und nicht aus dem Gitter der
+       * Schattenkarte. Das enthielt den Zuschlag für die tiefe Sonne: dieselbe
+       * Ansicht war um zehn Uhr fünf Kilometer breit, um halb vier sieben, und
+       * nachts kam der Ausschnitt der letzten Rechnung heraus. Ausschnitt und
+       * Rasterweite hängen hier nur am Bild und an der gewählten Weite.
        */
-      const heightmapPng = useMemo(
-        () => shadow ? buildHeightmapPng(shadow.heights, shadow.rows, shadow.cols) : null,
-        [shadow]
-      );
+      const hmReq = useMemo(() => {
+        if (!vw || !model || !model.ready) return null;
+        const hm = model.hm, ext = vw.extent(0);
+        const e0 = hm.bounds[0] + ext[0], n0 = hm.bounds[1] + ext[1];
+        const e1 = hm.bounds[0] + ext[2], n1 = hm.bounds[1] + ext[3];
+        const many = tilesForExtent(hm, e0, n0, e1, n1).length > MAX_TILES;
+        const ok = c => (c >= hm.ndom.cellsize || fineOK)
+          && Math.ceil((e1 - e0) / c) * Math.ceil((n1 - n0) / c) <= MAX_SHADOW_CELLS
+          && (!many || !!overviewLevelFor(hm, c));
+        const auto = fitCellsize(hm, vw.mPerPx, e1 - e0, n1 - n0, AUTO_SHADOW_CELLS, fineOK);
+        const c = [shadowCs ? shadowCellsize(hm, vw.mPerPx, shadowCs) : 0,
+                   many ? (overviewCellsizeUp(hm, auto) || auto) : auto].find(x => x > 0 && ok(x));
+        return c ? Object.assign({ cellsize: c }, exportExtent(e0, n0, e1, n1, c)) : null;
+      }, [vw, model, stage, fineOK, shadowCs]);
 
-      /* Der Export wartet nicht mehr auf eine gerechnete Schattenkarte: steht
-       * eine frische da, nimmt er ihr Gitter, sonst holt er sich die Höhen des
-       * Ausschnitts als eigene 'heights'-Anfrage ohne Sweep. Die ist in
-       * Millisekunden fertig, sobald die Kacheln geladen sind; hmBusy sperrt
-       * die Knöpfe nur für diese kurze Spanne.
-       */
-      const [hmBusy, setHmBusy] = useState(false);
+      /* `hm` ist, was unter den Knöpfen steht: läuft gerade, die Spanne des
+       * letzten Exports, oder warum es keinen gab. Mit Löchern wird nicht
+       * exportiert: im Gelände wären sie Ebenen, und dem STL sähe man es nicht
+       * an. */
+      const [hm, setHm] = useState({ busy: false, info: null, lost: 0, failed: false });
       const fetchHeightmap = () => {
-        if (shadow && !shadowStale && heightmapPng) {
-          return Promise.resolve({ png: heightmapPng, grid: shadow });
-        }
-        return model.client.ask('heights', {
-          e0: tilesNeeded.e0, n0: tilesNeeded.n0, e1: tilesNeeded.e1, n1: tilesNeeded.n1,
-          cellsize: csUsed
-        }).then(r => {
-          if (r.superseded || r.error) return null;
-          const png = buildHeightmapPng(r.heights, r.rows, r.cols);
-          return png ? { png: png, grid: r } : null;
+        const say = o => setHm(Object.assign({ busy: false, info: null, lost: 0, failed: false }, o));
+        say({ busy: true });
+        return model.client.ask('heights', hmReq).then(r => {
+          if (r.superseded) return null;
+          if (r.missing) { say({ lost: r.missing }); return null; }
+          const png = r.error ? null : buildHeightmapPng(r.heights, r.rows, r.cols);
+          if (!png) { say({ failed: true }); return null; }
+          say({ info: { lo: png.lo, hi: png.hi, cs: r.cellsize } });
+          return { png: png, grid: r };
         });
       };
-      const hmReady = !hmBusy && !!tilesNeeded && !!csUsed;
+      const hmReady = !hm.busy && !!hmReq;
 
       // Dateiname trägt Größe, Zellweite und die Meterspanne, auf die die
       // 16 Bit verteilt wurden -- alles, was man braucht, um das Bild ohne
@@ -7558,16 +7845,8 @@
       const animStop = useRef(false);
       const animMime = useMemo(animMimeType, []);
 
-      // Der Titelstreifen des Films, je Bild. Dieselben Angaben wie beim PNG:
-      // ein Film ohne Datum und Uhrzeit ist eine Behauptung ohne Zeitpunkt.
-      const shadowTitle = (mm, s, cs) =>
-        t.mapTitle + ' ' + '·' + ' ' + pad2(ymd.d) + '.' + pad2(ymd.m) + '.' + ymd.y + ', ' + hhmm(mm)
-        + ' ' + '·' + ' ' + t.pngSun.replace('{a}', fmtDeg(s.az)).replace('{e}', fmtDeg(s.elev))
-        + ' ' + '·' + ' ' + fmtCs(cs) + ' m'
-        + (eye > 0 ? ' ' + '·' + ' ' + fmtEye(eye) + ' m ' + t.pngEye : '');
-
       const runAnimation = () => {
-        if (!model || !model.ready || !vw || !hoursReq || hoursFar || !animMime || anim || busy) return;
+        if (!model || !model.ready || !vw || !hoursReq || hoursFar || !animMime || anim || anyBusy) return;
         const mins = animFrameMinutes(sunlitIntervals(ymd.y, ymd.m, ymd.d, { mode: mode }), animStep);
         if (mins.length < 2) { setAnim({ phase: 'none', done: 0, total: 0 }); return; }
 
@@ -7638,7 +7917,7 @@
           });
           mctx.setTransform(1, 0, 0, 1, 0, 0);
           const out = exportCanvas(cv, scale, {
-            title: shadowTitle(mm, s, r.cellsize),
+            title: shadowTitle({ y: ymd.y, m: ymd.m, d: ymd.d, mode: mode, eye: eye }, mm, s, r.cellsize),
             credit: t.srcData + ' ' + '·' + ' ' + 'alber.me',
             bg: colors.land, fg: colors.label, muted: colors.label, hairline: colors.buildingEdge,
             ramp: null, rampLo: '', rampHi: ''
@@ -7659,6 +7938,10 @@
          * nur eine Anfrage vor: kommt von der Karte eine dazwischen, wird
          * unsere überholt und käme ohne Daten zurück. Das ist selten und
          * leicht zu heilen, aber unbehandelt fehlte mitten im Film ein Bild.
+         *
+         * Dasselbe für Kacheln, die nicht ankamen: der Motor holt sie beim
+         * nächsten Versuch neu. Fehlen sie danach noch, gibt es keinen Film,
+         * denn Löcher, die mal da sind und mal nicht, sähen aus wie Sonne.
          */
         /* Gerechnet wird über `fe`, den festen Zuschlag von 400 m, und mit
          * `animCs`. Beides stand hier einmal als `tilesNeeded` und `csUsed`
@@ -7679,8 +7962,10 @@
           iso: viewBy.shadow === 'iso'
         }).then(r => {
           if (r.error) throw new Error(r.error);
-          if (!r.superseded) return r;
-          if (tries <= 0) throw new Error('superseded');
+          if (!r.superseded && !r.missing) return r;
+          if (tries <= 0) {
+            throw Object.assign(new Error(r.missing ? 'Kacheln fehlen' : 'superseded'), { missing: r.missing || 0 });
+          }
           return askAt(s, tries - 1);
         });
 
@@ -7713,7 +7998,7 @@
           setAnim(null);
         }).catch(err => {
           console.warn('regensburg-sun: Animation gescheitert.', err);
-          setAnim({ phase: 'failed', done: 0, total: 0 });
+          setAnim({ phase: 'failed', done: 0, total: 0, lost: err.missing || 0 });
         });
       };
 
@@ -7735,7 +8020,28 @@
        * derselben Bedeutung, und ein zweites Exemplar liefe beim nächsten
        * Umbau auseinander.
        */
-      const runStale = layer === 'shadow' ? shadowStale : hoursAsk;
+      const runStale = layer === 'shadow' ? (shadowStale || shadowLost || shadowFailed) : hoursAsk;
+      /* Warum er etwas anbietet. Veraltet geht vor: fehlende Kacheln eines
+       * Bildes, das ohnehin neu gerechnet werden muss, sind keine Nachricht. */
+      const failedNow = layer === 'shadow' ? shadowFailed : hoursFailed;
+      const lostNow = layer === 'shadow' ? shadowLost : hoursLost;
+      const runWhy = !runStale ? null : failedNow ? 'failed' : lostNow ? 'lost' : 'stale';
+      const runText = !runWhy ? null
+        : (runWhy === 'failed' ? t.runFailed
+          : runWhy === 'lost' ? t.tilesLost.replace('{n}', String((layer === 'shadow' ? shadow : hours).missing))
+          : t.hoursStale).replace('{b}', t.hoursRecalc);
+
+      /* Was läuft. Der Knopf hier hängt nur an der eigenen Karte; Film und
+       * Zurücksetzen warten auf alle. Die Statuszeile zeigt die eigene
+       * Rechnung, und wenn die noch hinter einer fremden wartet oder es keine
+       * gibt, die fremde: der Motor hat einen Faden, und eine Rechnung, die
+       * man nicht sieht, sieht aus wie ein hängendes Tool.
+       */
+      const busy = !!jobs[layer];
+      const anyBusy = !!(jobs.shadow || jobs.day || jobs.year);
+      const otherJob = ['shadow', 'day', 'year'].find(k => k !== layer && jobs[k]) || null;
+      const jobKind = busy && (jobs[layer].p > 0 || !otherJob) ? layer : otherJob;
+      const progress = jobKind ? jobs[jobKind].p : 0;
       /* Wann der Knopf grau ist, und die Liste ist länger, als sie aussieht.
        *
        * Ein Knopf, der aussieht wie ein Angebot und keines ist, ist schlimmer
@@ -7752,12 +8058,12 @@
       // Er steht hier unten und nicht bei den anderen Schattensachen, weil er
       // `computeHours` braucht und das erst weiter oben entsteht.
       const runNow = useCallback(() => {
-        if (layer === 'shadow') setShadowRun(r => ({ key: shadowKey, n: r.n + 1 }));
+        if (layer === 'shadow') computeShadow();
         else computeHours();
-      }, [layer, shadowKey, computeHours]);
+      }, [layer, computeShadow, computeHours]);
       useEffect(() => {
-        if (onRun) onRun({ stale: runStale, busy: busy, off: runOff, run: runNow });
-      }, [onRun, runStale, busy, runOff, runNow]);
+        if (onRun) onRun({ stale: runStale, why: runWhy, busy: busy, off: runOff, run: runNow });
+      }, [onRun, runStale, runWhy, busy, runOff, runNow]);
 
       const loadingText = stage === 'ready' ? null
         : stage === 'nomodel' ? t.mapNoModel
@@ -7778,11 +8084,10 @@
         // der Balken zählt hier Kacheln aus dem Netz, und wer das für eine
         // Rechnung hält, sucht den Fehler bei seinem Rechner statt bei seiner
         // Leitung.
-        : busy ? (layer === 'shadow' ? t.shadowLabel : layer === 'year' ? t.yearLabel : t.hoursLabel) + ' ' + '·' + ' '
-                 + (yearPre ? t.yearFetch : t.shadowBusy) + ' ' + Math.round(progress * 100) + ' %'
-        // Veraltet gilt für alle drei Reiter, seit auch der Schatten auf
-        // Ansage rechnen kann, wenn jemand ihm ein teures Raster gibt.
-        : (layer === 'shadow' ? shadowStale : hoursAsk) ? t.hoursStale.replace('{b}', t.hoursRecalc)
+        : jobKind ? (jobKind === 'shadow' ? t.shadowLabel : jobKind === 'year' ? t.yearLabel : t.hoursLabel) + ' ' + '·' + ' '
+                 + (jobs[jobKind].pre ? t.yearFetch : t.shadowBusy) + ' ' + Math.round(progress * 100) + ' %'
+        // Gescheitert, unvollständig oder veraltet, in allen drei Reitern.
+        : runText ? runText
         // Ganz am Ende, weil es der harmloseste Fall ist: die Karte steht, sie
         // ist nur gröber als bestellt. Wer davon nichts erführe, hielte das
         // Ergebnis für die Antwort auf seine Einstellung.
@@ -7795,11 +8100,6 @@
           // hinschieben schon.
           ? (shadowCs < 1 && !fineOK ? t.cellFallbackFine : t.cellFallback)
               .replace(/\{c\}/g, fmtCs(shadow.cellsize)).replace(/\{w\}/g, fmtCs(shadowCs))
-        /* Kacheln, die nicht angekommen sind. Steht weit oben in der Kette,
-         * weil es das einzige hier ist, was auf einen Fehler hindeutet: die
-         * Karte hat dann Löcher, und die sehen aus wie fehlende Daten.
-         */
-        : (hours && hours.missing) ? t.tilesLost.replace('{n}', String(hours.missing))
         /* Und dasselbe für die Stundenkarten. Dort steht es schon vor der
          * Rechnung da und nicht erst danach, denn hier ist die gröbere Weite
          * keine Rückfallentscheidung des Motors, sondern schon die Bestellung:
@@ -7881,10 +8181,10 @@
                        ist dann grau. Ohne diesen zweiten stünde man vor einer
                        Meldung und einer toten Schaltfläche. -->
                   <button className="lang-seg" title=${t.resetHint}
-                          disabled=${busy}
+                          disabled=${anyBusy}
                           onClick=${resetMap}>${t.resetLabel}<//>
                 <//>
-                ${busy && html`
+                ${jobKind && html`
                   <div className="rs-bar"><i style=${{ width: (progress * 100) + '%' }}/><//>`}
               <//>`}
             <!-- Im Bild steht nur noch, was ohne das Bild nichts heißt: die
@@ -7932,6 +8232,8 @@
                   <//>`}
               <//>
             <//>`}
+          ${layer === 'shadow' && sunUp && showLayer && unknownSeen && html`
+            <p className="rs-note" style=${{ margin: '8px 0 0' }}>${t.unknownNote}<//>`}
           <p className="rs-note" style=${{ margin: '8px 0 0' }}>${t.mapHint}<//>
 
           <!-- Die Bedienung, in drei Abschnitten und in dieser Reihenfolge:
@@ -8090,7 +8392,7 @@
                      zu seiner Einstellung nicht mehr passt. -->
                 ${runStale && !busy && html`
                   <p className="rs-note" style=${{ margin: '6px 0 0', color: 'var(--tool-sig-warn)' }}>
-                    ${t.hoursStale.replace('{b}', t.hoursRecalc)}
+                    ${runText}
                   <//>`}
               <//>
             <//>
@@ -8201,8 +8503,8 @@
               <!-- Eigene Gruppe statt eines dritten Knopfs bei "Bild": das
                    Ergebnis ist kein Bild der Ansicht, sondern das gerechnete
                    Höhengitter selbst. Die Knöpfe funktionieren auf jedem
-                   Reiter: liegt keine frische Schattenkarte vor, holen sie
-                   die Höhen als eigene Anfrage ohne Sweep. -->
+                   Reiter: sie holen die Höhen des Bildes als eigene Anfrage
+                   ohne Sweep. -->
               <div>
                 <div className="rs-cap">${t.optHeightmap}<//>
                 <div style=${{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
@@ -8210,9 +8512,7 @@
                     <button className="lang-seg" title=${t.hmHint}
                             disabled=${!hmReady}
                             onClick=${() => {
-                              setHmBusy(true);
                               fetchHeightmap().then(res => {
-                                setHmBusy(false);
                                 if (!res) return;
                                 const blob = new Blob([res.png.bytes], { type: 'image/png' });
                                 downloadBlob(blob, heightmapFilename(res.grid, res.png));
@@ -8225,9 +8525,7 @@
                             onClick=${() => {
                               const dest = '/miscellaneous/tools/heightmap-to-stl.html?from=regensburg'
                                 + (lang === 'de' ? '&lang=de' : '');
-                              setHmBusy(true);
                               fetchHeightmap().then(res => {
-                                setHmBusy(false);
                                 if (!res) return;
                                 const name = heightmapFilename(res.grid, res.png);
                                 const blob = new Blob([res.png.bytes], { type: 'image/png' });
@@ -8243,11 +8541,15 @@
                             }}>${t.hmToStl}<//>
                   <//>
                 <//>
-                ${heightmapPng && shadow && html`
+                ${(hm.lost > 0 || hm.failed) && html`
+                  <p className="rs-note" style=${{ margin: '4px 0 0', color: 'var(--tool-sig-warn)' }}>
+                    ${hm.lost ? t.hmLost.replace('{n}', String(hm.lost)) : t.hmFailed}
+                  <//>`}
+                ${hm.info && html`
                   <p className="rs-note" style=${{ margin: '4px 0 0' }}>
-                    ${t.hmNote.replace('{lo}', String(Math.round(heightmapPng.lo)))
-                              .replace('{hi}', String(Math.round(heightmapPng.hi)))
-                              .replace('{cs}', String(shadow.cellsize))}
+                    ${t.hmNote.replace('{lo}', String(Math.round(hm.info.lo)))
+                              .replace('{hi}', String(Math.round(hm.info.hi)))
+                              .replace('{cs}', fmtCs(hm.info.cs))}
                     ${' '}${t.srcData}
                   <//>`}
               <//>
@@ -8268,7 +8570,7 @@
                            bliebe stehen. -->
                       <button className="lang-seg"
                               title=${animMime ? t.animHint : t.animNoRec}
-                              disabled=${!animMime || !!anim || busy || hoursFar || stage !== 'ready'}
+                              disabled=${!animMime || !!anim || anyBusy || hoursFar || stage !== 'ready'}
                               onClick=${runAnimation}>${t.animLabel}<//>
                     <//>
                     <div className="rs-map-group" style=${{ display: 'inline-flex' }}>
@@ -8282,7 +8584,7 @@
                   ${anim && html`
                   <div style=${{ marginTop: 6 }}>
                     <p className="rs-note" style=${{ margin: 0, color: 'var(--tool-sig-warn)' }}>
-                      ${anim.phase === 'failed' ? t.animFailed
+                      ${anim.phase === 'failed' ? (anim.lost ? t.animLost.replace('{n}', String(anim.lost)) : t.animFailed)
                         : anim.phase === 'none' ? t.animNone
                         : (anim.phase === 'encode' ? t.animEncoding : t.animBusy)
                           .replace('{d}', String(anim.done)).replace('{n}', String(anim.total))}
@@ -8306,16 +8608,25 @@
                Punktantwort, die den Sichtbarkeitsanteil mitgerechnet hat, und
                ohne ihn stand über einem "hier scheint die Sonne" schon einmal
                die Überschrift "die Sonne steht unter dem Horizont". -->
-          <${PickReadout} pick=${pick} answer=${answer} sunUp=${sunUp} eye=${eye}/>
+          <${PickReadout} pick=${pick} answer=${answer} sunUp=${sunUp} eye=${eye}
+                          onRetry=${() => setPickTry(n => n + 1)}/>
         <//>`;
     }
 
     // ------------------------------------------------------ Ablesezeile Ort
 
-    function PickReadout({ pick, answer, sunUp, eye }) {
+    function PickReadout({ pick, answer, sunUp, eye, onRetry }) {
       if (!pick) return html`<p className="rs-note" style=${{ margin: '8px 0 0' }}>${t.pickPrompt}<//>`;
       if (!answer) return html`<p className="rs-note" style=${{ margin: '8px 0 0' }}>${'…'}<//>`;
-      if (!answer.known) return html`<p className="rs-warn" style=${{ marginTop: 10 }}>${t.verdictNone}<//>`;
+      // Eine Stelle ohne Daten ist etwas anderes als Daten, die nicht ankamen:
+      // beim ersten hilft nichts, beim zweiten ein zweiter Versuch.
+      const retry = answer.missing > 0 && html`
+        <button className="lang-seg" style=${{ marginTop: 8 }} onClick=${onRetry}>${t.pickRetry}<//>`;
+      if (!answer.known) return html`
+        <div className="rs-warn" style=${{ marginTop: 10 }}>
+          <div>${answer.missing > 0 ? t.verdictLost : t.verdictNone}<//>
+          ${retry}
+        <//>`;
 
       const verdict = !sunUp ? t.verdictNight : answer.lit ? t.verdictSun : t.verdictShade;
       let why = null;
@@ -8332,6 +8643,11 @@
             ${verdict}
           <//>
           ${why && html`<p className="rs-note" style=${{ margin: '0 0 8px' }}>${why}<//>`}
+          ${retry && html`
+            <div className="rs-warn" style=${{ margin: '0 0 10px' }}>
+              <div>${t.pickLost.replace('{n}', String(answer.missing))}<//>
+              ${retry}
+            <//>`}
           <div className="rs-readout">
             <div>
               <div className="rs-cap">${t.hoursHere}<//>
@@ -8394,7 +8710,15 @@
       t = STRINGS[lang];
 
       const start = useMemo(todayParts, []);
+      /* Zwei Zustände für ein Feld. `date` ist das letzte gültige Datum, und
+       * nur damit wird gerechnet; `dateText` ist, was im Feld steht. Beim
+       * Tippen geht es über Unfertiges: vom 31. Dezember auf November ergibt im
+       * Browser ein leeres Feld, und das darf man stehen lassen, bis auch der
+       * Tag geändert ist. Beim Verlassen kommt das gültige Datum zurück.
+       */
       const [date, setDate] = useState(() => isoOf(start.y, start.m, start.d));
+      const [dateText, setDateText] = useState(date);
+      const typeDate = (text) => { setDateText(text); if (parseIsoDate(text)) setDate(text); };
       /* Heute, aber mittags, und nicht jetzt.
        *
        * Die Uhrzeit beim Aufschlagen entscheidet, wie teuer das erste Bild
@@ -8474,10 +8798,10 @@
 
       const lit = sunAboveHorizonAngle(sun.elev, 0, mode);
 
-      const setToday = () => { const p = todayParts(); setDate(isoOf(p.y, p.m, p.d)); setMinute(p.minute); };
+      const setToday = () => { const p = todayParts(); typeDate(isoOf(p.y, p.m, p.d)); setMinute(p.minute); };
       const setTomorrow = () => {
-        const p = berlinParts(Date.now() + 86400000);
-        setDate(isoOf(p.year, p.month, p.day));
+        const p = todayParts(), n = nextDay(p.y, p.m, p.d);
+        typeDate(isoOf(n.y, n.m, n.d));
       };
 
       return html`
@@ -8494,7 +8818,8 @@
                      sehen auseinander gezogene Segmente wie zerbrochene
                      Hälften aus. -->
                 <div className="rs-daterow">
-                  <input id="rs-date" type="date" value=${date} onInput=${e => setDate(e.target.value)}/>
+                  <input id="rs-date" type="date" value=${dateText}
+                         onInput=${e => typeDate(e.target.value)} onBlur=${() => setDateText(date)}/>
                   <div style=${{ display: 'flex', gap: 0 }}>
                     <button className="lang-seg" onClick=${setToday}>${t.now}<//>
                     <button className="lang-seg" onClick=${setTomorrow}>${t.tomorrow}<//>
@@ -8547,7 +8872,7 @@
                             title=${t.runHint}
                             onClick=${mapRun.run}>${t.hoursRecalc}<//>
                     ${mapRun.stale && !mapRun.busy && html`
-                      <span className="rs-note" style=${{ color: 'var(--tool-sig-warn)' }}>${t.runStale}<//>`}
+                      <span className="rs-note" style=${{ color: 'var(--tool-sig-warn)' }}>${mapRun.why === 'stale' ? t.runStale : t.runLost}<//>`}
                   <//>`}
               <//>
             <//>
