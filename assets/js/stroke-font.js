@@ -69,6 +69,7 @@
     var segs = [], bb = [Infinity, Infinity, -Infinity, -Infinity];
     k = k == null ? 1 : k;
     lines.forEach(function (line, li) {
+      line = line.normalize ? line.normalize('NFC') : line;   // macOS hands over a + combining dots for ä
       var adv = 0, gl = Array.from(line).map(function (c) { var g = condense(glyph(c), k); adv += g.w; return g; });
       var x = -adv / 2, y0 = -li * LINE_PITCH;
       gl.forEach(function (g) {

@@ -119,10 +119,10 @@
     <div id="root" style="padding-top:var(--pico-spacing)">
       <div class="container">
         <h1 style="font-size:1.5rem;color:var(--tool-text);margin-bottom:8px">Print Nest</h1>
-        <p style="color:var(--tool-label);max-width:70ch">A fitted transport case for a 3D print, built from its STL. Upload the model and choose the side the case comes on from. The tool builds the largest shape that still lifts off the model in a straight line, with a set clearance all round. Everything runs in your browser; the file never leaves your device.</p>
+        <p style="color:var(--tool-label);max-width:70ch">A fitted transport case for a 3D print, built from its STL. Upload the model and choose the side the case comes on from. The tool builds the largest shape that still lifts off the model in a straight line, with at least the set clearance all round. Everything runs in your browser; the file never leaves your device.</p>
         <ul style="color:var(--tool-label);max-width:70ch">
           <li>Three outputs: a two-part capsule that closes around the model, a cover block with a flat top, or a draped shell of even thickness.</li>
-          <li>The clearance holds on steep walls as well as on flat tops: it is measured as a sphere rolled over the model.</li>
+          <li>The clearance is a minimum on steep walls as well as on flat tops: it is measured as a sphere rolled over the model.</li>
           <li>Capsule halves and cover block print without support: their fitted side faces up.</li>
           <li>A trophy from the Trophy Sculptor can be sent over with one button.</li>
         </ul>
@@ -154,9 +154,11 @@
       var binary = bytes.length >= 84 && n > 0 && 84 + 50 * n === bytes.length;
       if (!binary) {
         var head = new TextDecoder().decode(bytes.subarray(0, Math.min(bytes.length, 512)));
-        if (/^\s*solid/.test(head)) {
-          var text = new TextDecoder().decode(bytes);
-          var re = /vertex\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)/g, m, v = [];
+        if (/^\s*solid/i.test(head)) {
+          // the solid's name is free text and may contain the word "vertex"
+          var text = new TextDecoder().decode(bytes).replace(/\b(?:end)?solid\b[^\r\n]*?(?=\bfacet\b|[\r\n]|$)/gi, '');
+          // any three tokens count, so that check() sees a "nan" instead of losing the vertex
+          var re = /\bvertex\s+(\S+)\s+(\S+)\s+(\S+)/gi, m, v = [];
           while ((m = re.exec(text))) v.push(+m[1], +m[2], +m[3]);
           if (v.length >= 9) {
             var a = new Float32Array(v.length - v.length % 9);
@@ -246,12 +248,13 @@
     }
 
     /* ---------- the grid ---------- */
-    /* cells of size g; nodes sit on the cell corners, (nx+1) x (ny+1) of them */
+    /* cells of size g; nodes sit on the cell corners, (nx+1) x (ny+1) of them.
+       The model's centre lies on a node whatever the padding is, so a change of
+       clearance or rim never shifts the model against the grid. */
     var MAX_NODES = 6e6;
     function makeGrid(model, pad, g) {
-      var x0 = model.min[0] - pad, y0 = model.min[1] - pad;
-      var nx = Math.ceil((model.max[0] - model.min[0] + 2 * pad) / g);
-      var ny = Math.ceil((model.max[1] - model.min[1] + 2 * pad) / g);
+      var hx = Math.ceil(((model.max[0] - model.min[0]) / 2 + pad) / g), hy = Math.ceil(((model.max[1] - model.min[1]) / 2 + pad) / g);
+      var x0 = (model.min[0] + model.max[0]) / 2 - hx * g, y0 = (model.min[1] + model.max[1]) / 2 - hy * g, nx = 2 * hx, ny = 2 * hy;
       if ((nx + 1) * (ny + 1) > MAX_NODES) throw fail('size', 'The grid would have ' + ((nx + 1) * (ny + 1) / 1e6).toFixed(1) + ' million points. Choose a coarser "Grid".');
       return { x0: x0, y0: y0, g: g, nx: nx, ny: ny };
     }
@@ -259,7 +262,9 @@
     /* Highest and lowest point of the model over each cell, exact: every
        triangle is clipped to every cell its bounding box touches, and the
        extremes of a plane over a polygon sit at its corners. Cells without
-       model are -Infinity (top) and +Infinity (bot). */
+       model are -Infinity (top) and +Infinity (bot). ext holds the rectangle the
+       model covers inside each cell, as x from, x to, y from, y to in 1/255 of a
+       cell, rounded outwards: at a wall it says where in the cell the wall is. */
     var CA = new Float64Array(36), CB = new Float64Array(36);
     function clip(src, n, dst, axis, bound, above) {
       var m = 0;
@@ -279,22 +284,36 @@
     function rasterize(tris, grid) {
       var nx = grid.nx, ny = grid.ny, g = grid.g, x0 = grid.x0, y0 = grid.y0;
       var top = new Float32Array(nx * ny).fill(-Infinity), bot = new Float32Array(nx * ny).fill(Infinity);
+      var ext = new Uint8Array(4 * nx * ny);
+      for (var e = 0; e < ext.length; e += 4) ext[e] = ext[e + 2] = 255;
+      function cover(k, xa, xb, ya, yb) {
+        k *= 4;
+        xa = Math.max(0, Math.floor(255 * xa)); xb = Math.min(255, Math.ceil(255 * xb));
+        ya = Math.max(0, Math.floor(255 * ya)); yb = Math.min(255, Math.ceil(255 * yb));
+        if (xa < ext[k]) ext[k] = xa;
+        if (xb > ext[k + 1]) ext[k + 1] = xb;
+        if (ya < ext[k + 2]) ext[k + 2] = ya;
+        if (yb > ext[k + 3]) ext[k + 3] = yb;
+      }
       for (var t = 0; t < tris.length; t += 9) {
         var ax = tris[t], ay = tris[t + 1], az = tris[t + 2];
         var bx = tris[t + 3], by = tris[t + 4], bz = tris[t + 5];
         var cx = tris[t + 6], cy = tris[t + 7], cz = tris[t + 8];
-        var i0 = Math.max(0, Math.floor((Math.min(ax, bx, cx) - x0) / g)), i1 = Math.min(nx - 1, Math.floor((Math.max(ax, bx, cx) - x0) / g));
-        var j0 = Math.max(0, Math.floor((Math.min(ay, by, cy) - y0) / g)), j1 = Math.min(ny - 1, Math.floor((Math.max(ay, by, cy) - y0) / g));
+        var ua = (Math.min(ax, bx, cx) - x0) / g, ub = (Math.max(ax, bx, cx) - x0) / g, va = (Math.min(ay, by, cy) - y0) / g, vb = (Math.max(ay, by, cy) - y0) / g;
+        // a hair wider, so that rounding cannot lose a wall lying on a grid line
+        var i0 = Math.max(0, Math.floor(ua - 1e-9)), i1 = Math.min(nx - 1, Math.floor(ub + 1e-9));
+        var j0 = Math.max(0, Math.floor(va - 1e-9)), j1 = Math.min(ny - 1, Math.floor(vb + 1e-9));
         if (i0 === i1 && j0 === j1) {
           var k0 = j0 * nx + i0, hi = Math.max(az, bz, cz), lo = Math.min(az, bz, cz);
           if (hi > top[k0]) top[k0] = hi;
           if (lo < bot[k0]) bot[k0] = lo;
+          cover(k0, ua - i0, ub - i0, va - j0, vb - j0);
           continue;
         }
         for (var j = j0; j <= j1; j++) {
-          var ylo = y0 + j * g, yhi = ylo + g;
+          var ylo = y0 + j * g, yhi = y0 + (j + 1) * g;
           for (var i = i0; i <= i1; i++) {
-            var xlo = x0 + i * g, xhi = xlo + g;
+            var xlo = x0 + i * g, xhi = x0 + (i + 1) * g;
             CA[0] = ax; CA[1] = ay; CA[2] = az; CA[3] = bx; CA[4] = by; CA[5] = bz; CA[6] = cx; CA[7] = cy; CA[8] = cz;
             var m = clip(CA, 3, CB, 0, xlo, true);
             if (m) m = clip(CB, m, CA, 0, xhi, false);
@@ -302,49 +321,89 @@
             if (m) m = clip(CB, m, CA, 1, yhi, false);
             if (!m) continue;
             var k = j * nx + i, zh = -Infinity, zl = Infinity;
-            for (var q = 0; q < m; q++) { var z = CA[3 * q + 2]; if (z > zh) zh = z; if (z < zl) zl = z; }
+            var xa = Infinity, xb = -Infinity, ya = Infinity, yb = -Infinity;
+            for (var q = 0; q < m; q++) {
+              var x = CA[3 * q], y = CA[3 * q + 1], z = CA[3 * q + 2];
+              if (z > zh) zh = z; if (z < zl) zl = z;
+              if (x < xa) xa = x; if (x > xb) xb = x;
+              if (y < ya) ya = y; if (y > yb) yb = y;
+            }
+            cover(k, (xa - xlo) / g, (xb - xlo) / g, (ya - ylo) / g, (yb - ylo) / g);
             if (zh > top[k]) top[k] = zh;
             if (zl < bot[k]) bot[k] = zl;
           }
         }
       }
-      return { top: top, bot: bot };
+      return { top: top, bot: bot, ext: ext };
     }
 
-    /* Cells to nodes, dilated by a sphere of radius r: a node gets the highest
-       (sign +1) or lowest (sign -1) value over every cell within r of it, plus
-       or minus the height of the sphere at that distance. The distance is to the
-       nearest point of the cell, so it is never overestimated: every node of a
-       cell is at least r above (below) the model anywhere in that cell, and so
-       is every point of a surface interpolated between those nodes. */
-    function cellsToNodes(cells, grid, r, sign) {
+    /* Distance, in cells, from the star of the node at the origin to the
+       rectangle [a0,a1] x [b0,b1]. The star is the hexagon of the six mesh
+       triangles around a node, |x| <= 1, |y| <= 1, |x - y| <= 1 (the mesher
+       draws the diagonal from (0,0) to (1,1)). Growing the rectangle by the
+       hexagon instead leaves the distance of a point to a box with two of its
+       corners cut off. */
+    function starDist(a0, a1, b0, b1) {
+      a0--; a1++; b0--; b1++;
+      var x = a0 > 0 ? a0 : a1 < 0 ? a1 : 0, y = b0 > 0 ? b0 : b1 < 0 ? b1 : 0;
+      var lo = a0 - b1 + 1, hi = a1 - b0 - 1, c = x - y > hi ? hi : x - y < lo ? lo : NaN;
+      if (c === c) {   // nearest point on the cut, the line x - y = c
+        x = Math.min(Math.max(c / 2, a0, b0 + c), a1, b1 + c);
+        y = x - c;
+      }
+      return Math.sqrt(x * x + y * y);
+    }
+    /* Cells to nodes, dilated by a sphere of radius r. The exact offset surface
+       is, at any point, the highest (sign +1) or lowest (sign -1) model value
+       within r, plus or minus the height of the sphere at that distance. A node
+       gets the extreme of that surface over its whole star, not at the node
+       alone: all three corners of a mesh triangle are then at least as high as
+       the offset surface anywhere in the triangle, and so is the flat triangle
+       between them. The 3D distance to the model is therefore never below r,
+       also where the surface drops off beside a wall. The price is extra
+       room beside walls and on slopes, up to two cells. */
+    function cellsToNodes(cells, grid, r, sign, ext) {
       var nx = grid.nx, ny = grid.ny, NX = nx + 1, g = grid.g;
       var out = new Float32Array(NX * (ny + 1)).fill(sign > 0 ? -Infinity : Infinity);
-      var k = Math.ceil(r / g - 1e-9), offs = [];
+      function rise(d) { d *= g; return d > 0 && d >= r ? NaN : sign * Math.sqrt(Math.max(0, r * r - d * d)); }
+      var k = Math.ceil(r / g) + 1, offs = [];
       for (var di = -k; di <= k + 1; di++) for (var dj = -k; dj <= k + 1; dj++) {
-        var dx = (di < 0 ? -di : di > 1 ? di - 1 : 0) * g, dy = (dj < 0 ? -dj : dj > 1 ? dj - 1 : 0) * g;
-        var d2 = dx * dx + dy * dy;
-        if (d2 <= r * r + 1e-9) offs.push(di, dj, sign * Math.sqrt(Math.max(0, r * r - d2)));
+        var h = rise(starDist(-di, 1 - di, -dj, 1 - dj));
+        if (h === h) offs.push(di, dj, h);
       }
       for (var j = 0; j < ny; j++) for (var i = 0; i < nx; i++) {
-        var v = cells[j * nx + i];
+        var c = j * nx + i, v = cells[c], e = 4 * c;
         if (!isFinite(v)) continue;
+        // a cell the model covers only in part, as at a wall: measure to that part
+        var part = !!ext && (ext[e] > 0 || ext[e + 1] < 255 || ext[e + 2] > 0 || ext[e + 3] < 255);
         for (var o = 0; o < offs.length; o += 3) {
-          var ii = i + offs[o], jj = j + offs[o + 1];
+          var ii = i + offs[o], jj = j + offs[o + 1], up = offs[o + 2];
           if (ii < 0 || jj < 0 || ii > nx || jj > ny) continue;
-          var w = v + offs[o + 2], idx = jj * NX + ii;
+          var idx = jj * NX + ii;
+          if (sign > 0 ? v + up <= out[idx] : v + up >= out[idx]) continue;
+          if (part) {
+            up = rise(starDist(ext[e] / 255 - offs[o], ext[e + 1] / 255 - offs[o], ext[e + 2] / 255 - offs[o + 1], ext[e + 3] / 255 - offs[o + 1]));
+            if (up !== up) continue;
+          }
+          var w = v + up;
           if (sign > 0 ? w > out[idx] : w < out[idx]) out[idx] = w;
         }
       }
       return out;
     }
 
-    /* Node field dilated by a sphere of radius r (gather; the field is finite). */
+    /* Node field dilated by a sphere of radius r (gather; the field is finite),
+       so that the two triangulated surfaces are nowhere closer than r.
+       Why one cell less in x and in y is enough: a mesh value at p is the mean
+       over t in [0,1) of the node values at floor(p + t), and likewise at q
+       with the same t. Those pairs of nodes differ from p - q by less than one
+       cell in x and in y, so each pair already has the sphere's height at
+       |p - q| or more between them, and so has the mean. */
     function dilateNodes(f, grid, r, sign) {
-      var NX = grid.nx + 1, NY = grid.ny + 1, g = grid.g, k = Math.floor(r / g + 1e-9), offs = [];
+      var NX = grid.nx + 1, NY = grid.ny + 1, g = grid.g, k = Math.ceil(r / g) + 1, offs = [];
       for (var di = -k; di <= k; di++) for (var dj = -k; dj <= k; dj++) {
-        var d2 = (di * di + dj * dj) * g * g;
-        if (d2 <= r * r + 1e-9) offs.push(di, dj, sign * Math.sqrt(Math.max(0, r * r - d2)));
+        var d = Math.hypot(Math.max(0, Math.abs(di) - 1), Math.max(0, Math.abs(dj) - 1)) * g;
+        if (d === 0 || d < r - 1e-9) offs.push(di, dj, sign * Math.sqrt(Math.max(0, r * r - d * d)));
       }
       var out = new Float32Array(NX * NY);
       for (var j = 0; j < NY; j++) for (var i = 0; i < NX; i++) {
@@ -466,6 +525,26 @@
       var c = closeField(extend(f, grid, 0), grid, rho, sign), out = new Float32Array(f.length);
       for (var k = 0; k < f.length; k++) out[k] = isFinite(f[k]) ? (sign > 0 ? Math.max(c[k], f[k]) : Math.min(c[k], f[k])) : f[k];
       return out;
+    }
+    /* The fitted side of block and shell: the model, bridged, and the floor
+       beside it. The step from the model down to the floor is no gap, so the
+       floor stays out of the closing. Only where the floor shows between two
+       parts of the model less than rho apart, along x or y, is it spanned too. */
+    function coverField(T, grid, rho, fz) {
+      var out = fill(rho > 0 ? bridgeInside(T, grid, rho, 1) : T, fz);
+      if (rho > 0) {
+        var NX = grid.nx + 1, NY = grid.ny + 1, max = rho / grid.g, all = closeField(fill(T, fz), grid, rho, 1);
+        var line = function (start, step, n) {
+          for (var last = -1, i = 0; i < n; i++) {
+            if (!isFinite(T[start + i * step])) continue;
+            if (last >= 0 && i - last > 1 && i - last <= max) for (var q = last + 1; q < i; q++) { var k = start + q * step; out[k] = Math.max(out[k], all[k]); }
+            last = i;
+          }
+        };
+        for (var j = 0; j < NY; j++) line(j * NX, 1, NX);
+        for (var c = 0; c < NX; c++) line(c, NX, NY);
+      }
+      return clampBelow(out, fz);
     }
     function footOf(T) {
       var m = new Uint8Array(T.length);
@@ -812,11 +891,26 @@
        itself for the valley, onto the line half a groove away for the rims.
        Only the lid's outer layer moves, never the cavity under it, and a move
        that would fold a triangle over is taken back.
-       Returns the moved positions (grid-relative, NaN where unmoved). */
-    function engraveStrokes(lid, LT, grid, inN, ctr, zt, E) {
+       Returns the moved positions (grid-relative, NaN where unmoved), the
+       number of points along the grooves that lie beside the lid (off), and by
+       how much a groove stays too shallow at worst, because 0.8 mm have to
+       remain over the cavity (lost). */
+    function engraveStrokes(lid, LT, grid, inN, ctr, zt, E, cin) {
       var NX = grid.nx + 1, NY = grid.ny + 1, N = NX * NY, g = grid.g, S = E.segs, half = E.w / 2;
       var cx = ctr[0] * g, cy = ctr[1] * g, mx = new Float64Array(N).fill(NaN), my = new Float64Array(N).fill(NaN);
-      if (!S || S.length < 4) return { mx: mx, my: my };
+      if (!S || S.length < 4) return { mx: mx, my: my, off: 0, lost: 0 };
+      var off = 0, lost = 0;
+      function beside(x, y) {
+        var a = Math.floor((cx + x) / g), b = Math.floor((cy + y) / g);
+        return a < 0 || b < 0 || a >= grid.nx || b >= grid.ny || (cin && !cin[b * grid.nx + a]);
+      }
+      for (var s = 0; s < S.length; s += 4) {
+        var ex0 = S[s + 2] - S[s], ey0 = S[s + 3] - S[s + 1], steps = Math.ceil(Math.hypot(ex0, ey0) / g) + 1;
+        for (var u = 0; u <= steps; u++) {
+          var ox = S[s] + ex0 * u / steps, oy = S[s + 1] + ey0 * u / steps;
+          if (beside(ox - half, oy) || beside(ox + half, oy) || beside(ox, oy - half) || beside(ox, oy + half)) off++;
+        }
+      }
       var x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity, k, i, j;
       for (k = 0; k < S.length; k += 2) { x0 = Math.min(x0, S[k]); x1 = Math.max(x1, S[k]); y0 = Math.min(y0, S[k + 1]); y1 = Math.max(y1, S[k + 1]); }
       var pad = half + 2 * g;
@@ -848,6 +942,7 @@
         var px = i * g - cx, py = j * g - cy, r = nearest(px, py);
         if (r >= half) continue;
         var cut = Math.max(zt - (half - r), floorOf(k));
+        lost = Math.max(lost, cut - zt + half - r);
         lid[k] = Math.min(lid[k], cut);
         plain[k] = lid[k];
         if (!inner(i, j)) continue;
@@ -887,7 +982,7 @@
           }
         }
       }
-      return { mx: mx, my: my };
+      return { mx: mx, my: my, off: off, lost: lost };
     }
     function applyMoves(mesh, moves, grid) {
       if (!moves) return mesh;
@@ -950,9 +1045,12 @@
       ribbon: false,       // capsule: V-notches for a ribbon at the edge midpoints of both outer faces
       engrave: null        // capsule: lettering in the lid, { segs: [x1, y1, x2, y2, ...] in mm about the lid's centre, w: groove width }
     };
-    /* how far the outline reaches beyond the (clearance-widened) footprint */
+    /* How far the outline reaches beyond the (clearance-widened) footprint.
+       The fitted surface takes one cell to come down from the footprint's edge
+       to the seam or the floor; the wall and the rim are counted from there. A
+       capsule wall gets half a cell more for the smoothing of the outline. */
     function rimFor(o) {
-      return o.mode === 'capsule' ? o.wall + (o.pins ? o.pinD + 3 + 2 * o.g : 0) : o.margin + (o.mode === 'shell' ? o.shell : 0);
+      return o.mode === 'capsule' ? o.wall + (o.pins ? o.pinD + 3 + 2 * o.g : 1.5 * o.g) : o.margin + (o.mode === 'shell' ? o.shell : 0) + o.g;
     }
     function padFor(o) {
       return o.clear + rimFor(o) + 2 * o.g;
@@ -963,7 +1061,7 @@
       var H = model.max[2], parts = [];
       if (o.mode === 'capsule') {
         var zp = Math.min(Math.max(o.split == null ? H / 2 : o.split, 0), H);
-        var Tn = cellsToNodes(cells.top, grid, o.clear, 1), Bn = cellsToNodes(cells.bot, grid, o.clear, -1);
+        var Tn = cellsToNodes(cells.top, grid, o.clear, 1, cells.ext), Bn = cellsToNodes(cells.bot, grid, o.clear, -1, cells.ext);
         if (o.bridge > 0) { Tn = bridgeInside(Tn, grid, o.bridge, 1); Bn = bridgeInside(Bn, grid, o.bridge, -1); }
         var S = partingSurface(Tn, Bn, grid, zp, o.bridge > 0 ? Math.min(4, Math.max(1, Math.round(o.bridge / grid.g))) : 0);
         var LT = meet(Tn, S, 1), UB = meet(Bn, S, -1), foot = footOf(Tn);
@@ -981,18 +1079,18 @@
           var Nn = LT.length, inN = used || new Uint8Array(Nn).fill(1), ctr = faceCentre(inN, grid);
           lid = new Float32Array(Nn).fill(zt); base = new Float32Array(Nn).fill(zb);
           if (o.ribbon) notches = ribbonNotches(lid, base, LT, UB, grid, inN, ctr, zt, zb, o);
-          if (o.engrave && o.engrave.segs) moves = engraveStrokes(lid, LT, grid, inN, ctr, zt, o.engrave);
+          if (o.engrave && o.engrave.segs) moves = engraveStrokes(lid, LT, grid, inN, ctr, zt, o.engrave, cin);
         }
         parts.push({ id: 'bottom', mesh: cin ? solidMasked(base, UB, grid, cin) : solidBetween(base, UB, grid), flip: false });
         parts.push({ id: 'top', mesh: applyMoves(cin ? solidMasked(LT, lid, grid, cin) : solidBetween(LT, lid, grid), moves, grid), flip: true, lift: true });
-        return { parts: parts, split: zp, grid: grid, pins: pins, outline: cin, notches: notches };
+        return { parts: parts, split: zp, grid: grid, pins: pins, outline: cin, notches: notches, lettering: moves && { off: moves.off, lost: moves.lost } };
       }
       var fz = Math.min(Math.max(o.down || 0, 0), H);
-      var L = clampBelow(closeField(fill(cellsToNodes(cells.top, grid, o.clear, 1), fz), grid, o.bridge, 1), fz);
+      var T = cellsToNodes(cells.top, grid, o.clear, 1, cells.ext), L = coverField(T, grid, o.bridge, fz);
       if (o.mode === 'shell') {
         parts.push({ id: 'shell', mesh: solidBetween(L, dilateNodes(L, grid, o.shell, 1), grid), flip: true, lift: true });
       } else {
-        var cb = o.outline === 'box' ? null : outlineCells(footOf(cellsToNodes(cells.top, grid, o.clear, 1)), grid, o.outline, rimFor(o));
+        var cb = o.outline === 'box' ? null : outlineCells(footOf(T), grid, o.outline, rimFor(o));
         var ztop = (cb ? extremeIn(L, nodesOf(cb, grid), 1) : maxOf(L)) + o.wall;
         parts.push({ id: 'cover', mesh: cb ? solidMasked(L, ztop, grid, cb) : solidBetween(L, ztop, grid), flip: true, lift: true });
         return { parts: parts, floor: fz, grid: grid, outline: cb };
@@ -1047,6 +1145,7 @@
 
   const UPS = [['+z', '+Z'], ['-z', '−Z'], ['+x', '+X'], ['-x', '−X'], ['+y', '+Y'], ['-y', '−Y']];
   const MODES = [['capsule', 'Capsule'], ['block', 'Cover block'], ['shell', 'Shell']];
+  const WALL_MAX = 10;   // capsule; the cover block shares the setting and goes up to 20
   const RES = [0.25, 0.35, 0.5, 0.75, 1];
   const OUTLINES = [['box', 'Box'], ['round', 'Rounded'], ['hug', 'Hugging']];
   const OUTLINE_NOTE = {
@@ -1176,13 +1275,26 @@
         catch (e) { setWebgl(false); return; }
         const host = hostRef.current, el = renderer.domElement;
         const wpx = host.clientWidth || 600, hpx = Math.max(340, Math.round(wpx * 0.6));
-        renderer.setSize(wpx, hpx);
         renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        renderer.setSize(wpx, hpx);
         host.style.height = hpx + 'px';
         host.appendChild(el);
         const scene = new THREE.Scene();
         const camera = new THREE.PerspectiveCamera(40, wpx / hpx, 0.5, 100000);
         const controls = new window.PN_OrbitControls(camera, el);
+        let shownW = wpx;
+        const ro = new ResizeObserver(() => {
+          const w = host.clientWidth;
+          if (!w || w === shownW) return;
+          shownW = w;
+          const h = Math.max(340, Math.round(w * 0.6));
+          renderer.setSize(w, h);
+          host.style.height = h + 'px';
+          camera.aspect = w / h;
+          camera.updateProjectionMatrix();
+          renderer.render(scene, camera);
+        });
+        ro.observe(host);
         scene.add(new THREE.HemisphereLight(0xf1f5f9, 0x334155, 1.1));
         const sun = new THREE.DirectionalLight(0xffffff, 1.5);
         sun.position.set(1, 2, 1.3);
@@ -1274,7 +1386,7 @@
           controls.update();
           renderer.render(scene, camera);
         })();
-        S.current.stop = () => cancelAnimationFrame(raf);
+        S.current.stop = () => { cancelAnimationFrame(raf); ro.disconnect(); };
         S.current.ready = true;
         sync();
       }
@@ -1411,11 +1523,11 @@
     const [busy, setBusy] = useState(false);
     const [explode, setExplode] = useState(0.5);
     const [showModel, setShowModel] = useState(true);
-    const [fromTrophy, setFromTrophy] = useState(null);
+    const [fromTrophy, setFromTrophy] = useState(null);   // the File handed over by the Trophy Sculptor
     const [text, setText] = useState('');
-    const [textH, setTextH] = useState(10);   // the File handed over by the Trophy Sculptor
+    const [textH, setTextH] = useState(10);
     const fileInput = useRef(null);
-    const worker = useRef(null), jobId = useRef(0), running = useRef(false), queued = useRef(null);
+    const worker = useRef(null), jobId = useRef(0), fileId = useRef(0), running = useRef(false), queued = useRef(null);
 
     const post = useCallback((job) => {
       if (running.current) { queued.current = job; return; }
@@ -1442,11 +1554,15 @@
       return () => { w.terminate(); URL.revokeObjectURL(url); };
     }, []);
 
-    function onFile(f) {
+    function onFile(f, trophy) {
+      const id = ++fileId.current;
       setLoadErr(null);
       f.arrayBuffer().then(buf => {
+        if (id !== fileId.current) return;      // a file chosen later is on its way or already here
         const tris = PN.parseSTL(buf);
         setResult(null);
+        setError(null);
+        setFromTrophy(trophy ? f : null);
         const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
         for (let i = 0; i < tris.length; i += 3) for (let c = 0; c < 3; c++) { const v = tris[i + c]; if (v < mn[c]) mn[c] = v; if (v > mx[c]) mx[c] = v; }
         setRaw({ tris: tris.slice(), C: [0, 1, 2].map(c => (mn[c] + mx[c]) / 2), diag: Math.hypot(mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]) || 1 });
@@ -1455,14 +1571,14 @@
         setO(prev => ({ ...prev, split: null }));
         jobId.current++;
         post({ id: jobId.current, opts: { ...o, split: null } });
-      }).catch(e => { setLoadErr(e && e.message || String(e)); });
+      }).catch(e => { if (id === fileId.current) setLoadErr(e && e.message || String(e)); });
     }
 
     /* an STL handed over by the Trophy Sculptor */
     useEffect(() => {
       if (new URLSearchParams(location.search).get('from') !== 'trophy') return;
       AlberHandoff.take('trophy-stl').then(f => {
-        if (f) { setFromTrophy(f); onFile(f); }
+        if (f) onFile(f, true);
         const url = new URL(location.href);
         url.searchParams.delete('from');
         history.replaceState(null, '', url.href);
@@ -1483,15 +1599,18 @@
     const split = o.split == null ? H / 2 : o.split;
 
     const grid = result && result.parts[0] && result.grid;
-    const lidSize = result && o.mode === 'capsule' && result.parts[1] ? PN.meshSize(result.parts[1].mesh) : null;
-    const textTooWide = !!(mask && lidSize && (mask.mmW > lidSize[0] - 2 * o.wall || mask.mmH > lidSize[1] - 2 * o.wall));
+    const shown = error ? null : result;           // after an error the old parts no longer match the settings
+    const lidSize = shown && o.mode === 'capsule' && result.parts[1] ? PN.meshSize(result.parts[1].mesh) : null;
+    const letters = mask && lidSize && result.lettering;
+    const wallNeeded = mask ? Math.ceil(2 * (mask.w / 2 + 0.8) - 1e-9) / 2 : 0;   // 0.8 mm stay over the cavity
+    const textTooWide = !!(mask && lidSize && (letters && letters.off > 0 || mask.mmW > lidSize[0] - 2 * o.wall || mask.mmH > lidSize[1] - 2 * o.wall));
     const stats = useMemo(() => {
-      if (!result) return [];
-      return result.parts.map(p => {
+      if (!shown) return [];
+      return shown.parts.map(p => {
         const pm = PN.printMesh(p.mesh, p.flip);
         return { id: p.id, flip: p.flip, size: PN.meshSize(pm), tris: p.mesh.indices.length / 3, vol: Math.abs(PN.meshVolume(p.mesh)) / 1000 };
       });
-    }, [result]);
+    }, [shown]);
 
     function saveBlob(blob, name) {
       const a = document.createElement('a');
@@ -1515,7 +1634,7 @@
     return html`
       <div className="container" style=${{ paddingBottom: '2rem' }}>
         <h1 style=${{ fontSize: '1.5rem', color: 'var(--tool-text)', marginBottom: '8px' }}>Print Nest</h1>
-        <p style=${{ color: 'var(--tool-label)', maxWidth: '70ch' }}>A fitted transport case for a 3D print, built from its STL. Upload the model and choose the side the case comes on from. The tool builds the largest shape that still lifts off the model in a straight line, with a set clearance all round. Everything runs in your browser; the file never leaves your device.</p>
+        <p style=${{ color: 'var(--tool-label)', maxWidth: '70ch' }}>A fitted transport case for a 3D print, built from its STL. Upload the model and choose the side the case comes on from. The tool builds the largest shape that still lifts off the model in a straight line, with at least the set clearance all round. Everything runs in your browser; the file never leaves your device.</p>
 
         ${!file ? html`
           <div className=${'pn-drop' + (drag ? ' drag' : '')}
@@ -1550,7 +1669,7 @@
             <div className="ctl-sec">
               <div className="pn-row">
                 <div className="seg-row">
-                  ${MODES.map(([k, l]) => html`<button key=${k} className=${'lang-seg' + (o.mode === k ? ' active' : '')} onClick=${() => set({ mode: k })}>${l}</button>`)}
+                  ${MODES.map(([k, l]) => html`<button key=${k} className=${'lang-seg' + (o.mode === k ? ' active' : '')} onClick=${() => set(k === 'capsule' ? { mode: k, wall: Math.min(o.wall, WALL_MAX) } : { mode: k })}>${l}</button>`)}
                 </div>
                 <${Info} label="the three kinds of case"><p><b>Capsule:</b> ${MODE_NOTE.capsule}</p><p><b>Cover block:</b> ${MODE_NOTE.block}</p><p><b>Shell:</b> ${MODE_NOTE.shell}</p><//>
                 ${o.mode !== 'shell' && html`<span className="pn-gap"></span>
@@ -1564,7 +1683,7 @@
                 <label className="pn-switch">
                   <input type="checkbox" role="switch" checked=${o.pins} onChange=${e => set({ pins: e.target.checked })} /> Locating pins
                 </label>
-                <${Info} label="the locating pins"><p>Conical pins in the rim of the bottom half, with matching sockets in the top half. A sideways knock then lands on the pins before the model is touched. ${o.pins ? `With these settings the pins stop the halves after ${fmt(PN.pinGeometry(o).play, 2)} mm sideways; the model would only stop them after ${fmt(o.clear, 2)} mm.` : 'Without pins only the model keeps the halves from sliding on each other.'}</p><p>The pins are cones, as in mold making. Pin and socket are the same shape, set one clearance apart, so they fit at any grid spacing. The sideways play is the clearance divided by the slope of the cone.</p><//>
+                <${Info} label="the locating pins"><p>Conical pins in the rim of the bottom half, with matching sockets in the top half. A sideways knock then lands on the pins before the model is touched. ${o.pins ? `With these settings the pins stop the halves after ${fmt(PN.pinGeometry(o).play, 2)} mm sideways; the model would not stop them before ${fmt(o.clear, 2)} mm.` : 'Without pins only the model keeps the halves from sliding on each other.'}</p><p>The pins are cones, as in mold making. Pin and socket are the same shape, set one clearance apart, so they fit at any grid spacing. The sideways play is the clearance divided by the slope of the cone.</p><//>
                 <span className="pn-gap"></span>
                 <label className="pn-switch">
                   <input type="checkbox" role="switch" checked=${o.ribbon} onChange=${e => set({ ribbon: e.target.checked })} /> Ribbon notches
@@ -1572,13 +1691,13 @@
                 <${Info} label="the ribbon notches"><p>A V-notch in the middle of each edge of the lid and of the base. A ribbon tied round the closed capsule sits in the notches and cannot slide along the edge. The notches are shallow and slope at 45°, so they print without support.</p><//>
               </div>`}
               <div className="pn-grid">
-                ${range('Clearance', 'clear', 0, 1.5, 0.05, ' mm', null, html`<p>The gap between the model and the case. 0.3 mm is snug on a well-tuned printer. If the halves do not close over the model, go up in steps of 0.1 mm. The gap holds on steep walls as well as on flat tops: it is measured as a sphere rolled over the model.</p>`)}
-                ${o.mode === 'capsule' && range('Wall, floor and lid', 'wall', 1, 10, 0.5, ' mm', null, html`<p>The thinnest the capsule gets: below the model's lowest point, above its highest point and beside its footprint. Elsewhere the halves are thicker, since their outsides are flat.</p>`)}
+                ${range('Clearance', 'clear', 0, 1.5, 0.05, ' mm', null, html`<p>The gap between the model and the case. 0.3 mm is snug on a well-tuned printer. If the halves do not close over the model, go up in steps of 0.1 mm. The gap is a minimum everywhere, measured as a sphere rolled over the model. Flat tops get exactly this gap. Beside walls and on slopes there is more room, up to two "Grid" steps.</p>`)}
+                ${o.mode === 'capsule' && range('Wall, floor and lid', 'wall', 1, WALL_MAX, 0.5, ' mm', null, html`<p>The thinnest the capsule gets: below the model's lowest point, above its highest point and beside its footprint. Elsewhere the halves are thicker, since their outsides are flat.</p>`)}
                 ${o.mode === 'capsule' && H > 0 && range('Parting height', 'split', 0, Math.ceil(H), 0.5, ' mm', split, html`<p>The height where the two halves meet, measured from the model's lowest point along the arrow. Usually best at the model's widest point: there neither half has to reach around the model from the side.</p><p>Where the model crosses this height, the seam lies at it. Where the model stays below or above it, the seam follows the model's edge instead, and neither half grows long thin fins.</p>`)}
                 ${o.mode === 'capsule' && o.pins && range('Pin diameter', 'pinD', 4, 14, 0.5, ' mm', null, html`<p>Diameter at the base; the tip is 40 % of it. Thicker pins are stronger. They also need a wider rim, and the capsule grows on every side.</p>`)}
                 ${o.mode === 'capsule' && o.pins && range('Pin height', 'pinH', 3, 15, 0.5, ' mm', null, html`<p>How far the cones reach into the top half. Taller pins are steeper and allow less sideways play: ${fmt(PN.pinGeometry(o).play, 2)} mm now.</p>`)}
                 ${o.mode === 'block' && range('Thickness over the top', 'wall', 1, 20, 0.5, ' mm', null, html`<p>How much block stays above the model's highest point. Everywhere else the block is thicker, because its top is flat.</p>`)}
-                ${o.mode === 'shell' && range('Shell thickness', 'shell', 0.8, 5, 0.2, ' mm', null, html`<p>The same all over, measured as a sphere rolled over the inside. Two or three nozzle widths give a shell that does not bend.</p>`)}
+                ${o.mode === 'shell' && range('Shell thickness', 'shell', 0.8, 5, 0.2, ' mm', null, html`<p>A minimum everywhere, measured as a sphere rolled over the inside. Flat areas get exactly this thickness, walls and slopes up to two "Grid" steps more. Two or three nozzle widths give a shell that does not bend.</p>`)}
                 ${o.mode !== 'capsule' && range('Rim beyond the model', 'margin', 0, 20, 1, ' mm', null, html`<p>How far the piece reaches past the model's footprint. With "Reaches down to" at 0, this rim rests on the table. Above 0 the rim ends above the table and the piece rests on the model.</p>`)}
                 ${o.mode !== 'capsule' && H > 0 && range('Reaches down to', 'down', 0, Math.ceil(H), 0.5, ' mm', Math.min(o.down, Math.ceil(H)), html`<p>The height above the model's lowest point where the piece ends. At 0 the piece reaches the table. Higher values cover only the top of the model and save material.</p>`)}
               </div>
@@ -1589,18 +1708,21 @@
                   <input type="range" min="4" max="40" step="1" value=${textH} style=${{ margin: 0, width: '140px' }} onChange=${e => setTextH(+e.target.value)} /></label>`}
                 <${Info} label="the lettering"><p>Up to four lines, centered on the outside of the lid, readable with the capsule closed. The font is Hershey Simplex, a single-stroke font, the same as on the Trophy Sculptor's plinth. Every stroke is a V-groove with 45° flanks, so the lid still prints on the bed without support.</p><p>Letters come out cleanest when a groove is at least two grid cells wide: about 12 mm tall letters at a 0.5 mm "Grid", twice that at 1 mm.</p><//>
               </div>`}
-              ${textTooWide && html`<div className="pn-msg">The lettering does not fit on the lid. Use fewer letters, fewer lines or a smaller letter height.</div>`}
+              ${textTooWide && html`<div className="pn-msg">The lettering does not fit on the lid. Use fewer letters, fewer lines or a smaller letter height.${o.outline !== 'box' ? ' The "Box" outline gives a larger lid.' : ''}</div>`}
+              ${letters && letters.lost > 0.1 && html`<div className="pn-msg">${wallNeeded <= WALL_MAX
+                ? `The lid is too thin for grooves of full depth, so parts of the lettering are cut ${fmt(letters.lost, 1)} mm shallower. Set "Wall, floor and lid" to ${fmt(wallNeeded, 1)} mm or use smaller letters.`
+                : `The lid is too thin for grooves of full depth, so parts of the lettering are cut ${fmt(letters.lost, 1)} mm shallower. Use smaller letters.`}</div>`}
             </div>
 
             <div className="ctl-sec">
               <p className="ctl-sec-h">Detail</p>
               <div className="pn-grid">
-                <label>Grid<${Info} label="the grid"><p>The spacing at which the model is sampled. A finer grid fits closer at steep walls and allows finer lettering. It also makes larger files: half the spacing means four times the triangles. A coarser grid loosens the fit at steep walls. It never makes the case too tight.</p><p>${grid ? `Now ${(grid.nx + 1)} × ${(grid.ny + 1)} grid points${result ? `, computed in ${result.ms} ms` : ''}.` : ''}</p><//>
+                <label>Grid<${Info} label="the grid"><p>The spacing at which the model is sampled. A finer grid fits closer at steep walls and allows finer lettering. It also makes larger files: half the spacing means four times the triangles. A coarser grid loosens the fit at walls and slopes, by up to two steps. The gap never falls below the "Clearance".</p><p>${grid ? `Now ${(grid.nx + 1)} × ${(grid.ny + 1)} grid points${result ? `, computed in ${result.ms} ms` : ''}.` : ''}</p><//>
                   <select className="tool-input" value=${o.g} onChange=${e => set({ g: +e.target.value })}>
                     ${RES.map(g => html`<option key=${g} value=${g}>${g} mm</option>`)}
                   </select>
                 </label>
-                ${range('Bridging radius', 'bridge', 0, 20, 0.5, ' mm', null, html`<p>Gaps in the model narrower than about this radius, for example between radiator fins or bushings, are spanned instead of filled. The case then has no thin fins reaching into them. In the capsule the seam also stops following parts only a cell or two wide.</p><p>At 0 the case follows every crevice it can reach. Bridging only moves the case away from the model; the fit never gets tighter.</p>`)}
+                ${range('Bridging radius', 'bridge', 0, 20, 0.5, ' mm', null, html`<p>Gaps in the model narrower than about this radius, for example between radiator fins or bushings, are spanned instead of filled. The case then has no thin fins reaching into them. In the capsule the seam also stops following parts only a cell or two wide.</p><p>A tall part on a low base also counts. Around it the case comes down in a curve, not in a step, so the base next to the tall part gets a large air space. For example, a post 75 mm tall leaves about 17 mm of air above the base at a distance of 15 mm, at the default of 3. The case then touches the model mostly at the tip of the post.</p><p>Set the radius to 0 if the case should also hold the base. At 0 the case follows every crevice it can reach. Bridging only moves the case away from the model; the fit never gets tighter.</p>`)}
               </div>
             </div>
           </div>
@@ -1616,7 +1738,7 @@
               <input type="checkbox" role="switch" checked=${showModel} onChange=${e => setShowModel(e.target.checked)} /> Show the model
             </label>
           </div>
-          <${Preview} raw=${raw} rot=${o.rot} result=${result} explode=${explode} showModel=${showModel} busy=${busy}
+          <${Preview} raw=${raw} rot=${o.rot} result=${shown} explode=${explode} showModel=${showModel} busy=${busy}
                       onRotate=${R => set({ rot: R, split: null })} />
           <p className="pn-sub" style=${{ marginTop: '.4rem' }}>Drag the rings to turn the direction. Drag anywhere else to turn the view, scroll to zoom. The preview shows the model as the file has it, with the parts around it. The downloaded parts are turned the way they print.</p>
 
