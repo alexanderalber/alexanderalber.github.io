@@ -57,12 +57,14 @@
        slider they had just been looking at. */
     .lr-anchor { position: relative; }
     .lr-pop { position: absolute; z-index: 40; top: calc(100% + 8px); left: 50%;
-      width: min(430px, calc(100vw - 28px)); max-height: min(58vh, 460px); overflow-y: auto;
+      width: min(430px, calc(100vw - 28px));
       background: var(--tool-surface); border: 1px solid var(--tool-border); border-radius: 8px;
-      box-shadow: var(--tool-panel-shadow);
-      padding: 12px 34px 12px 14px; font-size: 12.5px; line-height: 1.7;
+      box-shadow: var(--tool-panel-shadow); font-size: 12.5px; line-height: 1.7;
       color: var(--tool-label); font-weight: 400; text-align: left; cursor: auto; }
-    .lr-pop::before { content: ""; position: absolute; top: -5px; left: 50%; width: 8px; height: 8px;
+    /* The scrolling lives in an inner box: overflow on .lr-pop itself clips the
+       arrow, which sits outside the frame. */
+    .lr-popbody { max-height: min(58vh, 460px); overflow-y: auto; padding: 12px 34px 12px 14px; }
+    .lr-pop::before { content: ""; position: absolute; top: -5px; left: var(--arrow, 50%); width: 8px; height: 8px;
       margin-left: -4px; background: var(--tool-surface); border-left: 1px solid var(--tool-border);
       border-top: 1px solid var(--tool-border); transform: rotate(45deg); }
     .lr-prog { height: 6px; background: var(--tool-hairline); border-radius: 3px; overflow: hidden; }
@@ -309,13 +311,16 @@
     }
 
     /* Largest L with g(L) = 0, found by bisection above the optimum. Beyond it,
-       the typical path loses money in the long run even though the average of
-       all paths keeps growing. Returns null if g stays positive up to Lmax. */
+       the typical path loses money in the long run even while the average of
+       all paths may still grow. An optimum of 0 is a normal starting point: cash
+       that earns more than the costs grows, so there is a crossing above it.
+       Two cases have no number, and they are opposites, so they get different
+       values: null if g is still positive at Lmax, NaN if g is positive nowhere. */
     function breakEven(p, Lmax) {
       var top = Lmax || 20;
       var a = kelly(p);
-      if (!isFinite(a) || a <= 0) return null;
-      if (growthRate(a, p) <= 0) return a;   // growth is never positive; the root is the optimum
+      if (!isFinite(a)) return null;
+      if (!(growthRate(a, p) > 0)) return NaN;   // the best growth there is does not grow
       if (a >= top || growthRate(top, p) > 0) return null;   // no crossing inside the range
       var b = top;
       for (var i = 0; i < 80; i++) {
@@ -323,6 +328,35 @@
         if (growthRate(m, p) > 0) a = m; else b = m;
       }
       return 0.5 * (a + b);
+    }
+
+    /* How many standard deviations a single day has to fall under normal shocks
+       to take the whole position with it, costs neglected. */
+    function lossSigmas(L, sigma) {
+      return -Math.log(1 - 1 / L) / (sigma / Math.sqrt(DAYS));
+    }
+
+    /* Where the sampled average falls from one leverage level to the next while
+       the closed form rises. Returns null if that happens nowhere.
+
+       The usual reason is the sample. At high leverage the average rests on
+       winners so rare that no path of the run is one of them. The wipe-out
+       barrier is not enough: a path stopped at wealth <= wipe would on average
+       have contributed at most wipe * exp(m * remaining time), so the barrier
+       costs at most the fraction `barrier` returned here. `sampling` is false
+       only if every sampled value still lies within that fraction of the closed
+       form, that is if the barrier alone could explain the fall. */
+    function averageDrop(summ, p, T) {
+      var out = null;
+      for (var i = 1; i < summ.length; i++) {
+        var m0 = driftRate(summ[i - 1].L, p), m = driftRate(summ[i].L, p);
+        if (!(summ[i].mean < summ[i - 1].mean) || !(m > m0 + 1e-12)) continue;
+        if (!out) out = { from: summ[i - 1].L, barrier: 0, sampling: false };
+        var share = Math.min(1, (p.wipe || 0) * Math.exp(Math.max(0, -m * T)));
+        out.barrier = Math.max(out.barrier, share);
+        if (summ[i].mean < (1 - share) * Math.exp(m * T)) out.sampling = true;
+      }
+      return out;
     }
 
     /* ---------- innovations ----------
@@ -510,6 +544,20 @@
       };
     }
 
+    /* Annualized volatility of calm and of stressed days as the simulation has
+       it. The regime scales the diffusion only. Jumps arrive at the same rate in
+       both states and add their variance on top, so in Merton mode the two
+       totals lie closer together than the multiplier says. */
+    function regimeVols(p) {
+      var jp = jumpParams(p), rp = regimeParams(p);
+      var jvar = jp.lam * (jp.jmu * jp.jmu + jp.jsd * jp.jsd);
+      var dLo = jp.sigma * rp.mLo, dHi = jp.sigma * rp.mHi;
+      return {
+        calm: Math.sqrt(dLo * dLo + jvar), stressed: Math.sqrt(dHi * dHi + jvar),
+        calmDiffusion: dLo, stressedDiffusion: dHi
+      };
+    }
+
     /* Number of shocks over the whole horizon, Knuth's method. */
     function poisson(rng, mean) {
       if (mean <= 0) return 0;
@@ -572,7 +620,10 @@
       var terminal = [];
       var ruinYears = [];
       for (k = 0; k < nL; k++) {
-        terminal.push(new Float32Array(nPaths));
+        // Double precision, because the barrier is tested in double precision: a
+        // living path at 1e-50 would be a zero in a Float32Array, and the
+        // histogram would count it as wiped out while the ruin rate does not.
+        terminal.push(new Float64Array(nPaths));
         ruinYears.push(new Float32Array(nPaths));
       }
       var ruin = new Int32Array(nL);
@@ -589,7 +640,7 @@
       }
       var nPts = times.length;
       var nSample = Math.min(N_SAMPLE, nPaths);
-      var sample = new Float32Array(nL * nSample * nPts);
+      var sample = new Float64Array(nL * nSample * nPts);
 
       // Per-level constant part of the wealth update, so the inner loop is one
       // multiply-add and one multiply.
@@ -852,6 +903,38 @@
       return xv;
     }
 
+    /* Refine the best grid point `best` of the curve ys over xs.
+
+       Financing puts a kink at L = 1, and a parabola through three points that
+       straddle it lands beside the optimum by up to a tenth of a turn, the same
+       way for every seed. So if 1 is the best grid point, each side is fitted on
+       its own points, the two neighbours on that side. The left fit counts if its
+       vertex lies left of 1, the right fit if it lies right of 1. If neither
+       does, the kink itself is the maximum. If both do, that is noise (a concave
+       curve cannot do it), and 1 stands as well. */
+    function refineMax(xs, ys, best) {
+      var n = xs.length, x = xs[best], v;
+      if (x === 1) {
+        var left = null, right = null;
+        if (best >= 2) {
+          v = vertex3(xs[best - 2], ys[best - 2], xs[best - 1], ys[best - 1], 1, ys[best]);
+          if (v !== null && v < 1) left = Math.max(v, xs[best - 1]);
+        }
+        if (best <= n - 3) {
+          v = vertex3(1, ys[best], xs[best + 1], ys[best + 1], xs[best + 2], ys[best + 2]);
+          if (v !== null && v > 1) right = Math.min(v, xs[best + 1]);
+        }
+        if (left !== null && right === null) return left;
+        if (right !== null && left === null) return right;
+        return 1;
+      }
+      // On the rim of the grid there is no third point, and a zero median next
+      // door makes the log infinite; in both cases the grid point stands.
+      if (best === 0 || best === n - 1) return x;
+      v = vertex3(xs[best - 1], ys[best - 1], x, ys[best], xs[best + 1], ys[best + 1]);
+      return v === null ? x : v;
+    }
+
     /* Median of arr[from..to), computed on its own copy. */
     function medianOf(arr, from, to) {
       var m = to - from;
@@ -864,9 +947,12 @@
 
     /* The optimum as the paths report it.
 
-       Returns { L, Lgrid, lo, hi, Llog, LlogGrid }: the refined and the raw
-       median optimum, a noise band around it, and the same pair for the mean of
-       the floored log terminal wealth.
+       Returns { L, Lgrid, lo, hi, agree, atTop, Llog, LlogGrid, logAtTop }: the
+       refined and the raw median optimum, a noise band around it, whether all
+       eight blocks picked the same grid point, and the optimum for the mean of
+       the floored log terminal wealth. atTop and logAtTop say that the optimum
+       is the last grid point. Then it is a lower bound: the grid ends there and
+       the curve may not.
 
        On the floor, honestly: ruined paths are exact zeros, so E[log W] is minus
        infinity the moment a single path dies, and any finite answer is the
@@ -881,7 +967,8 @@
        reporting the least bad grid point would dress that up as advice.         */
     function empiricalOptimum(res, summ, floor) {
       var n = summ.length, i, k;
-      var none = { L: null, Lgrid: null, lo: null, hi: null, Llog: null, LlogGrid: null };
+      var none = { L: null, Lgrid: null, lo: null, hi: null, agree: false, atTop: false,
+                   Llog: null, LlogGrid: null, logAtTop: false };
       if (!n) return none;
 
       // The abscissae come from the summary where it carries them, because a
@@ -897,19 +984,11 @@
         if (best < 0 || summ[i].median > summ[best].median) best = i;
       }
       if (best < 0) return none;
-      var Lgrid = xs[best], L = Lgrid;
+      var Lgrid = xs[best];
 
       // Refine on the log median, since that is the quantity that is parabolic
-      // in L, not the median itself. On the rim of the grid there is no third
-      // point, and a zero median next door would make the log infinite; in both
-      // cases the grid point stands unrefined.
-      if (best > 0 && best < n - 1
-          && summ[best - 1].median > 0 && summ[best + 1].median > 0) {
-        var v = vertex3(xs[best - 1], Math.log(summ[best - 1].median),
-                        xs[best], Math.log(summ[best].median),
-                        xs[best + 1], Math.log(summ[best + 1].median));
-        if (v !== null) L = v;
-      }
+      // in L, not the median itself.
+      var L = refineMax(xs, summ.map(function (q) { return Math.log(q.median); }), best);
 
       var haveTerminal = res.terminal && res.terminal.length === n;
 
@@ -929,12 +1008,7 @@
         }
         if (isFinite(lm[lbest])) {
           LlogGrid = xs[lbest];
-          Llog = LlogGrid;
-          if (lbest > 0 && lbest < n - 1) {
-            var vl = vertex3(xs[lbest - 1], lm[lbest - 1], xs[lbest], lm[lbest],
-                             xs[lbest + 1], lm[lbest + 1]);
-            if (vl !== null) Llog = vl;
-          }
+          Llog = refineMax(xs, lm, lbest);
         }
       }
 
@@ -946,7 +1020,7 @@
       // antithetic pairs, and a block that starts mid-pair carries one half of
       // a mirrored market without the other, which biases the very noise the
       // band is meant to measure. The remainder goes to the last block.
-      var lo = Lgrid, hi = Lgrid;
+      var lo = Lgrid, hi = Lgrid, votes = 0;
       var nP = haveTerminal && res.terminal[0] ? res.terminal[0].length : 0;
       var bs = Math.floor(nP / 8);
       bs -= bs % 2;
@@ -960,12 +1034,15 @@
             if (bb < 0 || med > bv) { bb = k; bv = med; }
           }
           if (bb < 0) continue;
+          votes++;
           if (xs[bb] < lo) lo = xs[bb];
           if (xs[bb] > hi) hi = xs[bb];
         }
       }
 
-      return { L: L, Lgrid: Lgrid, lo: lo, hi: hi, Llog: Llog, LlogGrid: LlogGrid };
+      return { L: L, Lgrid: Lgrid, lo: lo, hi: hi, agree: votes === 8 && lo === hi,
+               atTop: n > 1 && best === n - 1, Llog: Llog, LlogGrid: LlogGrid,
+               logAtTop: n > 1 && LlogGrid !== null && LlogGrid === xs[n - 1] };
     }
 
     /* Histogram of log10(terminal wealth) over the surviving paths, plus the
@@ -995,7 +1072,7 @@
        sample paths (not from all paths, which would not fit in memory). */
     function fanBands(res, k) {
       var nS = res.nSample, nP = res.nPts, base = k * nS * nP;
-      var col = new Float32Array(nS);
+      var col = new Float64Array(nS);
       var out = [];
       for (var j = 0; j < nP; j++) {
         for (var i = 0; i < nS; i++) col[i] = res.sample[base + i * nP + j];
@@ -1042,6 +1119,7 @@
       driftRate: driftRate, growthRate: growthRate,
       analyticMean: analyticMean, analyticMedian: analyticMedian,
       kelly: kelly, kellyRobust: kellyRobust, breakEven: breakEven,
+      lossSigmas: lossSigmas, averageDrop: averageDrop, regimeVols: regimeVols,
       empiricalOptimum: empiricalOptimum,
       simulate: simulate, quantile: quantile, summarize: summarize,
       histogram: histogram, fanBands: fanBands, samplePath: samplePath,
@@ -1086,7 +1164,7 @@
   </script>
 
   <script id="app">
-    const { useState, useMemo, useEffect, useRef, useCallback } = React;
+    const { useState, useMemo, useEffect, useLayoutEffect, useRef, useCallback } = React;
     const html = htm.bind(React.createElement);
 
     /* SVG presentation attributes cannot read var(), so the palette is baked in;
@@ -1163,7 +1241,9 @@
        nobody can trace is worse than no default. */
     const HELP = {
       mu: html`<${React.Fragment}>The average annual return you expect, as an <b>arithmetic</b> mean, before inflation
-        and taxes. The usual "the market does 8 percent" is a geometric mean. The arithmetic mean is
+        and taxes. The model compounds it continuously, so 9% lets the average index grow by
+        exp(0.09) − 1 = 9.4% per year. If your source gives an average yearly return R, enter
+        ln(1 + R): 9% becomes 8.6%. The usual "the market does 8 percent" is a geometric mean. The arithmetic mean is
         higher by about σ²/2, here about one percentage point. <b>Where to get it:</b> long index
         history. The MSCI World returned 8.9% p.a. as a gross index in USD from 1986 to 2025, about
         10% arithmetic. The default of 9% is lower on purpose: the ETFs track net indices
@@ -1198,8 +1278,10 @@
         (FR0010755611) 0.50%, ordinary unleveraged world ETFs 0.12 to 0.20%. The TER is the
         disclosed part of the cost. The financing spread above is the undisclosed part, and at
         current rate levels the larger of the two.<//>`,
-      T: html`<${React.Fragment}>How long you hold the position, in years. Volatility drag compounds over time: the gap
-        between average and median widens roughly with the square root of time in log terms.
+      T: html`<${React.Fragment}>How long you hold the position, in years. Volatility drag compounds over time. In log
+        terms, the gap between average and median grows in proportion to the horizon: twice the
+        years, twice the gap. The spread of the outcomes grows with the square root of time. With an
+        uncertainty about μ above zero, both grow faster than that.
         Short horizons make leverage look harmless because the drag has not had time to work.<//>`,
       tau: html`<${React.Fragment}>The standard deviation of your <b>uncertainty about μ</b>. This describes how well you
         know the mean; most other calculators omit it. Each simulated path draws its own μ from
@@ -1219,12 +1301,16 @@
         never reach exactly zero, so for that product this is a behavioral setting: at what loss
         would you give up. Factor certificates have a real intraday reset threshold and knock-out
         certificates a real barrier, both stated in the issuer's final terms. At 0% a path dies only
-        on a single day that wipes out the whole position. Under a normal distribution that is a
-        29 sigma day; with fat tails it is merely very rare; only "Merton jumps" produces such days
-        on purpose.<//>`,
+        on a single day that wipes out the whole position. At 3× that is a fall of a third in one day.
+        At σ = ${DEFAULTS.sigma}% and normal shocks, such a day is ${LEV.lossSigmas(3, DEFAULTS.sigma / 100).toFixed(0)}${' '}
+        standard deviations away and never comes. At σ = 80% and 5× it is only
+        ${' '}${LEV.lossSigmas(5, 0.8).toFixed(1)} away, and some paths meet it. Fat tails make it more likely,
+        and "Merton jumps" produces such days on purpose.<//>`,
       paths: html`<${React.Fragment}>Sampling noise only; more paths do not change the model. 10,000 is enough for the
         median and the P10 band. The average settles more slowly because a few enormous outcomes
-        carry it. If the curves visibly move at 50,000, believe the 50,000. Cost: 10,000 paths over
+        carry it. If the median or the bands visibly move at 50,000, believe the 50,000. The average
+        line at high leverage is different: it rests on winners so rare that 50,000 paths miss them
+        too. Cost: 10,000 paths over
         20 years take about two seconds on a desktop and noticeably longer on a phone. Start at
         1,000 there and raise it once the picture looks right.<//>`,
       dist: html`<${React.Fragment}>How the daily shocks are distributed. All three keep σ identical, so only the shape of
@@ -1342,8 +1428,11 @@
         10.0%. The median ignores how many paths die on the way, as long as fewer than half do; the
         log-utility number sees them and falls. Lesson: two markets can share an optimal leverage
         and differ by a factor of two in the chance of losing everything at it.
+        <b> The noise band:</b> the paths are cut into eight blocks, and each block picks its own best
+        grid point. The band spans those picks. Grid points are 0.25 apart.
         <b> Caveats:</b> this value is noisy, moves with the seed and the path count, is only as fine
-        as the leverage grid, and maximizes the median, which is a choice.<//>`,
+        as the leverage grid, and maximizes the median, which is a choice. The grid ends at 5×. If the
+        median is still highest there, the page shows "at least 5×".<//>`,
       krobust: html`<${React.Fragment}>Kelly evaluated at μ minus τ: the pessimistic edge of what you admit not knowing about
         the expected return. <b>This differs from what τ does in the simulation.</b> There each path
         draws its own μ around your estimate. Expected log growth is linear in μ, so the symmetric
@@ -1362,8 +1451,8 @@
         r plus the spread. Only μ, σ and the costs enter it. The shape of the daily returns does not;
         the measured L* next to it covers that.<//>`,
       bev: html`<${React.Fragment}>The largest leverage at which the typical path still grows in the long run. Beyond it
-        the median outcome shrinks with time, even though the average of all paths keeps
-        rising.<//>`,
+        the median outcome shrinks with time, even where the average of all paths still grows. "None"
+        means that growth is negative at every leverage, cash included.<//>`,
       seed: html`<${React.Fragment}>The starting value of the random number generator. The same seed with the same
         parameters gives exactly the same result, so two settings are comparable. Change the seed
         to check whether an effect is real or a feature of one particular sample.<//>`
@@ -1415,21 +1504,34 @@
 
     /* The floating explanation itself. It is centred on its anchor and then
        nudged back inside the viewport, which matters for the parameters in the
-       outer columns of the grid. Closes on Escape or on a click anywhere else,
+       outer columns of the grid. The arrow points at the "i" that opened it,
+       wherever the nudge left the box. Closes on Escape or on a click anywhere else,
        except on an "i" button, which does its own toggling. */
     function Popover({ children, close }) {
       const ref = useRef(null);
-      const [dx, setDx] = useState(0);
+      const [pos, setPos] = useState({ dx: 0, arrow: '50%' });
+
+      // Before paint, so the box never shows at its unshifted place first.
+      useLayoutEffect(() => {
+        const el = ref.current;
+        // clientWidth, not innerWidth: on a phone innerWidth grows with the very
+        // overflow that this is meant to remove.
+        const r = el.getBoundingClientRect(), pad = 12, vw = document.documentElement.clientWidth;
+        let d = 0;
+        if (r.left < pad) d = pad - r.left;
+        else if (r.right > vw - pad) d = vw - pad - r.right;
+        d = Math.round(d);
+        const btn = el.parentElement.querySelector('.tool-infodot');
+        let arrow = r.width / 2;
+        if (btn) {
+          const b = btn.getBoundingClientRect();
+          // From the padding edge (the frame is 1px), and clear of the round corners.
+          arrow = Math.min(r.width - 16, Math.max(16, b.left + b.width / 2 - r.left - d - 1));
+        }
+        setPos({ dx: d, arrow: arrow + 'px' });
+      }, []);
 
       useEffect(() => {
-        const el = ref.current;
-        if (el) {
-          const r = el.getBoundingClientRect(), pad = 12;
-          let d = 0;
-          if (r.left < pad) d = pad - r.left;
-          else if (r.right > window.innerWidth - pad) d = window.innerWidth - pad - r.right;
-          if (d) setDx(Math.round(d));
-        }
         const onKey = (e) => { if (e.key === 'Escape') close(); };
         const onDown = (e) => {
           const el = ref.current;
@@ -1450,9 +1552,9 @@
 
       return html`
         <div className="lr-pop" ref=${ref} role="tooltip"
-          style=${{ transform: 'translateX(calc(-50% + ' + dx + 'px))', '--arrow': 'calc(50% - ' + dx + 'px)' }}>
+          style=${{ transform: 'translateX(calc(-50% + ' + pos.dx + 'px))', '--arrow': pos.arrow }}>
           <button type="button" className="tool-popclose" onClick=${close} aria-label="close explanation">×</button>
-          ${children}
+          <div className="lr-popbody">${children}</div>
         </div>
       `;
     }
@@ -1494,7 +1596,9 @@
      * Main chart: terminal wealth against leverage, log y, plus the
      * wipe-out probability as a strip sharing the x axis.
      * ------------------------------------------------------------------ */
-    function MainChart({ stats, p, T, hover, setHover, showAnalytic, emp }) {
+    /* p is the current slider setting and feeds the closed form (dotted curves,
+       Kelly marker). stats, emp and runT belong to the run on display. */
+    function MainChart({ stats, p, runT, hover, setHover, showAnalytic, emp }) {
       const W = 780, H = 520;
       const M = { l: 66, r: 116, t: 16 };
       const plotTop = M.t, plotBot = 352, stripTop = 400, stripBot = 466;
@@ -1502,8 +1606,8 @@
 
       const X = (L) => M.l + L / LMAX * (W - M.l - M.r);
 
-      const anaMed = LEVELS.map(L => LEV.analyticMedian(L, p, T));
-      const anaMean = LEVELS.map(L => LEV.analyticMean(L, p, T));
+      const anaMed = LEVELS.map(L => LEV.analyticMedian(L, p, p.T));
+      const anaMean = LEVELS.map(L => LEV.analyticMean(L, p, p.T));
 
       // y range from everything actually drawn, rounded out to whole decades
       let lo = Infinity, hi = -Infinity;
@@ -1542,7 +1646,18 @@
       // top of each other.
       const eOpt = emp && typeof emp.L === 'number' && emp.L >= 0 && emp.L <= LMAX ? emp.L : null;
       const kShown = isFinite(kOpt) && kOpt <= LMAX;
+      const eText = eOpt === null ? '' : 'L* ' + (emp.atTop ? '≥ ' : '') + fmtL(eOpt) + '×';
       const together = kShown && eOpt !== null && Math.abs(X(kOpt) - X(eOpt)) < 92;
+      // Near the right rim a label would run out of the picture, so it flips to
+      // the left side of its line.
+      const label = (x, room) => x + room > W ? { x: x - 6, textAnchor: 'end' } : { x: x + 6, textAnchor: 'start' };
+      const bothAt = !together ? null : label(Math.max(X(kOpt), X(eOpt)), 150);
+      if (together && bothAt.textAnchor === 'end') bothAt.x = Math.min(X(kOpt), X(eOpt)) - 6;
+
+      // From the first level where the best 1% of paths carry more than half of
+      // the average, the sample no longer supports the line, and it is faded.
+      const weakAt = stats ? stats.findIndex(meanWeak) : -1;
+      const meanLine = (from, to) => stats.slice(from, to).map((s, i) => X(LEVELS[from + i]) + ',' + Y(s.mean)).join(' ');
 
       function onMove(e) {
         const rect = e.currentTarget.getBoundingClientRect();
@@ -1582,7 +1697,7 @@
             ${kShown && html`
               <g>
                 <line x1=${X(kOpt)} x2=${X(kOpt)} y1=${plotTop} y2=${stripBot} stroke=${COL.kelly} strokeWidth="1.2" strokeDasharray="5 4" opacity="0.8" />
-                ${!together && html`<text x=${X(kOpt) + 5} y=${plotTop + 12} fontSize="11" fill=${COL.kelly}>Kelly ${fmtL(kOpt)}×</text>`}
+                ${!together && html`<text ...${label(X(kOpt), 80)} y=${plotTop + 12} fontSize="11" fill=${COL.kelly}>Kelly ${fmtL(kOpt)}×</text>`}
               </g>
             `}
 
@@ -1590,15 +1705,15 @@
             ${eOpt !== null && html`
               <g>
                 <line x1=${X(eOpt)} x2=${X(eOpt)} y1=${plotTop} y2=${stripBot} stroke=${COL.emp} strokeWidth="1.6" opacity="0.9" />
-                ${!together && html`<text x=${X(eOpt) + 5} y=${plotTop + 26} fontSize="11" fill=${COL.emp}>L* ${fmtL(eOpt)}×</text>`}
+                ${!together && html`<text ...${label(X(eOpt), 70)} y=${plotTop + 26} fontSize="11" fill=${COL.emp}>${eText}</text>`}
               </g>
             `}
 
             <!-- One label for both when they nearly coincide, which at the
                  default market they do to within a hundredth of a turn. -->
             ${together && html`
-              <text x=${Math.max(X(kOpt), X(eOpt)) + 6} y=${plotTop + 12} fontSize="11" fill=${COL.kelly}>
-                Kelly ${fmtL(kOpt)}×<tspan fill=${COL.foot}> · </tspan><tspan fill=${COL.emp}>L* ${fmtL(eOpt)}×</tspan>
+              <text ...${bothAt} y=${plotTop + 12} fontSize="11" fill=${COL.kelly}>
+                Kelly ${fmtL(kOpt)}×<tspan fill=${COL.foot}> · </tspan><tspan fill=${COL.emp}>${eText}</tspan>
               </text>
             `}
 
@@ -1619,7 +1734,8 @@
             ${stats && html`<${React.Fragment}>
               <polyline points=${line(stats.map(s => s.p10))} fill="none" stroke=${COL.band} strokeWidth="1" opacity="0.4" />
               <polyline points=${line(stats.map(s => s.p90))} fill="none" stroke=${COL.band} strokeWidth="1" opacity="0.4" />
-              <polyline points=${line(stats.map(s => s.mean))} fill="none" stroke=${COL.mean} strokeWidth="2.6" strokeDasharray="7 4" strokeLinejoin="round" />
+              <polyline points=${meanLine(0, weakAt < 0 ? stats.length : weakAt)} fill="none" stroke=${COL.mean} strokeWidth="2.6" strokeDasharray="7 4" strokeLinejoin="round" />
+              ${weakAt >= 0 && html`<polyline points=${meanLine(Math.max(0, weakAt - 1), stats.length)} fill="none" stroke=${COL.mean} strokeWidth="2" strokeDasharray="3 5" strokeLinejoin="round" opacity="0.4" />`}
               <polyline points=${line(stats.map(s => s.median))} fill="none" stroke=${COL.median} strokeWidth="2.6" strokeLinejoin="round" />
             <//>`}
 
@@ -1642,7 +1758,7 @@
 
             <!-- wipe-out strip -->
             <text x=${M.l} y=${stripTop - 10} fontSize="12" fill=${COL.label}>
-              probability of being wiped out before year ${T}
+              probability of being wiped out before year ${runT}
               ${!stats && html`<tspan fill=${COL.foot}> (simulation only)</tspan>`}
             </text>
             ${[0, 0.5, 1].map(q => html`
@@ -1676,6 +1792,10 @@
         </div>
       `;
     }
+
+    // The sample does not support this average: the best 1% of the paths carry
+    // more than half of it, or no path is left to carry anything.
+    const meanWeak = (s) => !(s.mean > 0) || s.meanTop1 > 0.5;
 
     // superscript digits for the decade labels
     function sup(d) {
@@ -1736,7 +1856,8 @@
     /* ------------------------------------------------------------------ *
      * Fan chart of individual paths for one leverage level.
      * ------------------------------------------------------------------ */
-    function FanChart({ res, k, T }) {
+    function FanChart({ res, k }) {
+      const T = res.T;   // the horizon of this run, not of the slider
       const W = 780, H = 300, M = { l: 66, r: 24, t: 14, b: 44 };
       const bands = useMemo(() => LEV.fanBands(res, k), [res, k]);
       const paths = useMemo(() => {
@@ -1820,6 +1941,7 @@
       const p = useMemo(() => toCore(u), [u]);
       const jumpSplit = useMemo(() => LEV.jumpParams(p), [p]);
       const regSplit = useMemo(() => LEV.regimeParams(p), [p]);
+      const regVols = useMemo(() => LEV.regimeVols(p), [p]);
       const atDefaults = useMemo(() => Object.keys(DEFAULTS).every(k => u[k] === DEFAULTS[k]), [u]);
 
       const run = useCallback(() => {
@@ -1849,13 +1971,31 @@
       const one = stats ? stats[4] : null;   // the unleveraged reference, L = 1
 
       // The average is the one series a Monte Carlo estimates badly, so say so
-      // whenever this particular run is a case where it matters.
+      // whenever this particular run is a case where it matters. Everything here
+      // comes from the run (ranWith), not from the sliders.
       const meanNote = useMemo(() => {
-        if (!stats) return null;
-        const turnsOver = stats.some((s, i) => i > 0 && s.mean < stats[i - 1].mean);
+        if (!stats || !ranWith) return null;
+        const drop = LEV.averageDrop(stats, ranWith, res.T);
         const worst = stats.filter(s => s.mean > 0 && s.meanTop1 > 0.5).sort((a, b) => b.meanTop1 - a.meanTop1)[0] || null;
-        return turnsOver || worst ? { turnsOver, worst } : null;
-      }, [stats]);
+        return drop || worst ? { drop, worst } : null;
+      }, [stats, ranWith]);
+      const pctShort = (v) => pct(v, v < 0.1 ? 1 : 0).replace('.0%', '%');
+
+      // What the tile says under L*. Four cases: not run yet, no optimum at all
+      // (the median is zero at every leverage), optimum at the end of the grid,
+      // and the normal one.
+      const lstarText = !emp ? ', from the paths once you run them'
+        : emp.L === null ? ': the typical path is wiped out at every leverage'
+        : (emp.atTop ? ', the grid ends there' : '') + (emp.agree
+            ? (emp.atTop ? ' and all eight blocks of paths pick its last point'
+              : ', all eight blocks of paths pick the ' + fmtL(emp.Lgrid) + '× grid point')
+            : emp.hi > emp.lo
+              ? ', block-to-block noise band ' + fmtL(emp.lo) + '× to ' + fmtL(emp.hi) + '×'
+              : ', best grid point ' + fmtL(emp.Lgrid) + '×');
+      // With changed sliders the page shows two settings at once: the last run
+      // and the formulas at the new values. Both say which one they are.
+      const ofRun = stale ? ' (last run)' : '';
+      const ofNow = stale ? ' (new settings)' : '';
 
       return html`
         <div className="container">
@@ -1873,7 +2013,8 @@
             <summary>Before you start: why the average and the typical path disagree</summary>
             <div className="fold-body">
               <p style=${{ color: COL.label, maxWidth: '70ch', fontSize: 13.5, lineHeight: 1.75 }}>
-                More leverage always raises the <em>average</em> outcome over all possible futures. The${' '}
+                More leverage raises the <em>average</em> outcome over all possible futures, as long as the
+                expected return is higher than the cost of borrowing. The${' '}
                 <em>typical</em> path behaves differently: it grows fastest at one finite leverage (the Kelly
                 point), grows slower beyond it, and at high leverage ends below the starting capital. The
                 reason: expected return enters growth in proportion to the leverage, volatility drag with
@@ -1982,11 +2123,15 @@
               ${u.regime && html`
                 <div style=${{ fontSize: 12.5, color: COL.label, margin: '8px 0 6px', lineHeight: 1.65 }}>
                   ${regSplit.on
-                    ? html`<${React.Fragment}>A hidden two-state Markov chain switches the market between calm and stressed days.
-                      Total volatility stays at σ = ${u.sigma}%: calm days run at${' '}
-                      ${(u.sigma * regSplit.mLo).toFixed(1)}% and stressed days at${' '}
-                      ${(u.sigma * regSplit.mHi).toFixed(1)}%. The regime rearranges the risk over time
-                      and adds none. Between two stress phases lie${' '}
+                    ? html`<${React.Fragment}>A hidden two-state Markov chain switches the market between calm and stressed days.${' '}
+                      ${jumpSplit.saturated
+                        ? html`<${React.Fragment}>The jumps leave no variance for the diffusion, so calm and stressed days
+                          have the same volatility of ${pct(regVols.calm)}.<//>`
+                        : html`<${React.Fragment}>Total volatility stays at σ = ${u.sigma}%: calm days run at${' '}
+                          ${pct(regVols.calm)} and stressed days at ${pct(regVols.stressed)}${jumpSplit.share > 0
+                            ? ', jumps included. The multiplier applies to the diffusion only, which runs at '
+                              + pct(regVols.calmDiffusion) + ' and ' + pct(regVols.stressedDiffusion) : ''}.
+                          The regime rearranges the risk over time and adds none.<//>`} Between two stress phases lie${' '}
                       ${(u.sdur * (100 - u.sshare) / u.sshare).toFixed(1)} calm months on average.<//>`
                     : 'At this share or this multiplier there is no second state. The run uses constant volatility.'}
                 </div>
@@ -2024,7 +2169,8 @@
               </div>
               ${busy && html`<div className="lr-prog" style=${{ marginTop: 12 }}><i style=${{ width: (prog * 100).toFixed(1) + '%' }} /></div>`}
               ${!busy && stale && html`<p style=${{ margin: '12px 0 0', fontSize: 13, color: COL.warn }}>
-                Parameters changed. The dotted analytic curves already follow them. The simulated curves update when you run again.
+                Parameters changed. The dotted curves, Kelly, break-even and robust Kelly already follow them.
+                Everything simulated still shows the last run, over ${res.T} years, until you run again.
               </p>`}
               ${err && html`<p className="lr-note" style=${{ marginTop: 12 }}>Simulation failed: ${err}</p>`}
               <p style=${{ margin: '12px 0 0', fontSize: 11.5, color: COL.foot, lineHeight: 1.65 }}>
@@ -2036,69 +2182,73 @@
           </div>
 
           <h2 style=${{ fontSize: '1.05rem', color: COL.text, marginTop: 26, marginBottom: 4 }}>
-            Terminal wealth after ${u.T} years
+            Terminal wealth after ${res ? res.T : u.T} years${ofRun}
           </h2>
           <div className="lr-legend">
             ${stats && html`<${React.Fragment}>
               <span style=${{ '--dot': COL.mean }}>average of all paths</span>
+              ${stats.some(meanWeak) && html`<span style=${{ '--dot': 'color-mix(in srgb, ' + COL.mean + ' 40%, transparent)' }}>faded: too few paths for the average</span>`}
               <span style=${{ '--dot': COL.median }}>median path</span>
               <span style=${{ '--dot': 'rgba(56,189,248,.45)' }}>P25 to P75</span>
               <span style=${{ '--dot': 'rgba(56,189,248,.20)' }}>P10 to P90</span>
               <span style=${{ '--dot': COL.ruin }}>wiped out</span>
-              ${emp && emp.L !== null && html`<span style=${{ '--dot': COL.emp }}>L* measured, with its noise band</span>`}
+              ${emp && emp.L !== null && html`<span style=${{ '--dot': COL.emp }}>L* measured${emp.atTop ? ', at least' : ''}${emp.hi > emp.lo ? ', with its noise band' : ''}</span>`}
             <//>`}
-            <span style=${{ '--dot': COL.kelly }}>dashed vertical: Kelly, from the formula</span>
-            ${showAnalytic && html`<span style=${{ '--dot': COL.thin }}>dotted: closed form, no barrier${u.dist === 'merton' ? ', no jumps' : ''}</span>`}
+            <span style=${{ '--dot': COL.kelly }}>dashed vertical: Kelly, from the formula${ofNow}</span>
+            ${showAnalytic && html`<span style=${{ '--dot': COL.thin }}>dotted: closed form${stale && u.T !== res.T ? ' after ' + u.T + ' years' : ''}, no barrier${u.dist === 'merton' ? ', no jumps' : ''}${ofNow}</span>`}
           </div>
-          <${MainChart} stats=${stats} p=${p} T=${u.T} hover=${hover} setHover=${setHover}
+          <${MainChart} stats=${stats} p=${p} runT=${res ? res.T : u.T} hover=${hover} setHover=${setHover}
             showAnalytic=${showAnalytic} emp=${emp} />
           ${meanNote && html`<p style=${{ color: COL.foot, fontSize: 12.5, margin: '8px 2px 0', lineHeight: 1.65 }}>
             <b style=${{ color: COL.warn, fontWeight: 600 }}>About that average line:</b>${' '}
-            ${meanNote.turnsOver && html`<${React.Fragment}>it turns over at high leverage, although the closed form says it should
-              not. A wiped-out path contributes zero for the rest of time, so the barrier eventually pulls
-              the average down too, much later than the median.${' '}<//>`}
+            ${meanNote.drop && html`<${React.Fragment}>it falls beyond ${fmtL(meanNote.drop.from)}×, although the closed form
+              keeps rising.${' '}
+              ${meanNote.drop.sampling || meanNote.drop.barrier <= 0.1
+                ? html`<${React.Fragment}>The average rests on rare, very large winners, and ${res.nPaths.toLocaleString('en')} paths
+                  do not catch them reliably.${' '}
+                  ${meanNote.drop.barrier > 0 && 'The wipe-out threshold can take away at most about ' + pctShort(meanNote.drop.barrier) + ' of the average. '}<//>`
+                : 'The wipe-out threshold can take away up to about ' + pctShort(meanNote.drop.barrier) + ' of the average, and that is enough to turn it down here. '}<//>`}
             ${meanNote.worst && html`<${React.Fragment}>At ${fmtL(meanNote.worst.L)}× the top 1% of paths carry${' '}
-              ${pct(meanNote.worst.meanTop1, 0)} of it. A handful of futures decide it, and${' '}
-              ${res.nPaths.toLocaleString('en')} paths cannot pin them down. The median and the quantile
-              bands have no such problem.<//>`}
+              ${pct(meanNote.worst.meanTop1, 0)} of it.${' '}
+              ${!meanNote.drop && html`<${React.Fragment}>A handful of futures decide it, and${' '}
+                ${res.nPaths.toLocaleString('en')} paths cannot pin them down.${' '}<//>`}<//>`}
+            The median and the quantile bands have no such problem.
           </p>`}
 
           <div className="lr-stats" style=${{ marginTop: 18 }}>
             <div className="lr-stat lr-anchor">
               <b>${isFinite(kOpt) ? fmtL(kOpt) + '×' : '∞'}</b>
-              Kelly optimum, from the formula
+              Kelly optimum, from the formula${ofNow}
               <${InfoBtn} open=${openId === 'kelly'} toggle=${() => setOpenId(openId === 'kelly' ? null : 'kelly')} label="Kelly optimum" />
               ${openId === 'kelly' && html`<${Popover} close=${() => setOpenId(null)}>${HELP.kelly}<//>`}
             </div>
             <div className="lr-stat lr-anchor">
-              <b>${kZero === null ? (kOpt > 0 ? 'above 10×' : 'none') : fmtL(kZero) + '×'}</b>
-              break-even leverage
+              <b>${kZero === null ? 'above 10×' : Number.isNaN(kZero) ? 'none' : fmtL(kZero) + '×'}</b>
+              break-even leverage${Number.isNaN(kZero) ? ', the typical path shrinks at every leverage' : ''}${ofNow}
               <${InfoBtn} open=${openId === 'bev'} toggle=${() => setOpenId(openId === 'bev' ? null : 'bev')} label="break-even leverage" />
               ${openId === 'bev' && html`<${Popover} close=${() => setOpenId(null)}>${HELP.bev}<//>`}
             </div>
             <div className="lr-stat lr-anchor">
               <b style=${{ color: emp && emp.L !== null ? COL.emp : undefined }}>
-                ${emp && emp.L !== null ? fmtL(emp.L) + '×' : '–'}
+                ${!emp ? '–' : emp.L === null ? 'none' : (emp.atTop ? 'at least ' : '') + fmtL(emp.L) + '×'}
               </b>
-              L* measured${emp && emp.L !== null && emp.hi > emp.lo
-                ? ', block-to-block noise band ' + fmtL(emp.lo) + '× to ' + fmtL(emp.hi) + '×'
-                : (emp ? ', the paths found no leverage worth holding' : ', from the paths once you run them')}
+              L* measured${lstarText}${ofRun}
               <${InfoBtn} open=${openId === 'lstar'} toggle=${() => setOpenId(openId === 'lstar' ? null : 'lstar')} label="L* measured" />
               ${openId === 'lstar' && html`<${Popover} close=${() => setOpenId(null)}>${HELP.lstar}<//>`}
             </div>
             <div className="lr-stat lr-anchor">
               <b>${isFinite(kRob) ? fmtL(kRob) + '×' : '∞'}</b>
-              robust Kelly, the formula at μ minus τ
+              robust Kelly, the formula at μ minus τ${ofNow}
               <${InfoBtn} open=${openId === 'krobust'} toggle=${() => setOpenId(openId === 'krobust' ? null : 'krobust')} label="robust Kelly" />
               ${openId === 'krobust' && html`<${Popover} close=${() => setOpenId(null)}>${HELP.krobust}<//>`}
             </div>
             ${one && selStat && html`<${React.Fragment}>
-              <div className="lr-stat"><b>${fmtW(one.median)}×</b>median without leverage (1×)</div>
-              <div className="lr-stat"><b>${fmtW(selStat.median)}×</b>median at ${fmtL(selStat.L)}× (${pct(selStat.ruinProb)} wiped out)</div>
+              <div className="lr-stat"><b>${fmtW(one.median)}×</b>median without leverage (1×)${ofRun}</div>
+              <div className="lr-stat"><b>${fmtW(selStat.median)}×</b>median at ${fmtL(selStat.L)}× (${pct(selStat.ruinProb)} wiped out)${ofRun}</div>
             <//>`}
           </div>
 
-          <h2 style=${{ fontSize: '1.05rem', color: COL.text, marginTop: 30, marginBottom: 10 }}>One leverage level up close</h2>
+          <h2 style=${{ fontSize: '1.05rem', color: COL.text, marginTop: 30, marginBottom: 10 }}>One leverage level up close${ofRun}</h2>
           <div className="seg-row" style=${{ marginBottom: 14 }}>
             ${[0, 2, 4, 6, 8, 12, 16, 20].map(i => html`
               <button key=${i} type="button" className=${'lang-seg' + (sel === i ? ' active' : '')}
@@ -2118,7 +2268,7 @@
               ${fmtW(selStat.mean)}×. Half of all paths end below ${fmtW(selStat.median)}×, and${' '}
               ${pct(selStat.lossProb)} end below the starting capital.`}
             </p>
-            <${FanChart} res=${res} k=${sel} T=${u.T} />
+            <${FanChart} res=${res} k=${sel} />
             <p style=${{ color: COL.foot, fontSize: 12.5, margin: '6px 2px 0', lineHeight: 1.6 }}>
               ${Math.min(120, res.nSample)} individual paths at ${fmtL(selStat.L)}×, wiped-out paths in a
               contrasting color, with the P10 to P90 band and the median across ${res.nSample} sample paths.
@@ -2162,7 +2312,8 @@
               settings are comparable.</li>
             <li><b style=${{ color: COL.text, fontWeight: 600 }}>The dotted curves</b> are the closed form for continuous rebalancing without a
               barrier: exp(m(L)·T) for the average and exp([m(L) − ½L²σ²]·T) for the median. Their distance to the simulated lines is what
-              discrete rebalancing, the barrier, parameter uncertainty and fat tails add on top of pure volatility drag. In every mode they
+              discrete rebalancing, the barrier, parameter uncertainty and fat tails add on top of pure volatility drag. For the average at high
+              leverage, most of it is sampling error: the paths miss the rare winners. In every mode the dotted curves
               are the pure diffusion reference at the stated σ. With jumps there is no useful closed form: a jump can be arbitrarily deep,
               so expected log growth is formally minus infinity for every leverage above 1×.</li>
           </ul>
