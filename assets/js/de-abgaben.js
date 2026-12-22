@@ -12,7 +12,7 @@
  *   Soli            § 3 Abs. 3, § 4 SolZG 1995
  *   SV-Saetze, BBG  Rechengroessen 2026, Faktor F 0,6619, Uebergangsbereich
  *                   603,01 bis 2.000 Euro (§ 20a SGB IV)
- *   Grundsicherung  § 11b SGB II, Regelbedarfe 2026 (Nullrunde, wie 2024/25)
+ *   Grundsicherung  §§ 11b, 72 SGB II, Regelbedarfe 2026 (Nullrunde, wie 2024/25)
  *   Wohngeld        § 19 und Anlagen 2/3 WoGG, Hoechstbetraege ab 1.1.2025
  *                   (gelten 2026 unveraendert), § 12 Abs. 6/7, §§ 16, 17
  *   Kinderzuschlag  § 6a BKGG, DA-KiZ Stand 20.02.2026 (Wohnanteile C.3.1.2)
@@ -53,10 +53,12 @@
     miniMax: 603,
     midiMax: 2000,
     faktorF: 0.6619,
-    miniKV: 0.13, miniRV: 0.15, miniTax: 0.02, miniRvAN: 0.036,
+    miniKV: 0.13, miniRV: 0.15, miniTax: 0.02,
+    miniRvMinBase: 175,         // § 163 Abs. 8 SGB VI, Mindestbemessung im Minijob
     // Grundsicherung (Monatswerte)
     rbSingle: 563, rbPartner: 506,
     rbChild: [[5, 357], [13, 390], [17, 471], [24, 451]],   // [bis Alter, Betrag]
+    sofortzuschlag: 25,         // § 72 SGB II, je Kind
     fbGrund: 100,
     fbSteps: [[520, 0.20], [1000, 0.30]],   // Obergrenze, Satz; darueber 10 % bis fbCap
     fbCap: 1200, fbCapWithMinor: 1500,
@@ -133,7 +135,9 @@
     const pvAN = P.pv / 2 - o.pvAbate + (o.childless ? P.pvChildless : 0);
     if (g <= P.miniMax) {
       z.kind = 'mini';
-      z.an.rv = o.miniRvExempt ? 0 : P.miniRvAN * g;
+      // § 168 Abs. 1 Nr. 1b SGB VI: der AG traegt 15 % des Lohns, der AN den Rest
+      // des vollen Beitrags, und der wird mindestens auf 175 Euro berechnet.
+      z.an.rv = o.miniRvExempt ? 0 : P.rv * Math.max(g, P.miniRvMinBase) - P.miniRV * g;
       z.ag.rv = P.miniRV * g;
       z.ag.kv = P.miniKV * g;
       z.ag.pausch = P.miniTax * g;
@@ -268,6 +272,7 @@
     });
     const kgYear = 12 * P.kindergeld * nK;
     let estEff = 0, estKfb = 0, soliY = 0, splitting = false;
+    const paysTax = [];   // je Erwachsenem: faellt Einkommensteuer an? (Wohngeld)
     if (married) {
       splitting = true;
       const z = Math.max(0, zvE[0] + zvE[1]);
@@ -275,6 +280,7 @@
       estEff = Math.min(no, withK + kgYear);
       estKfb = withK;
       soliY = soli(withK, true, P);
+      adults.forEach(() => paysTax.push(estEff > 0));
     } else {
       // Unverheiratet: jede Person fuer sich, bei zwei Eltern je halber
       // Kinderfreibetrag und halbes Kindergeld in der Guenstigerpruefung.
@@ -286,7 +292,9 @@
         z = Math.max(0, z);
         const no = estTarif(z, sm);
         const withK = estTarif(Math.max(0, z - kfbShare * nK * P.kfbPerChild), sm);
-        estEff += Math.min(no, withK + kfbShare * kgYear);
+        const own = Math.min(no, withK + kfbShare * kgYear);
+        estEff += own;
+        paysTax.push(own > 0);
         estKfb += withK;
         soliY += soli(withK, false, P);
       });
@@ -329,13 +337,14 @@
     const incFB = Math.max(0, netLohn - fb);
 
     // Wohngeld-Einkommen: Brutto minus Werbungskosten, je 10 % fuer Steuer,
-    // KV/PV und RV, soweit tatsaechlich gezahlt (§ 16 WoGG).
+    // KV/PV und RV, soweit tatsaechlich gezahlt (§ 16 WoGG). Unverheiratete
+    // werden einzeln veranlagt, also zaehlt die eigene Steuer jeder Person.
     let yYear = 0;
     adults.forEach((a, i) => {
       if (!(a.gross > 0)) return;
       const gy = 12 * a.gross;
       let pct = 0;
-      if (sv[i].kind !== 'mini' && estEff > 0) pct += 0.10;
+      if (sv[i].kind !== 'mini' && paysTax[i]) pct += 0.10;
       if (sv[i].an.kv > 0) pct += 0.10;
       if (sv[i].an.rv > 0) pct += 0.10;
       yYear += Math.max(0, gy - Math.min(P.wgWK, gy)) * (1 - pct);
@@ -360,7 +369,10 @@
       r.wg = wg; r.kiz = kiz;
       r.regime = (wg > 0 || kiz > 0) ? 'wgkiz' : 'none';
     } else {
-      r.gs = Math.max(0, need - incFB - kgM);
+      // Sofortzuschlag je Kind (§ 72 SGB II): kommt zur Auszahlung dazu, gehoert
+      // aber nicht zum Bedarf und verschiebt den Vorrangtest oben nicht. Der
+      // Kinderzuschlag enthaelt ihn schon (§ 6a Abs. 2 BKGG).
+      r.gs = Math.max(0, need - incFB - kgM) + P.sofortzuschlag * nK;
       r.regime = 'gs';
     }
     r.need = need;

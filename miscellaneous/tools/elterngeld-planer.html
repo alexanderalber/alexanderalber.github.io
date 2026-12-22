@@ -134,6 +134,8 @@
       kindergeldMonth: 259,
       werbungskosten: 1230,     // Arbeitnehmer-Pauschbetrag je Person
       sonderausgabenPausch: 36, // je Person
+      soliFreigrenze: 20350,    // § 3 Abs. 3 SolzG, bei Zusammenveranlagung doppelt
+      soliRate: 0.055, soliMilderung: 0.119,   // § 4 SolzG
       rvRate: 0.093, rvBBG: 101400,   // Rentenvers. AN-Anteil + Beitragsbemessungsgrenze
       avRate: 0.013,                   // Arbeitslosenvers. AN-Anteil (nicht absetzbar)
       kvEmpRate: 0.0875,        // KV AN: 7,3 % + halber Ø-Zusatzbeitrag (2,9 %/2)
@@ -142,7 +144,16 @@
       kvBBG: 69750,             // BBG Kranken-/Pflegevers.
       zvECap: 175000,           // Elterngeld-Einkommensgrenze (Paare, seit 04/2025)
       egNettoCap: 2770,         // Vor-Geburt-Netto-Deckel bei Teilzeit-Differenzmethode
+      miniMax: 603, midiMax: 2000,     // Geringfuegigkeitsgrenze, Uebergangsbereich (§§ 8, 20 SGB IV)
+      klasseV: [14071, 34939, 222260], // Schwellen der Steuerklasse V, § 39b Abs. 2 Satz 7 EStG
+      tarif: estTarif,
     };
+    /* Rechtsstand fuer das Elterngeld-Netto, getrennt vom Rechtsstand der
+       Jahressteuer. §§ 2c Abs. 1 und 2e Abs. 1 BEEG nehmen Pauschbetrag und
+       Programmablaufplan vom 1. Januar des Jahres VOR der Geburt. Heute zeigen
+       beide auf dieselben Werte. Wer TAX auf 2027 stellt, muss hier fuer
+       Geburten 2027 die Werte 2026 stehen lassen (samt altem Tarif als tarif). */
+    const TAX_EG = TAX;
 
     // Einkommensteuer-Grundtarif §32a EStG 2026
     function estTarif(x) {
@@ -203,23 +214,39 @@
       return Math.round(total);
     }
 
-    function deductibleVorsorge(gross) {
-      return TAX.rvRate * Math.min(gross, TAX.rvBBG)
-        + (TAX.kvDeductRate + TAX.pvRate) * Math.min(gross, TAX.kvBBG);
+    /* Beitraege aus den beitragspflichtigen Loehnen eines Jahres: rv bis zur
+       Renten-, kv bis zur Krankenversicherungsgrenze. Die Grenzen gelten je
+       Kalendertag bzw. Monat, nicht je Jahr: § 223 Abs. 3 SGB V (1/360 der
+       Jahresgrenze je Tag), § 157 SGB VI mit § 4 SVBezGrV 2026 (8.450 Euro im
+       Monat). evaluate summiert deshalb monatlich gekappte Loehne auf. Die
+       beiden Kurzformen darunter gelten fuer zwoelf gleiche Monatsloehne, dort
+       ist Jahres- und Monatsgrenze dasselbe. */
+    const vorsorgeOf = (rv, kv, law = TAX) => law.rvRate * rv + (law.kvDeductRate + law.pvRate) * kv;
+    const svOf = (rv, kv) => (TAX.rvRate + TAX.avRate) * rv + (TAX.kvEmpRate + TAX.pvRate) * kv;
+    function deductibleVorsorge(gross, law = TAX) {
+      return vorsorgeOf(Math.min(gross, law.rvBBG), Math.min(gross, law.kvBBG), law);
     }
     function employeeSV(gross) {
-      return (TAX.rvRate + TAX.avRate) * Math.min(gross, TAX.rvBBG)
-        + (TAX.kvEmpRate + TAX.pvRate) * Math.min(gross, TAX.kvBBG);
+      return svOf(Math.min(gross, TAX.rvBBG), Math.min(gross, TAX.kvBBG));
+    }
+    /* Solidaritaetszuschlag nach §§ 3 Abs. 3, 4 SolzG: 5,5 % oberhalb der
+       Freigrenze, in der Milderungszone hoechstens 11,9 % des Ueberhangs.
+       Bemessungsgrundlage ist immer die Steuer MIT Kinderfreibetrag, auch wenn
+       es beim Kindergeld bleibt (§ 3 Abs. 2 SolzG). */
+    function soliOf(est, splitting) {
+      const fg = TAX.soliFreigrenze * (splitting ? 2 : 1);
+      return est <= fg ? 0 : Math.min(TAX.soliRate * est, TAX.soliMilderung * (est - fg));
     }
     // zu versteuerndes Einkommen einer Person aus dem Jahresbruttolohn
-    function taxableOne(gross) {
+    function taxableOne(gross, ded = deductibleVorsorge(gross)) {
       const wk = gross > 0 ? Math.min(TAX.werbungskosten, gross) : 0;
-      return gross - wk - deductibleVorsorge(gross) - TAX.sonderausgabenPausch;
+      return gross - wk - ded - TAX.sonderausgabenPausch;
     }
     /* zu versteuerndes Einkommen aus zwei Jahres-Bruttoloehnen.
        Verheiratet: ein gemeinsamer Betrag. Sonst: [Mutter, Vater] einzeln,
        denn ohne Zusammenveranlagung darf ein negativer Posten des einen den
-       anderen nicht mindern.
+       anderen nicht mindern. dedA/dedB sind die abziehbaren Beitraege; ohne
+       Angabe gelten sie fuer ein voll bezahltes Jahr.
 
        Der Ehefall summiert bewusst in genau der Reihenfolge des Originals und
        nicht als taxableOne(a) + taxableOne(b). Das waere dasselbe in exakter
@@ -227,18 +254,27 @@
        ergeben etwa 61023.49999999999 statt 61023.5, und das Math.floor in
        estTarif macht daraus einen Euro Steuerdifferenz. Gemessen, nicht
        befuerchtet. */
-    function taxableIncome(grossA, grossB, married = true) {
+    function taxableIncome(grossA, grossB, married = true,
+                           dedA = deductibleVorsorge(grossA), dedB = deductibleVorsorge(grossB)) {
       const wk = g => g > 0 ? Math.min(TAX.werbungskosten, g) : 0;
       if (married) {
         return (grossA + grossB)
           - wk(grossA) - wk(grossB)
-          - deductibleVorsorge(grossA) - deductibleVorsorge(grossB)
+          - dedA - dedB
           - 2 * TAX.sonderausgabenPausch;
       }
-      return [taxableOne(grossA), taxableOne(grossB)];
+      return [taxableOne(grossA, dedA), taxableOne(grossB, dedB)];
     }
     // Summe eines zvE, das je nach Veranlagung Zahl oder Paar ist
     const zvESum = z => Array.isArray(z) ? z[0] + z[1] : z;
+    /* Gemeinsames zvE im Jahr vor der Geburt, fuer die 175.000-Euro-Grenze.
+       § 1 Abs. 8 BEEG verweist auf § 2 Abs. 5 EStG, und dessen Satz 2 zieht die
+       Kinderfreibetraege in allen Faellen ab, auch wenn es Kindergeld gibt. Es
+       zaehlen nur Kinder, die vor dieser Geburt schon da waren. */
+    function zvEBeforeBirth(grossA, grossB, numChildren, multiples = 1) {
+      const older = Math.max(0, numChildren - multiples);
+      return Math.max(0, taxableIncome(grossA, grossB, true) - TAX.kfbPerChild * older);
+    }
 
     /* Jahres-Lohnsteuer-Schaetzung nach Steuerklasse (fuer EG-Netto und
        Monatsnetto). Ohne Ehe gibt es nur Klasse I, die im Tarif der Klasse IV
@@ -246,16 +282,44 @@
        gar nicht erst erreicht, weil die UI sie sperrt. Das Argument bleibt
        trotzdem stehen, damit die Funktion pur bleibt und der Test beide
        Welten direkt vergleichen kann. */
-    function lstYear(gross, cls, married = true) {
+    function lstYear(gross, cls, married = true, law = TAX, kfb = 0) {
       if (gross <= 0) return 0;
-      const zvE = Math.max(0, gross - TAX.werbungskosten - TAX.sonderausgabenPausch - deductibleVorsorge(gross));
+      const zvE = Math.max(0, gross - law.werbungskosten - law.sonderausgabenPausch
+        - deductibleVorsorge(gross, law) - kfb);
       const eff = married ? cls : 'IV';
-      if (eff === 'III') return 2 * estTarif(zvE / 2);
-      if (eff === 'V') {
-        const lst = 2 * (estTarif(zvE * 1.25) - estTarif(zvE * 0.75));
-        return Math.min(Math.max(lst, zvE * 0.14), zvE * 0.42);
-      }
-      return estTarif(zvE); // Klasse IV (bzw. I)
+      if (eff === 'III') return 2 * law.tarif(zvE / 2);
+      if (eff === 'V') return lstKlasseV(zvE, law);
+      return law.tarif(zvE); // Klasse IV (bzw. I)
+    }
+    /* Steuerklasse V, § 39b Abs. 2 Satz 7 EStG: das Zweifache des Unterschieds
+       zwischen dem Tarif auf 125 % und auf 75 %, mindestens 14 %. Der Deckel von
+       42 % gilt nur fuer den Teil ueber der ersten Schwelle; ueber der zweiten
+       sind es glatt 42 %, ueber der dritten 45 %. */
+    function lstKlasseV(z, law = TAX) {
+      const [w1, w2, w3] = law.klasseV;
+      const diff = x => Math.max(2 * (law.tarif(x * 1.25) - law.tarif(x * 0.75)), 0.14 * x);
+      if (z > w2) return diff(w2) + 0.42 * (Math.min(z, w3) - w2) + 0.45 * Math.max(0, z - w3);
+      if (z > w1) return Math.min(diff(z), diff(w1) + 0.42 * (z - w1));
+      return diff(z);
+    }
+    /* Soli auf die Lohnsteuer, § 3 Abs. 2a SolzG: Kinderfreibetraege in Klasse III
+       doppelt, in IV und I (mit halbem Zaehler) einfach, in V gar nicht. */
+    function lstSoli(gross, cls, married, kids) {
+      const eff = married ? cls : 'IV';
+      const share = eff === 'III' ? 1 : eff === 'V' ? 0 : 0.5;
+      return soliOf(lstYear(gross, cls, married, TAX, share * TAX.kfbPerChild * kids), eff === 'III');
+    }
+    /* Bemessungsgrundlage der Sozialabgaben im Elterngeld-Netto, je Monat.
+       § 2f Abs. 2 BEEG: Minijobs zaehlen nicht (Satz 2). Im Uebergangsbereich
+       gilt die Formel aus § 20 Abs. 2a Satz 1 SGB IV (ueber § 344 Abs. 4
+       SGB III), der Faktor F aber mit den Pauschalen des § 2f Abs. 1 (Satz 3).
+       Die Pauschalen sind Arbeitnehmersaetze, der Gesamtsatz ist also zweimal
+       21 % und F = 28 / 42. */
+    function egSvBase(monthly, law = TAX_EG) {
+      const G = law.miniMax, O = law.midiMax, F = 0.28 / 0.42;
+      if (monthly <= G) return 0;
+      if (monthly > O) return monthly;
+      return F * G + (O / (O - G) - G / (O - G) * F) * (monthly - G);
     }
     /* Elterngeld-Netto pro Monat nach der Pauschalmethode des BEEG:
        10 % Rentenversicherung, 2 % Arbeitsfoerderung, 9 % Kranken- und
@@ -268,19 +332,29 @@
        grundlagen nicht beruecksichtigt" werden. Die echten BBG gelten also nur
        fuer employeeSV, wo wirklich Beitraege gezahlt werden, nicht hier.
 
+       Minijob: § 2e Abs. 2 BEEG nimmt nur Einnahmen, die die Person selbst zu
+       versteuern hat. Unterstellt ist die uebliche Pauschsteuer des
+       Arbeitgebers (§ 40a Abs. 2 EStG), also keine Lohnsteuer.
+
+       Der Soli (§ 2e Abs. 4 BEEG) fehlt hier: er greift erst bei
+       Einkommen, deren Elterngeld laengst am Hoechstbetrag liegt.
+
        Praktisch aendert die Korrektur (2026-09-06) an keiner Auszahlung etwas:
        sie greift erst oberhalb der KV-Grenze, und dort liegt das
        Basiselterngeld laengst am Hoechstbetrag von 1.800 €. Sichtbar wuerde sie
        erst, wenn dieser Deckel steigt, was der Reformentwurf mit 1.900 € vorsieht. */
     function egNettoMonthly(gross, cls, married = true) {
       if (gross <= 0) return 0;
-      const sv = (0.10 + 0.02 + 0.09) * gross;
-      return Math.max(0, (gross - TAX.werbungskosten - lstYear(gross, cls, married) - sv) / 12);
+      const law = TAX_EG;
+      const sv = (0.10 + 0.02 + 0.09) * 12 * egSvBase(gross / 12, law);
+      const lst = gross / 12 <= law.miniMax ? 0 : lstYear(gross, cls, married, law);
+      return Math.max(0, (gross - law.werbungskosten - lst - sv) / 12);
     }
     // echtes Monatsnetto (fuer Mutterschutzgeld & Anzeige)
-    function netMonthly(gross, cls, married = true) {
+    function netMonthly(gross, cls, married = true, kids = 0) {
       if (gross <= 0) return 0;
-      return Math.max(0, (gross - employeeSV(gross) - lstYear(gross, cls, married)) / 12);
+      return Math.max(0, (gross - employeeSV(gross) - lstYear(gross, cls, married)
+        - lstSoli(gross, cls, married, kids)) / 12);
     }
     // Ersatzrate §2 BEEG inkl. Geringverdienerkomponente
     function egRate(netto) {
@@ -318,23 +392,33 @@
       siblingMinPlus: 37.5,     // beim Plus halbiert
       multipleBasis: 300,       // je weiterem Mehrlingskind (§2a Abs. 4)
       multiplePlus: 150,        // beim Plus halbiert
-      siblingLimitOne: 36,      // ein Geschwisterkind: unter 3 Jahren
-      siblingLimitTwo: 72,      // zwei Geschwisterkinder: unter 6 Jahren
+      siblingLimitOne: 36,      // juengstes Geschwisterkind unter 3 Jahren
+      siblingLimitTwo: 72,      // die beiden juengsten Geschwister unter 6 Jahren
     };
-    // Zaehlt das Geschwisterkind im Lebensmonat lm (1-basiert) noch mit?
-    // siblingAgeMonths = Alter des juengsten Geschwisterkinds bei der Geburt.
-    // Der Bonus endet mit Ablauf des Lebensmonats, in dem die Grenze erreicht wird.
-    function siblingActive(siblingCount, siblingAgeMonths, lm) {
-      if (!siblingCount) return false;
-      const limit = siblingCount >= 2 ? EG.siblingLimitTwo : EG.siblingLimitOne;
-      return siblingAgeMonths + (lm - 1) < limit;
+    /* Letzter Lebensmonat mit Geschwisterbonus, 0 = nie. § 2a Abs. 1 BEEG kennt
+       zwei Wege: zwei Kinder unter 3 (das Neugeborene und das juengste
+       Geschwisterkind) oder drei Kinder unter 6 (dazu das zweitjuengste). Einer
+       genuegt, also gilt der laengere. Das Alter ist das bei der Geburt, und der
+       Bonus endet mit Ablauf des Lebensmonats, in dem die Grenze erreicht wird
+       (Abs. 3). age2 = zweitjuengstes Geschwisterkind; die Reihenfolge der
+       beiden Angaben ist egal, ohne Angabe zaehlt nur der erste Weg. */
+    function siblingLastMonth(count, age1, age2 = null) {
+      if (!count) return 0;
+      const two = count >= 2 && age2 != null;
+      const young = two ? Math.min(age1, age2) : age1;
+      return Math.max(0, EG.siblingLimitOne - young,
+        two ? EG.siblingLimitTwo - Math.max(age1, age2) : 0);
+    }
+    // Laeuft der Geschwisterbonus im Lebensmonat lm (1-basiert)?
+    function siblingActive(count, age1, lm, age2 = null) {
+      return lm <= siblingLastMonth(count, age1, age2);
     }
     // Zuschlag auf einen Monatsbetrag. kind: "basis" | "plus"
     function egSurcharge(base, kind, prm, lm) {
       if (base <= 0) return 0;
       const plus = kind === "plus";
       let add = 0;
-      if (siblingActive(prm.siblingCount, prm.siblingAgeMonths, lm)) {
+      if (siblingActive(prm.siblingCount, prm.siblingAgeMonths, lm, prm.siblingAge2Months)) {
         add += Math.max(plus ? EG.siblingMinPlus : EG.siblingMinBasis, EG.siblingRate * base);
       }
       // Mehrlinge: Elterngeld gibt es nur einmal, der Zuschlag gilt ab dem zweiten Kind.
@@ -346,13 +430,67 @@
       const base = kind === "plus" ? pp.eg.plusTZ : pp.eg.basisFull;
       return base + egSurcharge(base, kind, prm, lm);
     }
-    function parentParams(gross, cls, tz, married) {
-      return { gross, grossM: gross / 12, tz, eg: calcEG(gross, cls, tz, married), net: netMonthly(gross, cls, married) };
+    /* Zahl der Lebensmonate, die bei der Mutter fest Mutterschutz sind. Die
+       Schutzfrist nach der Geburt dauert 8 Wochen, bei Mehrlingen 12 (§ 3 Abs. 2
+       MuSchG). Ein Lebensmonat, in dem ihr Mutterschaftsleistungen auch nur
+       teilweise zustehen, gilt ganz als Basismonat (§ 4 Abs. 4 Satz 3 BEEG),
+       deshalb LM 1-2 bzw. LM 1-3. Ohne Einkommen gibt es keine
+       Mutterschaftsleistungen und damit auch keine festen Monate. */
+    function muschMonths(gross, multiples = 1) {
+      return gross > 0 ? (multiples > 1 ? 3 : 2) : 0;
+    }
+    /* Auszahlung in einem Mutterschutzmonat. Die Mutterschaftsleistung wird auf
+       das Elterngeld angerechnet (§ 3 Abs. 1 Nr. 1 BEEG), es bleibt also
+       mindestens beim Basisbetrag samt Zuschlaegen. Das betrifft nur sehr kleine
+       Loehne, bei Mehrlingen etwas groessere. */
+    function muschAmount(pp, prm, lm) {
+      return Math.max(pp.net, egAmount(pp, "basis", prm, lm));
+    }
+    // Mutterplan an die festen Monate anpassen: n Monate Mutterschutz ab Geburt,
+    // ein uebrig gebliebener Mutterschutzmonat dahinter wird zum Basismonat.
+    function fitMother(plan, n) {
+      return plan.map((s, i) => i < n ? MU : s === MU ? "basis" : s);
+    }
+    function parentParams(gross, cls, tz, married, kidsBefore = 0) {
+      const grossM = gross / 12, part = grossM * tz / 100;
+      return { gross, grossM, tz, eg: calcEG(gross, cls, tz, married),
+        net: netMonthly(gross, cls, married, kidsBefore),
+        // beitragspflichtiger Lohn je Monat, Vollzeit und Teilzeit
+        rv: Math.min(grossM, TAX.rvBBG / 12), kv: Math.min(grossM, TAX.kvBBG / 12),
+        partGross: part, partRv: Math.min(part, TAX.rvBBG / 12), partKv: Math.min(part, TAX.kvBBG / 12) };
     }
     function makeParams(mGross, mCls, mTZ, fGross, fCls, fTZ, birthMonth, numChildren, married = true,
-                        multiples = 1, siblingCount = 0, siblingAgeMonths = 0) {
-      return { M: parentParams(mGross, mCls, mTZ, married), F: parentParams(fGross, fCls, fTZ, married),
-        bm0: birthMonth - 1, numChildren, married, multiples, siblingCount, siblingAgeMonths };
+                        multiples = 1, siblingCount = 0, siblingAgeMonths = 0, siblingAge2Months = null) {
+      const kidsBefore = Math.max(0, numChildren - multiples);
+      return { M: parentParams(mGross, mCls, mTZ, married, kidsBefore),
+        F: parentParams(fGross, fCls, fTZ, married, kidsBefore),
+        bm0: birthMonth - 1, numChildren, married, multiples, siblingCount, siblingAgeMonths, siblingAge2Months,
+        musch: muschMonths(mGross, multiples) };
+    }
+    // Vergleichsplan "beide arbeiten voll": nur die festen Mutterschutzmonate
+    const baselineMother = prm => fitMother(BASELINE_FATHER, prm.musch);
+
+    // Einkommensteuer einer Einzelveranlagung mit Progressionsvorbehalt, voller Euro
+    const estSingle = (z, p) => estWithProgression([z, 0], [p, 0], false);
+    /* Veranlagung eines Jahres: Einkommensteuer nach Guenstigerpruefung und Soli.
+       Zusammen veranlagt gibt es einen Vergleich Kindergeld gegen Freibetrag,
+       unverheiratet je Elternteil einen eigenen mit halbem Freibetrag und halbem
+       Kindergeld (§ 31 Satz 4, § 32 Abs. 6 EStG). extra ist der Teil von Steuer
+       und Soli, den der Progressionsvorbehalt ausloest. */
+    function assessYear(raw, prog, kfb, kg, married) {
+      const one = (r, p, kf, k) => {
+        const est = married ? estWithProgression : estSingle;
+        const z = Math.max(0, r), zk = Math.max(0, z - kf);
+        const no = est(z, p), withK = est(zk, p);
+        const useKFB = no - withK > k;
+        const soli = soliOf(withK, married);
+        const extra = p > 0 ? (useKFB ? withK - est(zk, 0) : no - est(z, 0))
+          + (soli > 0 ? soli - soliOf(est(zk, 0), married) : 0) : 0;
+        return { zvE: useKFB ? zk : z, est: useKFB ? withK + k : no, soli, extra };
+      };
+      if (married) return one(raw, prog[0] + prog[1], kfb, kg);
+      const a = one(raw[0], prog[0], kfb / 2, kg / 2), b = one(raw[1], prog[1], kfb / 2, kg / 2);
+      return { zvE: a.zvE + b.zvE, est: a.est + b.est, soli: a.soli + b.soli, extra: a.extra + b.extra };
     }
 
     // ===== Kern-Engine: bewertet einen Plan ueber alle Kalenderjahre =====
@@ -367,26 +505,32 @@
       for (let y = yStart; y <= lastYear; y++) {
         // progM/progF getrennt, weil der Progressionsvorbehalt ohne Ehe je
         // Person wirkt; bei Zusammenveranlagung werden sie gleich wieder addiert.
+        // rv*/kv* sind die monatlich gekappten Loehne fuer die Beitraege.
         let workM = 0, workF = 0, egCash = 0, muschCash = 0, progM = 0, progF = 0;
+        let rvM = 0, kvM = 0, rvF = 0, kvF = 0;
+        const M = prm.M, F = prm.F;
         for (let m = 0; m < 12; m++) {
           const lm = y * 12 + m - bm0 + 1;  // Lebensmonat (1-basiert); <1 = vor Geburt
           // Mutter
           if (lm >= 1 && lm <= 24) {
             const s = mother[lm - 1];
-            if (s === MU) { muschCash += prm.M.net; progM += prm.M.net; }
+            if (s === MU) {
+              const top = muschAmount(M, prm, lm) - M.net;   // Elterngeld ueber der Mutterschaftsleistung
+              muschCash += M.net; egCash += top; egM += top; progM += M.net + top;
+            }
             else if (s === "basis") { const a = egAmount(prm.M, "basis", prm, lm); egCash += a; progM += a; egM += a; freeM += 1; }
             else if (s === "plus" || s === "bonus") {
               const a = egAmount(prm.M, "plus", prm, lm);
               egCash += a; progM += a; egM += a;
-              workM += prm.M.grossM * prm.M.tz / 100; freeM += 1 - prm.M.tz / 100;
+              workM += M.partGross; rvM += M.partRv; kvM += M.partKv; freeM += 1 - prm.M.tz / 100;
             }
             else if (s === "frei") { freeM += 1; }
-            else { workM += prm.M.grossM; }
+            else { workM += M.grossM; rvM += M.rv; kvM += M.kv; }
           } else if (lm === 0 || lm === -1) {
             const frac = lm === 0 ? 1 : 0.4; // ~6 Wochen Mutterschutz vor Geburt
             muschCash += prm.M.net * frac; progM += prm.M.net * frac;
-            workM += prm.M.grossM * (1 - frac);
-          } else { workM += prm.M.grossM; }
+            workM += M.grossM * (1 - frac); rvM += M.rv * (1 - frac); kvM += M.kv * (1 - frac);
+          } else { workM += M.grossM; rvM += M.rv; kvM += M.kv; }
           // Vater
           if (lm >= 1 && lm <= 24) {
             const s = father[lm - 1];
@@ -394,35 +538,25 @@
             else if (s === "plus" || s === "bonus") {
               const a = egAmount(prm.F, "plus", prm, lm);
               egCash += a; progF += a; egF += a;
-              workF += prm.F.grossM * prm.F.tz / 100; freeF += 1 - prm.F.tz / 100;
+              workF += F.partGross; rvF += F.partRv; kvF += F.partKv; freeF += 1 - prm.F.tz / 100;
             }
             else if (s === "frei") { freeF += 1; }
-            else { workF += prm.F.grossM; }
-          } else { workF += prm.F.grossM; }
+            else { workF += F.grossM; rvF += F.rv; kvF += F.kv; }
+          } else { workF += F.grossM; rvF += F.rv; kvF += F.kv; }
         }
-        const prog = married ? progM + progF : [progM, progF];
+        // § 32b Abs. 2 Nr. 1 EStG: der Teil des Arbeitnehmer-Pauschbetrags, der
+        // mangels Lohn ungenutzt bleibt, mindert die Leistungen, je Person.
+        const cut = (p, work) => Math.max(0, p - Math.max(0, TAX.werbungskosten - work));
+        const prog = [cut(progM, workM), cut(progF, workF)];
         const childMonths = y < 0 ? 0 : (y === 0 ? 12 - bm0 : 12);
         const kfbYear = TAX.kfbPerChild * prm.numChildren * childMonths / 12;
         const kindergeldYear = TAX.kindergeldMonth * prm.numChildren * childMonths;
-        const raw = taxableIncome(workM, workF, married);
-        // Kinderfreibetrag: zusammen einmal voll, sonst je Elternteil die Haelfte
-        const zvEbase = married ? Math.max(0, raw) : [Math.max(0, raw[0]), Math.max(0, raw[1])];
-        const applyKFB = z => married
-          ? Math.max(0, z - kfbYear)
-          : [Math.max(0, z[0] - kfbYear / 2), Math.max(0, z[1] - kfbYear / 2)];
-        const taxNoKFB = estWithProgression(zvEbase, prog, married);
-        const zvEkfb = applyKFB(zvEbase);
-        const taxWithKFB = estWithProgression(zvEkfb, prog, married);
-        // Guenstigerpruefung: Steuerersparnis durch Freibetrag vs. Kindergeld
-        const useKFB = (taxNoKFB - taxWithKFB) > kindergeldYear;
-        const zvEused = useKFB ? zvEkfb : zvEbase;
-        const assessedESt = useKFB ? (taxWithKFB + kindergeldYear) : taxNoKFB;
-        const zeroProg = married ? 0 : [0, 0];
-        const mehrsteuer = estWithProgression(zvEused, prog, married) - estWithProgression(zvEused, zeroProg, married);
-        const sv = employeeSV(workM) + employeeSV(workF);
-        const konto = (workM + workF) - sv - assessedESt + egCash + muschCash + kindergeldYear;
-        years.push({ y, work: workM + workF, ersatz: egCash + muschCash, prog: progM + progF,
-          zvE: zvESum(zvEused), est: assessedESt, mehrsteuer, kindergeld: kindergeldYear, konto });
+        const raw = taxableIncome(workM, workF, married, vorsorgeOf(rvM, kvM), vorsorgeOf(rvF, kvF));
+        const tax = assessYear(raw, prog, kfbYear, kindergeldYear, married);
+        const sv = svOf(rvM, kvM) + svOf(rvF, kvF);
+        const konto = (workM + workF) - sv - tax.est - tax.soli + egCash + muschCash + kindergeldYear;
+        years.push({ y, work: workM + workF, ersatz: egCash + muschCash, prog: prog[0] + prog[1], sv,
+          zvE: tax.zvE, est: tax.est, soli: tax.soli, mehrsteuer: tax.extra, kindergeld: kindergeldYear, konto });
       }
       const sum = (k) => years.reduce((s, r) => s + r[k], 0);
       const ersatzBrutto = sum('ersatz'), mehrsteuer = sum('mehrsteuer');
@@ -432,7 +566,10 @@
 
     // ===== Validierung (manuelles Raster) =====
     const isEG = s => s === "basis" || s === "plus" || s === "bonus" || s === MU;
-    function validate(mother, father, mTZ, fTZ, t, MONTHS_LABEL) {
+    function validate(mother, father, mTZ, fTZ, t, MONTHS_LABEL, multiples = 1) {
+      // § 4 Abs. 6 Satz 4 BEEG: bei Mehrlingen duerfen beide Eltern beliebig lange
+      // gleichzeitig Basiselterngeld beziehen.
+      const limitTogether = multiples < 2;
       const warnings = [], errors = [];
       let motherBasis = 0, motherPlus = 0, fatherBasis = 0, fatherPlus = 0;
       let motherBonus = 0, fatherBonus = 0, motherFrei = 0, fatherFrei = 0;
@@ -449,7 +586,7 @@
         if (f === "frei") fatherFrei++;
         if ((m === "basis" || m === MU) && f === "basis") {
           simultaneousBasisMonths++;
-          if (i >= 12) errors.push(t.errSimultaneous12(MONTHS_LABEL[i])); // § 4 Abs. 6: nur in LM 1–12
+          if (limitTogether && i >= 12) errors.push(t.errSimultaneous12(MONTHS_LABEL[i])); // § 4 Abs. 6: nur in LM 1–12
         }
         if (isEG(m) || isEG(f)) lastEG = i + 1;
         if (i >= 14) {
@@ -470,9 +607,11 @@
       if (totalBudget > 14) errors.push(t.errBudget(totalBudget));
       const fatherMonths = fatherBasis + fatherPlus + fatherBonus;
       if (fatherMonths > 0 && fatherMonths < 2) warnings.push(t.warnMinF);
+      const motherMonths = motherBasis + motherPlus + motherBonus;   // nur ohne Mutterschutz unter 2 moeglich
+      if (motherMonths > 0 && motherMonths < 2) warnings.push(t.warnMinM);
       if (motherBM > 12) errors.push(t.errMaxBasisM);
       if (fatherBM > 12) errors.push(t.errMaxBasisF);
-      if (simultaneousBasisMonths > 1) errors.push(t.errSimultaneous(simultaneousBasisMonths));
+      if (limitTogether && simultaneousBasisMonths > 1) errors.push(t.errSimultaneous(simultaneousBasisMonths));
       if (motherBonus > 0 || fatherBonus > 0) {
         if (motherBonus < 2 || motherBonus > 4) warnings.push(t.warnBonusM(motherBonus));
         if (fatherBonus < 2 || fatherBonus > 4) warnings.push(t.warnBonusF(fatherBonus));
@@ -493,8 +632,8 @@
         motherBonus, fatherBonus, motherFrei, fatherFrei };
     }
 
-    const cycleStatus = (current, isMother, monthIndex) => {
-      if (isMother && monthIndex < 2) return MU; // Mutterschutz ist Pflicht
+    const cycleStatus = (current, isMother, monthIndex, musch = 2) => {
+      if (isMother && monthIndex < musch) return MU; // Mutterschutz ist Pflicht
       const order = [N, "basis", "plus", "bonus", "frei"];
       return order[(order.indexOf(current) + 1) % order.length];
     };
@@ -502,10 +641,13 @@
     // ===== Optimierer: kanonische Pläne aufzählen, Pareto-Front extrahieren =====
     // Anordnung: Mutter ab Geburt (MuSch, Basis, Plus), Vater optional 1 Basis ab Geburt,
     // Rest nahtlos nach der Mutter, Bonus gemeinsam am Ende, Frei-Monate angehängt.
-    function buildPlan(mB, mP, fB, fP, bonus, fPar, mFrei, fFrei) {
+    // musch = feste Mutterschutzmonate; ohne sie (Mutter ohne Einkommen) beginnt
+    // der Plan mit zwei Basismonaten, die ihr Budget ohnehin fuellen wuerden.
+    const firstMonths = musch => Math.max(2, musch);
+    function buildPlan(mB, mP, fB, fP, bonus, fPar, mFrei, fFrei, musch = 2) {
       const mother = Array(24).fill(N), father = Array(24).fill(N);
-      mother[0] = mother[1] = MU;
-      let mi = 2;
+      let mi = 0;
+      while (mi < firstMonths(musch)) mother[mi++] = musch ? MU : "basis";
       for (let k = 0; k < mB; k++) mother[mi++] = "basis";
       for (let k = 0; k < mP; k++) { if (mi >= 24) return null; mother[mi++] = "plus"; }
       let fi = mi, fRem = fB;
@@ -551,7 +693,7 @@
             const key = `${p.cfg.mB},${p.cfg.mP},${p.cfg.fB},${p.cfg.fP},${p.cfg.bonus},${p.cfg.fPar},${mF},${fF}`;
             if (seen.has(key)) continue;
             seen.add(key);
-            const plan = buildPlan(p.cfg.mB, p.cfg.mP, p.cfg.fB, p.cfg.fP, p.cfg.bonus, p.cfg.fPar, mF, fF);
+            const plan = buildPlan(p.cfg.mB, p.cfg.mP, p.cfg.fB, p.cfg.fP, p.cfg.bonus, p.cfg.fPar, mF, fF, prm.musch);
             if (!plan) continue;
             const r = evaluate(plan.mother, plan.father, prm);
             out.push({ free: r.freeTime, freeF: r.freeF, konto: r.konto, plan, cfg: { ...p.cfg, mFrei: mF, fFrei: fF } });
@@ -562,24 +704,25 @@
     }
 
     function computePareto(prm) {
-      const baseKonto = evaluate(BASELINE_MOTHER, BASELINE_FATHER, prm).konto;
+      const baseKonto = evaluate(baselineMother(prm), BASELINE_FATHER, prm).konto;
+      const musch = prm.musch, mMax = 12 - firstMonths(musch), budget = 14 - firstMonths(musch);
       const tzOkBonus = prm.M.tz >= 60 && prm.M.tz <= 80 && prm.F.tz >= 60 && prm.F.tz <= 80;
       const bonusOpts = tzOkBonus ? [0, 2, 3, 4] : [0];
       const cands = [];
-      for (let mB = 0; mB <= 10; mB++) {
-        for (let fB = 0; fB <= 12 - mB; fB++) {        // Budget: (2+mB)+fB ≤ 14
-          const maxPlus = (12 - mB - fB) * 2;          // Restbudget in Plus-Monaten
-          for (let mP = 0; mP <= Math.min(maxPlus, (10 - mB) * 2); mP++) { // Mutter: (2+mB)+mP/2 ≤ 12 Monatsbeträge
+      for (let mB = 0; mB <= mMax; mB++) {
+        for (let fB = 0; fB <= budget - mB; fB++) {    // Budget: (2+mB)+fB ≤ 14, mit Mehrlingen 3+mB
+          const maxPlus = (budget - mB - fB) * 2;      // Restbudget in Plus-Monaten
+          for (let mP = 0; mP <= Math.min(maxPlus, (mMax - mB) * 2); mP++) { // Mutter: (2+mB)+mP/2 ≤ 12 Monatsbeträge
             for (let fP = 0; fP <= maxPlus - mP; fP++) {
               for (const bonus of bonusOpts) {
                 const parOpts = fB > 0 ? [true, false] : [false];
                 for (const fPar of parOpts) {
                   if (fB + fP + bonus === 1) continue; // Mindestbezugszeit Vater: 2 Monate
-                  const plan = buildPlan(mB, mP, fB, fP, bonus, fPar, 0, 0);
+                  const plan = buildPlan(mB, mP, fB, fP, bonus, fPar, 0, 0, musch);
                   if (!plan) continue;
                   const r = evaluate(plan.mother, plan.father, prm);
                   cands.push({ free: r.freeTime, freeF: r.freeF, konto: r.konto,
-                    cfg: { mB, mP, fB, fP, bonus, fPar, mFrei: 0, fFrei: 0 } });
+                    cfg: { mB, mP, fB, fP, bonus, fPar, mFrei: 0, fFrei: 0, musch } });
                 }
               }
             }
@@ -591,7 +734,7 @@
       // jede Stufe ihre Front zieht – sonst kann eine bedingte Kurve unter der
       // unbedingten liegen (Pools sind geschachtelt, also müssen es die Fronten auch sein).
       const stages = [0, 2, 4, 6, 12];
-      const matPlan = p => { if (!p.plan) p.plan = buildPlan(p.cfg.mB, p.cfg.mP, p.cfg.fB, p.cfg.fP, p.cfg.bonus, p.cfg.fPar, p.cfg.mFrei, p.cfg.fFrei); return p; };
+      const matPlan = p => { if (!p.plan) p.plan = buildPlan(p.cfg.mB, p.cfg.mP, p.cfg.fB, p.cfg.fP, p.cfg.bonus, p.cfg.fPar, p.cfg.mFrei, p.cfg.fFrei, prm.musch); return p; };
       const seen = new Set();
       let extensions = [];
       for (const minF of stages) {
@@ -632,11 +775,12 @@
         monthPrefix: 'LM',
         h1: 'Elterngeldplaner',
         privacy: 'Deine Einkommensangaben verlassen dieses Gerät nicht. Alles wird im Browser gerechnet.',
-        instructions: 'Klick auf eine Zelle schaltet ihren Status weiter: – → Basis → Plus → Bonus → Frei → –. LM 1–2 der Mutter sind gesetzlicher Mutterschutz und fest.',
+        instructions: 'Klick auf eine Zelle schaltet ihren Status weiter: – → Basis → Plus → Bonus → Frei → –. LM 1–2 der Mutter sind gesetzlicher Mutterschutz und fest, bei Mehrlingen LM 1–3. Ohne Einkommen der Mutter sind alle Monate frei wählbar.',
         helpShow: 'Regeln & Hilfe',
         helpClose: 'Erklärung schließen',
         helpContent: [
-          ['Basiselterngeld:', '65 bis 100 % vom Elterngeld-Netto. Zwischen 1.000 und 1.200 € Netto sind es 67 %. Darüber sinkt die Rate bis 65 %, darunter steigt sie bis 100 %. Max 1.800 €/Monat. Nur in LM 1–14. Beide Eltern gleichzeitig: max 1 Monat, nur in LM 1–12 (seit 04/2024).'],
+          ['Basiselterngeld:', '65 bis 100 % vom Elterngeld-Netto. Zwischen 1.000 und 1.200 € Netto sind es 67 %. Darüber sinkt die Rate bis 65 %, darunter steigt sie bis 100 %. Max 1.800 €/Monat. Nur in LM 1–14. Beide Eltern gleichzeitig: max 1 Monat, nur in LM 1–12 (seit 04/2024). Diese Grenze gilt nicht bei Mehrlingen, bei Frühgeburten ab 6 Wochen vor dem Termin und bei Kindern mit Behinderung.'],
+          ['Mutterschutz:', 'Nach der Geburt 8 Wochen, bei Mehrlingen 12. Der letzte Monat ist nur teilweise abgedeckt, zählt aber ganz als Basismonat der Mutter. Der Planer setzt für ihn einen vollen Monat Mutterschaftsgeld an. Eine Mutter ohne Einkommen bekommt kein Mutterschaftsgeld, aber ab LM 1 mindestens 300 € Elterngeld.'],
           ['ElterngeldPlus:', 'Max. halber Basissatz (900 €). Auch nach LM 14 möglich. 1 Basismonat = 2 Plus-Monate im Budget. Teilzeit bis 32 h ist erlaubt. Der Zuverdienst kürzt das Elterngeld (Differenzmethode).'],
           ['Partnerschaftsbonus:', '2–4 zusätzliche Plus-Monate je Elternteil. Bedingung: Beide arbeiten gleichzeitig 24–32 h (≈ 60–80 %). Die Monate müssen aufeinanderfolgen. Der Bonus kommt zum Budget dazu.'],
           ['Frei:', 'Unbezahlte Elternzeit: zu Hause, ohne Elterngeld und ohne Gehalt. Der Anspruch reicht bis 36 Monate. Das Raster zeigt davon LM 1–24.'],
@@ -675,21 +819,23 @@
           multiplesLabel: 'Mehrlinge',
           multiplesSub: 'Kinder bei dieser Geburt',
           multiplesOpts: ['Einling', 'Zwillinge', 'Drillinge'],
-          multiplesHint: 'Bei Mehrlingen gibt es ein Elterngeld für alle Kinder zusammen. Die Zahl der Bezugsmonate bleibt gleich. Für das zweite und jedes weitere Kind kommt ein Mehrlingszuschlag dazu: 300 € im Monat, beim ElterngeldPlus 150 €. Der Höchstbetrag von 1.800 € begrenzt den Zuschlag nicht. Der Zuschlag wird auf das fertig berechnete Elterngeld aufgeschlagen. „Kinder“ zählt alle Kinder der Familie: die Neugeborenen und die älteren Geschwister. Diese Auswahl ändert die Zahl dort nicht mit, Zwillinge ohne Geschwister sind dort also 2.',
+          multiplesHint: 'Bei Mehrlingen gibt es ein Elterngeld für alle Kinder zusammen. Die Zahl der Bezugsmonate bleibt gleich. Für das zweite und jedes weitere Kind kommt ein Mehrlingszuschlag dazu: 300 € im Monat, beim ElterngeldPlus 150 €. Der Höchstbetrag von 1.800 € begrenzt den Zuschlag nicht. Der Zuschlag wird auf das fertig berechnete Elterngeld aufgeschlagen. Der Mutterschutz nach der Geburt dauert 12 statt 8 Wochen, deshalb ist auch LM 3 der Mutter fest. Die Frist deckt etwa drei Viertel von LM 3, der Planer rechnet den ganzen Monat mit Mutterschaftsgeld. Beide Eltern dürfen länger als einen Monat gleichzeitig Basiselterngeld beziehen. „Kinder“ zählt alle Kinder der Familie: die Neugeborenen und die älteren Geschwister. Diese Auswahl ändert die Zahl dort nicht mit, Zwillinge ohne Geschwister sind dort also 2.',
           siblingLabel: 'Geschwisterkinder',
           siblingSub: 'für den Geschwisterbonus',
           siblingOpts: ['keine', 'eines', 'zwei oder mehr'],
           siblingAgeLabel: 'Alter des jüngsten Geschwisterkinds bei der Geburt des neuen Kindes',
+          siblingAge2Label: 'Alter des zweitjüngsten Geschwisterkinds bei der Geburt des neuen Kindes',
+          ageOrOlder: ' oder älter',
           ageValue: m => {
             const y = Math.floor(m / 12), r = m % 12;
             const yr = y === 0 ? '' : y === 1 ? '1 Jahr' : `${y} Jahre`;
             const mo = r === 0 ? '' : r === 1 ? '1 Monat' : `${r} Monate`;
             return [yr, mo].filter(Boolean).join(', ') || 'unter 1 Monat';
           },
-          siblingAgeHint: 'Der Geschwisterbonus erhöht das Elterngeld um 10 %, mindestens um 75 € im Monat (beim ElterngeldPlus 37,50 €). Bedingung: ein Geschwisterkind unter 3 Jahren oder zwei unter 6. Der Bonus endet mit Ablauf des Lebensmonats, in dem diese Grenze erreicht wird. Das ist oft mitten im Bezugszeitraum. Zwillinge zählen nicht als Geschwister füreinander. „Kinder“ zählt alle Kinder der Familie: die Neugeborenen und die älteren Geschwister. Diese Auswahl ändert die Zahl dort nicht mit, Zwillinge ohne Geschwister sind dort also 2.',
+          siblingAgeHint: 'Der Geschwisterbonus erhöht das Elterngeld um 10 %, mindestens um 75 € im Monat (beim ElterngeldPlus 37,50 €). Bedingung: Das jüngste Geschwisterkind ist unter 3 Jahre alt, oder die beiden jüngsten sind beide unter 6. Der Bonus endet mit Ablauf des Lebensmonats, in dem keine der beiden Bedingungen mehr erfüllt ist. Das ist oft mitten im Bezugszeitraum. Zwillinge zählen nicht als Geschwister füreinander. „Kinder“ zählt alle Kinder der Familie: die Neugeborenen und die älteren Geschwister. Diese Auswahl ändert die Zahl dort nicht mit, Zwillinge ohne Geschwister sind dort also 2.',
           multipleNote: n => `Mehrlingszuschlag für ${n === 1 ? 'ein weiteres Kind' : `${n} weitere Kinder`}, dauerhaft.`,
           siblingNoteAll: 'Geschwisterbonus über den ganzen Zeitraum.',
-          siblingNoteNone: 'Kein Geschwisterbonus: Das Geschwisterkind ist bei der Geburt des neuen Kindes schon zu alt.',
+          siblingNoteNone: n => n >= 2 ? 'Kein Geschwisterbonus: Die Geschwister sind bei der Geburt des neuen Kindes schon zu alt.' : 'Kein Geschwisterbonus: Das Geschwisterkind ist bei der Geburt des neuen Kindes schon zu alt.',
           siblingNoteUntil: n => `Geschwisterbonus nur bis Lebensmonat ${n}, danach fällt er weg.`,
         },
         monthNames: ['Januar','Februar','März','April','Mai','Juni','Juli','August','September','Oktober','November','Dezember'],
@@ -700,7 +846,7 @@
           yLabel: 'Kosten (€)',
           yourPlan: 'Dein Plan',
           stageLabel: (n) => n === 0 ? 'ohne Bedingung' : `Vater ≥ ${n} Mon. zuhause`,
-          desc: (c) => `Mutter: MuSch + ${c.mB} Basis + ${c.mP} Plus${c.mFrei ? ` + ${c.mFrei} frei` : ''} · Vater: ${c.fB} Basis${c.fPar && c.fB ? ' (1 ab Geburt)' : ''} + ${c.fP} Plus${c.fFrei ? ` + ${c.fFrei} frei` : ''}${c.bonus ? ` · ${c.bonus} Bonus gemeinsam` : ''}`,
+          desc: (c) => `Mutter: ${c.musch ? `MuSch + ${c.mB}` : c.mB + 2} Basis + ${c.mP} Plus${c.mFrei ? ` + ${c.mFrei} frei` : ''} · Vater: ${c.fB} Basis${c.fPar && c.fB ? ' (1 ab Geburt)' : ''} + ${c.fP} Plus${c.fFrei ? ` + ${c.fFrei} frei` : ''}${c.bonus ? ` · ${c.bonus} Bonus gemeinsam` : ''}`,
           hover: (free, cost) => `${free} freie Personenmonate kosten mindestens ${cost} €. Klick lädt den Plan`,
           clickHint: 'Darüberfahren zeigt Details, Klick lädt den Plan ins Raster · Raute = aktueller Plan im Raster',
         },
@@ -732,7 +878,7 @@
         },
         tax: {
           title: 'Steuer & Progressionsvorbehalt',
-          intro: (married) => 'Elterngeld und Mutterschaftsgeld sind steuerfrei. Über den Progressionsvorbehalt erhöhen sie aber den Steuersatz auf das übrige Einkommen. Berechnung pro Kalenderjahr, ' + (married ? 'verheiratet mit Ehegattensplitting' : 'unverheiratet mit zwei getrennten Einzelveranlagungen') + ' (Tarif 2026). Der Mutterschutz vor der Geburt (6 Wochen) ist anteilig berücksichtigt.',
+          intro: (married) => 'Elterngeld und Mutterschaftsgeld sind steuerfrei. Über den Progressionsvorbehalt erhöhen sie aber den Steuersatz auf das übrige Einkommen. Berechnung pro Kalenderjahr, ' + (married ? 'verheiratet mit Ehegattensplitting' : 'unverheiratet mit zwei getrennten Einzelveranlagungen') + ' (Tarif 2026, mit Solidaritätszuschlag). Der Mutterschutz vor der Geburt (6 Wochen) ist anteilig berücksichtigt.',
           ersatzBrutto: 'Lohnersatz steuerfrei',
           ersatzBruttoSub: 'Elterngeld + Mutterschaftsgeld',
           mehrsteuer: 'Progressionssteuer',
@@ -743,7 +889,7 @@
           kindergeldSub: (m) => `${m} €/Monat/Kind im Zeitraum`,
           yearTitle: 'Aufschlüsselung pro Kalenderjahr',
           colYear: 'Jahr', colWork: 'Arbeitslohn', colErsatz: 'Lohnersatz', colZvE: 'zvE',
-          colTax: 'ESt', colMehr: 'dav. Progr.', colKg: 'Kindergeld', colKonto: 'Netto Konto',
+          colTax: 'ESt + Soli', colMehr: 'dav. Progr.', colKg: 'Kindergeld', colKonto: 'Netto Konto',
           yearLabel: (n) => n === 0 ? 'Geburtsjahr' : n < 0 ? 'Vorjahr' : `Jahr +${n}`,
         },
         statusLabels: { none:'–', basis:'Basis', plus:'Plus', bonus:'Bonus', frei:'Frei', mutterschutz:'MuSch' },
@@ -751,6 +897,7 @@
         errBasisAfter14F: (lm) => `Vater: Basiselterngeld in ${lm} nicht möglich (nur bis LM 14)`,
         errBudget: (used) => `Budget überschritten: ${used.toFixed(1).replace('.', ',')} von 14 Basismonaten verbraucht (Plus zählt halb)`,
         warnMinF: 'Vater: Mindestens 2 Monate Bezug erforderlich',
+        warnMinM: 'Mutter: Mindestens 2 Monate Bezug erforderlich',
         errMaxBasisM: 'Mutter: max. 12 Monatsbeträge (Basis inkl. Mutterschutz voll, Plus halb)',
         errMaxBasisF: 'Vater: max. 12 Monatsbeträge (Basis voll, Plus halb)',
         errSimultaneous12: (lm) => `${lm}: Gleichzeitiges Basiselterngeld ist nur in den ersten 12 Lebensmonaten möglich`,
@@ -763,13 +910,14 @@
         warnBonusTZ: (who, tz) => `${who}: Partnerschaftsbonus erfordert 24–32 h Teilzeit (≈ 60–80 %), eingestellt: ${tz} %`,
         warn175k: {
           head: 'Voraussichtlich kein Elterngeld-Anspruch',
-          body: (zve) => `Das gemeinsame zu versteuernde Einkommen liegt bei ≈ ${zve} € und damit über der Grenze von 175.000 €. Über dieser Grenze entfällt der Anspruch vollständig. Maßgeblich ist das zvE im Kalenderjahr vor der Geburt (§ 1 Abs. 8 BEEG). Die Beträge unten rechnet das Tool trotzdem weiter. So lässt sich ablesen, was die Grenze kostet.`,
+          body: (zve) => `Das gemeinsame zu versteuernde Einkommen liegt bei ≈ ${zve} € und damit über der Grenze von 175.000 €. Über dieser Grenze entfällt der Anspruch vollständig. Maßgeblich ist das zvE im Kalenderjahr vor der Geburt (§ 1 Abs. 8 BEEG). Für jedes Kind, das es vor dieser Geburt schon gab, sind 9.756 € Freibetrag abgezogen. Die Beträge unten rechnet das Tool trotzdem weiter. So lässt sich ablesen, was die Grenze kostet.`,
         },
         disclaimer: [
           'Diese Tools sind private Hobbyprojekte - nicht kommerziell, nicht ausgiebig getestet und ohne Gewähr. Nutzung gerne, auf eigene Verantwortung.',
           'Vereinfachte Schätzung: Tarif 2026 für alle Jahre, gesetzlich versichert, Vorsorge über Pauschalen, keine Kirchensteuer. Keine Gewähr – verbindliche Auskunft: Elterngeldstelle (z. B. ZBFS Bayern, 0800 6645471) bzw. Steuerberater.',
-          'Elterngeld-Netto pauschal nach BEEG geschätzt (Steuerklasse, Pauschal-Sozialabgaben). Teilzeit-Zuverdienst kürzt das Elterngeld per Differenzmethode (Vor-Netto-Deckel 2.770 €).',
-          'Mutterschutz: 6 Wochen vor Geburt (anteilig) und LM 1–2 mit vollem Netto angesetzt, progressionswirksam. Kindergeld älterer Geschwister erst ab Geburt gezählt.',
+          'Elterngeld-Netto pauschal nach BEEG geschätzt (Steuerklasse, Pauschal-Sozialabgaben). Teilzeit-Zuverdienst kürzt das Elterngeld per Differenzmethode (Vor-Netto-Deckel 2.770 €). Für Minijobs und den Übergangsbereich bis 2.000 € im Monat gelten dabei kleinere Abzüge (§ 2f BEEG). Beim echten Netto und bei der Jahressteuer rechnet der Planer auch kleine Löhne mit vollen Beiträgen.',
+          'Mutterschutz: 6 Wochen vor Geburt (anteilig) und LM 1–2 mit vollem Netto angesetzt, bei Mehrlingen LM 1–3, progressionswirksam. Kindergeld und Freibetrag älterer Geschwister erst ab Geburt gezählt.',
+          'Nicht modelliert: Frühgeburten (mehr Monate, längerer Mutterschutz), Alleinerziehende, Sonderregeln für Kinder mit Behinderung, der höhere Arbeitnehmeranteil zur Pflegeversicherung in Sachsen und die Pflegebeitrags-Abschläge ab dem zweiten Kind.',
           'Der Optimierer prüft kanonische Anordnungen (zusammenhängende Blöcke ab Geburt, Vater anschließend). Exotischere Verteilungen können im Einzelfall minimal besser sein – das Raster erlaubt manuelles Feintuning.',
         ],
       },
@@ -778,12 +926,13 @@
         monthPrefix: 'Mo',
         h1: 'Parental Leave Planner for Germany (Elterngeld)',
         scopeNote: 'Elterngeld is the German statutory parental allowance under the BEEG. Rules, amounts and income tax here are German. Entitlement depends on living in Germany, not on where the child is born (§ 1 BEEG). If you do not live in Germany, the numbers here will usually not apply to you.',
-        instructions: 'Click a cell to cycle its status: – → Basis → Plus → Bonus → Off → –. Months 1–2 of the mother are statutory maternity leave and fixed.',
+        instructions: 'Click a cell to cycle its status: – → Basis → Plus → Bonus → Off → –. Months 1–2 of the mother are statutory maternity leave and fixed, with multiples months 1–3. If the mother has no income, every month can be chosen.',
         privacy: 'Your income figures never leave this device. Everything is computed in the browser.',
         helpShow: 'Rules & Help',
         helpClose: 'Close explanation',
         helpContent: [
-          ['Basis benefit:', '65 to 100 % of the parental-benefit net. Between €1,000 and €1,200 net the rate is 67 %. Above that it falls to 65 %, below that it rises to 100 %. Max €1,800/month. Only in months 1–14. Both parents at the same time: max 1 month, only in months 1–12 (since 04/2024).'],
+          ['Basis benefit:', '65 to 100 % of the parental-benefit net. Between €1,000 and €1,200 net the rate is 67 %. Above that it falls to 65 %, below that it rises to 100 %. Max €1,800/month. Only in months 1–14. Both parents at the same time: max 1 month, only in months 1–12 (since 04/2024). This limit does not apply to multiples, to babies born at least 6 weeks early, or to children with a disability.'],
+          ['Maternity leave:', '8 weeks after the birth, 12 weeks with multiples. The last month is only partly covered but counts as a full basis month of the mother. The planner uses a full month of maternity pay for it. A mother without income gets no maternity pay, but at least €300 of parental benefit from month 1.'],
           ['ElterngeldPlus:', 'At most half the basis rate (€900). Also possible after month 14. 1 basis month = 2 Plus months in the budget. Part-time work up to 32 h is allowed. The earnings reduce the benefit (differential method).'],
           ['Partnership bonus:', '2–4 extra Plus months per parent. Condition: both parents work 24–32 h (≈ 60–80 %) at the same time. The months must be consecutive. The bonus comes on top of the budget.'],
           ['Off:', 'Unpaid parental leave: at home, without benefit and without salary. The law allows up to 36 months. The grid shows months 1–24 of that.'],
@@ -822,21 +971,23 @@
           multiplesLabel: 'Multiples',
           multiplesSub: 'children in this birth',
           multiplesOpts: ['Single', 'Twins', 'Triplets'],
-          multiplesHint: 'For multiples there is one parental allowance for all children together. The number of months stays the same. The second and every further child adds a multiples supplement: €300 per month, €150 under ElterngeldPlus. The €1,800 cap does not limit the supplement. The supplement is added to the finished amount. “Children” counts every child in the family: the newborns and the older siblings. This choice does not change that number, so twins without siblings are 2 there.',
+          multiplesHint: 'For multiples there is one parental allowance for all children together. The number of months stays the same. The second and every further child adds a multiples supplement: €300 per month, €150 under ElterngeldPlus. The €1,800 cap does not limit the supplement. The supplement is added to the finished amount. Maternity leave after the birth lasts 12 instead of 8 weeks, so month 3 of the mother is fixed too. The leave covers about three quarters of month 3; the planner counts the whole month as maternity pay. Both parents may draw the basis benefit together for more than one month. “Children” counts every child in the family: the newborns and the older siblings. This choice does not change that number, so twins without siblings are 2 there.',
           siblingLabel: 'Older siblings',
           siblingSub: 'for the sibling bonus',
           siblingOpts: ['none', 'one', 'two or more'],
           siblingAgeLabel: 'Age of the youngest sibling when the new baby is born',
+          siblingAge2Label: 'Age of the second-youngest sibling when the new baby is born',
+          ageOrOlder: ' or older',
           ageValue: m => {
             const y = Math.floor(m / 12), r = m % 12;
             const yr = y === 0 ? '' : y === 1 ? '1 year' : `${y} years`;
             const mo = r === 0 ? '' : r === 1 ? '1 month' : `${r} months`;
             return [yr, mo].filter(Boolean).join(', ') || 'under 1 month';
           },
-          siblingAgeHint: 'The sibling bonus raises the allowance by 10 %, at least €75 per month (€37.50 under ElterngeldPlus). Condition: one sibling under 3, or two siblings under 6. The bonus ends with the life month in which that limit is reached. That is often in the middle of the benefit period. Twins do not count as siblings of each other. “Children” counts every child in the family: the newborns and the older siblings. This choice does not change that number, so twins without siblings are 2 there.',
+          siblingAgeHint: 'The sibling bonus raises the allowance by 10 %, at least €75 per month (€37.50 under ElterngeldPlus). Condition: the youngest sibling is under 3, or the two youngest are both under 6. The bonus ends with the life month in which neither condition holds any longer. That is often in the middle of the benefit period. Twins do not count as siblings of each other. “Children” counts every child in the family: the newborns and the older siblings. This choice does not change that number, so twins without siblings are 2 there.',
           multipleNote: n => `Multiples supplement for ${n === 1 ? 'one further child' : `${n} further children`}, throughout.`,
           siblingNoteAll: 'Sibling bonus for the whole period.',
-          siblingNoteNone: 'No sibling bonus: the sibling is already too old when the new baby is born.',
+          siblingNoteNone: n => n >= 2 ? 'No sibling bonus: the siblings are already too old when the new baby is born.' : 'No sibling bonus: the sibling is already too old when the new baby is born.',
           siblingNoteUntil: n => `Sibling bonus only until life month ${n}, then it drops away.`,
         },
         monthNames: ['January','February','March','April','May','June','July','August','September','October','November','December'],
@@ -847,7 +998,7 @@
           yLabel: 'Cost (€)',
           yourPlan: 'Your plan',
           stageLabel: (n) => n === 0 ? 'unconstrained' : `father ≥ ${n} mo. at home`,
-          desc: (c) => `Mother: mat. leave + ${c.mB} basis + ${c.mP} Plus${c.mFrei ? ` + ${c.mFrei} off` : ''} · Father: ${c.fB} basis${c.fPar && c.fB ? ' (1 at birth)' : ''} + ${c.fP} Plus${c.fFrei ? ` + ${c.fFrei} off` : ''}${c.bonus ? ` · ${c.bonus} bonus together` : ''}`,
+          desc: (c) => `Mother: ${c.musch ? `mat. leave + ${c.mB}` : c.mB + 2} basis + ${c.mP} Plus${c.mFrei ? ` + ${c.mFrei} off` : ''} · Father: ${c.fB} basis${c.fPar && c.fB ? ' (1 at birth)' : ''} + ${c.fP} Plus${c.fFrei ? ` + ${c.fFrei} off` : ''}${c.bonus ? ` · ${c.bonus} bonus together` : ''}`,
           hover: (free, cost) => `${free} free person-months cost at least €${cost}. Click to load the plan`,
           clickHint: 'Hover a point for details, click to load the plan into the grid · diamond = current plan in the grid',
         },
@@ -879,7 +1030,7 @@
         },
         tax: {
           title: 'Tax & progression clause',
-          intro: (married) => 'Parental and maternity benefits are tax-free. Via the progression clause (Progressionsvorbehalt) they raise the tax rate on other income. Calculated per calendar year, ' + (married ? 'married filing jointly' : 'unmarried with two separate individual assessments') + ' (2026 tariff). Pre-birth maternity leave (6 weeks) is included proportionally.',
+          intro: (married) => 'Parental and maternity benefits are tax-free. Via the progression clause (Progressionsvorbehalt) they raise the tax rate on other income. Calculated per calendar year, ' + (married ? 'married filing jointly' : 'unmarried with two separate individual assessments') + ' (2026 tariff, including the solidarity surcharge). Pre-birth maternity leave (6 weeks) is included proportionally.',
           ersatzBrutto: 'Tax-free benefits',
           ersatzBruttoSub: 'Parental + maternity benefit',
           mehrsteuer: 'Progression tax',
@@ -890,7 +1041,7 @@
           kindergeldSub: (m) => `€${m}/month/child during period`,
           yearTitle: 'Breakdown per calendar year',
           colYear: 'Year', colWork: 'Salary', colErsatz: 'Benefits', colZvE: 'Taxable',
-          colTax: 'Income tax', colMehr: 'of which progr.', colKg: 'Child ben.', colKonto: 'Net to acct.',
+          colTax: 'Income tax + Soli', colMehr: 'of which progr.', colKg: 'Child ben.', colKonto: 'Net to acct.',
           yearLabel: (n) => n === 0 ? 'Birth year' : n < 0 ? 'Prior year' : `Year +${n}`,
         },
         statusLabels: { none:'–', basis:'Basis', plus:'Plus', bonus:'Bonus', frei:'Off', mutterschutz:'Mat.' },
@@ -898,6 +1049,7 @@
         errBasisAfter14F: (lm) => `Father: basis benefit in ${lm} not possible (only up to month 14)`,
         errBudget: (used) => `Budget exceeded: ${used.toFixed(1)} of 14 basis months used (Plus counts half)`,
         warnMinF: 'Father: at least 2 months of benefits required',
+        warnMinM: 'Mother: at least 2 months of benefits required',
         errMaxBasisM: 'Mother: max 12 monthly amounts (basis incl. maternity leave counts full, Plus counts half)',
         errMaxBasisF: 'Father: max 12 monthly amounts (basis counts full, Plus counts half)',
         errSimultaneous: (n) => `Simultaneous basis benefit: ${n} months (max 1 allowed since April 2024)`,
@@ -910,13 +1062,14 @@
         warnBonusTZ: (who, tz) => `${who}: partnership bonus requires 24–32 h part-time (≈ 60–80 %), currently set: ${tz} %`,
         warn175k: {
           head: 'Likely no entitlement to Elterngeld',
-          body: (zve) => `Joint taxable income is ≈ €${zve}, above the €175,000 limit. Above this limit the entitlement is lost entirely. What counts is the taxable income in the calendar year before birth (§ 1 (8) BEEG). The figures below are still computed, so you can see what the limit costs.`,
+          body: (zve) => `Joint taxable income is ≈ €${zve}, above the €175,000 limit. Above this limit the entitlement is lost entirely. What counts is the taxable income in the calendar year before birth (§ 1 (8) BEEG). For every child you already had before this birth, an allowance of €9,756 is deducted. The figures below are still computed, so you can see what the limit costs.`,
         },
         disclaimer: [
           'These are personal hobby projects - non-commercial, not extensively tested, and provided without any warranty. Feel free to use them, at your own risk.',
           'Simplified estimate: 2026 tariff for all years, statutory insurance, deductions via standard allowances, no church tax. No warranty – for binding information contact the benefits office or a tax advisor.',
-          'Parental-benefit net estimated via the BEEG lump-sum method (tax class, flat social contributions). Part-time earnings reduce the benefit via the differential method (pre-birth net capped at €2,770).',
-          'Maternity leave: 6 weeks before birth (proportional) and months 1–2 at full net pay, progression-relevant. Child benefit for older siblings only counted from birth.',
+          'Parental-benefit net estimated via the BEEG lump-sum method (tax class, flat social contributions). Part-time earnings reduce the benefit via the differential method (pre-birth net capped at €2,770). Mini-jobs and the transition zone up to €2,000 a month have smaller deductions there (§ 2f BEEG). For the actual net and the annual tax, the planner applies full contributions to small wages too.',
+          'Maternity leave: 6 weeks before birth (proportional) and months 1–2 at full net pay, with multiples months 1–3, progression-relevant. Child benefit and allowance for older siblings only counted from birth.',
+          'Not modeled: premature births (more months, longer maternity leave), single parents, special rules for children with a disability, the higher employee share of long-term care insurance in Saxony, and the care insurance reductions from the second child on.',
           'The optimizer checks canonical arrangements (contiguous blocks from birth, father afterwards). More exotic distributions can occasionally be marginally better – the grid allows manual fine-tuning.',
         ],
       },
@@ -1223,6 +1376,9 @@
          lang und t. `skin` selbst wird nirgends gelesen; es existiert, damit der
          themechange ein Rendern auslöst. */
       const [skin, setSkin] = useState(readSkin);
+      // Zweitjuengstes Geschwisterkind, nur bei "zwei oder mehr" gefragt. Steht
+      // am Ende der States, weil die Render-Harnesse sie ueber die Position lesen.
+      const [siblingAge2Months, setSiblingAge2Months] = useState(48);
       STATUS_COLORS = buildStatusColors();
       PAL = buildPal();
       useEffect(() => {
@@ -1243,9 +1399,13 @@
       const fmt = useMemo(() => fmtFor(lang), [lang]);
 
       const prm = useMemo(() => makeParams(mGross, mCls, mTZ, fGross, fCls, fTZ, birthMonth, numChildren, married,
-          multiples, siblingCount, siblingAgeMonths),
+          multiples, siblingCount, siblingAgeMonths, siblingAge2Months),
         [mGross, mCls, mTZ, fGross, fCls, fTZ, birthMonth, numChildren, married,
-          multiples, siblingCount, siblingAgeMonths]);
+          multiples, siblingCount, siblingAgeMonths, siblingAge2Months]);
+      // Die festen Mutterschutzmonate haengen an Einkommen und Mehrlingen. Der
+      // Plan wird beim Rechnen angepasst, nicht im State: so kommt die eigene
+      // Einteilung zurueck, wenn jemand den Regler nur kurz auf 0 zieht.
+      const motherFit = useMemo(() => fitMother(mother, prm.musch), [mother, prm.musch]);
 
       /* Hinweis unter den Einkommenskarten: die Karte zeigt den ersten Lebensmonat,
          der Geschwisterbonus laeuft aber innerhalb der 24 Monate aus. Ohne den Satz
@@ -1254,23 +1414,22 @@
         const parts = [];
         if (multiples > 1) parts.push(t.surcharge.multipleNote(multiples - 1));
         if (siblingCount > 0) {
-          const limit = siblingCount >= 2 ? EG.siblingLimitTwo : EG.siblingLimitOne;
-          const endsAfter = limit - siblingAgeMonths;   // Lebensmonate bis zum Auslaufen
+          const endsAfter = siblingLastMonth(siblingCount, siblingAgeMonths, siblingAge2Months);
           parts.push(endsAfter >= 24 ? t.surcharge.siblingNoteAll
-            : endsAfter <= 0 ? t.surcharge.siblingNoteNone
+            : endsAfter <= 0 ? t.surcharge.siblingNoteNone(siblingCount)
             : t.surcharge.siblingNoteUntil(endsAfter));
         }
         return parts.join(" · ");
-      }, [multiples, siblingCount, siblingAgeMonths, t]);
+      }, [multiples, siblingCount, siblingAgeMonths, siblingAge2Months, t]);
 
-      const result = useMemo(() => evaluate(mother, father, prm), [mother, father, prm]);
-      const baseline = useMemo(() => evaluate(BASELINE_MOTHER, BASELINE_FATHER, prm), [prm]);
+      const result = useMemo(() => evaluate(motherFit, father, prm), [motherFit, father, prm]);
+      const baseline = useMemo(() => evaluate(baselineMother(prm), BASELINE_FATHER, prm), [prm]);
       const cost = baseline.konto - result.konto;
 
       // Optimierer entkoppelt von den Slidern (debounced), sonst ruckelt es
       const debPrm = useDebounced(prm, 350);
       const pareto = useMemo(() => computePareto(debPrm), [debPrm]);
-      const currentOnChart = useMemo(() => evaluate(mother, father, debPrm), [mother, father, debPrm]);
+      const currentOnChart = useMemo(() => evaluate(fitMother(motherFit, debPrm.musch), father, debPrm), [motherFit, father, debPrm]);
 
       // Startplan: günstigster Plan mit ≥ 12 gewonnenen Monaten auf der „Vater ≥ 6“-Kurve
       const didInit = useRef(false);
@@ -1282,7 +1441,8 @@
         if (p) { setMother(p.plan.mother.slice()); setFather(p.plan.father.slice()); }
       }, [pareto]);
 
-      const validation = useMemo(() => validate(mother, father, mTZ, fTZ, t, MONTHS_LABEL), [mother, father, mTZ, fTZ, t, MONTHS_LABEL]);
+      const validation = useMemo(() => validate(motherFit, father, mTZ, fTZ, t, MONTHS_LABEL, multiples),
+        [motherFit, father, mTZ, fTZ, t, MONTHS_LABEL, multiples]);
 
       // Die 175k-Grenze hängt an den Einkommens-Slidern, nicht am Monatsplan. Sie wird
       // deshalb nicht in die Warnliste unter dem Raster gemischt (dort wird sie überlesen),
@@ -1293,35 +1453,35 @@
          der Haushalt, nicht der Trauschein, also darf der Schalter diese Warnung
          nicht verschieben. */
       const zvE175 = useMemo(() => {
-        const zvE = zvESum(taxableIncome(mGross, fGross, true));
+        const zvE = zvEBeforeBirth(mGross, fGross, numChildren, multiples);
         return zvE > TAX.zvECap ? zvE : null;
-      }, [mGross, fGross]);
+      }, [mGross, fGross, numChildren, multiples]);
 
       const financials = useMemo(() => {
         // lm = i + 1, damit der Geschwisterbonus im richtigen Monat ausläuft
-        const amt = (s, P, lm) => s === MU ? P.net : s === "basis" ? egAmount(P, "basis", prm, lm)
+        const amt = (s, P, lm) => s === MU ? muschAmount(P, prm, lm) : s === "basis" ? egAmount(P, "basis", prm, lm)
           : (s === "plus" || s === "bonus") ? egAmount(P, "plus", prm, lm) : 0;
         const monthlyDetail = [];
         for (let i = 0; i < 24; i++) {
-          const mAmount = amt(mother[i], prm.M, i + 1), fAmount = amt(father[i], prm.F, i + 1);
+          const mAmount = amt(motherFit[i], prm.M, i + 1), fAmount = amt(father[i], prm.F, i + 1);
           monthlyDetail.push({ mAmount, fAmount, total: mAmount + fAmount });
         }
         return { monthlyDetail };
-      }, [mother, father, prm]);
+      }, [motherFit, father, prm]);
 
       // Timing: gleicher Plan, alle 12 Geburtsmonate
       const birthMonthCosts = useMemo(() => {
         return Array.from({ length: 12 }, (_, bm0) => {
           const p = { ...prm, bm0 };
-          return evaluate(BASELINE_MOTHER, BASELINE_FATHER, p).konto - evaluate(mother, father, p).konto;
+          return evaluate(baselineMother(p), BASELINE_FATHER, p).konto - evaluate(motherFit, father, p).konto;
         });
-      }, [mother, father, prm]);
+      }, [motherFit, father, prm]);
 
       const handleCellClick = useCallback((who, index) => {
-        if (who === "mother" && index < 2) return; // Mutterschutz ist fix
+        if (who === "mother" && index < prm.musch) return; // Mutterschutz ist fix
         const set = who === "mother" ? setMother : setFather;
-        set(prev => { const next = [...prev]; next[index] = cycleStatus(prev[index], who === "mother", index); return next; });
-      }, []);
+        set(prev => { const next = [...prev]; next[index] = cycleStatus((who === "mother" ? motherFit : father)[index], who === "mother", index, prm.musch); return next; });
+      }, [motherFit, father, prm.musch]);
 
       const loadParetoPoint = useCallback((c) => {
         setMother(c.plan.mother.slice());
@@ -1329,9 +1489,9 @@
       }, []);
 
       const resetAll = useCallback(() => {
-        setMother(BASELINE_MOTHER.slice());
+        setMother(baselineMother(prm));
         setFather(BASELINE_FATHER.slice());
-      }, []);
+      }, [prm]);
       return html`
         <div style=${{
           fontFamily: "'IBM Plex Sans', 'SF Pro Display', -apple-system, sans-serif",
@@ -1553,11 +1713,12 @@
                   <button key=${i} className=${"lang-seg" + (siblingCount === i ? " active" : "")}
                     onClick=${() => {
                       setSiblingCount(i);
-                      // Beim Wechsel von "zwei oder mehr" auf "eines" faellt die
-                      // Altersgrenze von 72 auf 36 Monate. Ohne das Nachziehen
-                      // stuende der Schieberegler hinter seinem eigenen Maximum.
+                      // Beim Wechsel von "zwei oder mehr" auf "eines" faellt das
+                      // Maximum des Reglers von 72 auf 36 Monate. Ohne das
+                      // Nachziehen stuende er hinter seinem eigenen Maximum.
                       const max = i >= 2 ? EG.siblingLimitTwo : EG.siblingLimitOne;
                       if (siblingAgeMonths > max) setSiblingAgeMonths(max);
+                      if (siblingAge2Months < siblingAgeMonths) setSiblingAge2Months(siblingAgeMonths);
                     }}>${lbl}</button>
                 `)}
               </div>
@@ -1566,15 +1727,30 @@
           <!-- Das Altersfeld erscheint nur, wenn es etwas bewirkt: ohne
                Geschwisterkind gibt es kein Alter zu erfragen. -->
           ${siblingCount > 0 && html`
-            <div style=${{ marginBottom: 24, maxWidth: 420 }}>
-              <div style=${{ fontSize: 11, textTransform: "uppercase", letterSpacing: 1, color: "var(--tool-note)", marginBottom: 6 }}>
-                ${t.surcharge.siblingAgeLabel}
-              </div>
-              <input type="range" min=${0} max=${siblingCount >= 2 ? 72 : 36} step=${1} value=${siblingAgeMonths}
-                onChange=${e => setSiblingAgeMonths(Number(e.target.value))} style=${{ width: "100%" }}/>
-              <div style=${{ fontSize: 12, color: "var(--tool-note)", marginTop: 4 }}>
-                ${t.surcharge.ageValue(siblingAgeMonths)}
-              </div>
+            <div style=${{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(270px, 420px))", alignItems: "end", gap: 16, marginBottom: 24 }}>
+              ${/* Die beiden Regler ziehen einander mit, damit "juengstes" und
+                   "zweitjuengstes" immer zu ihren Werten passen. */
+                [[t.surcharge.siblingAgeLabel, siblingAgeMonths, v => {
+                  setSiblingAgeMonths(v);
+                  if (siblingAge2Months < v) setSiblingAge2Months(v);
+                }]].concat(siblingCount >= 2 ? [[t.surcharge.siblingAge2Label, siblingAge2Months, v => {
+                  setSiblingAge2Months(v);
+                  if (siblingAgeMonths > v) setSiblingAgeMonths(v);
+                }]] : []).map(([label, value, onAge]) => {
+                  const max = siblingCount >= 2 ? EG.siblingLimitTwo : EG.siblingLimitOne;
+                  return html`
+                    <div key=${label}>
+                      <div style=${{ fontSize: 11, textTransform: "uppercase", letterSpacing: 1, color: "var(--tool-note)", marginBottom: 6 }}>
+                        ${label}
+                      </div>
+                      <input type="range" min=${0} max=${max} step=${1} value=${value} aria-label=${label}
+                        onChange=${e => onAge(Number(e.target.value))} style=${{ width: "100%" }}/>
+                      <div style=${{ fontSize: 12, color: "var(--tool-note)", marginTop: 4 }}>
+                        ${t.surcharge.ageValue(value)}${value >= max ? t.surcharge.ageOrOlder : ""}
+                      </div>
+                    </div>
+                  `;
+                })}
             </div>
           `}
 
@@ -1608,13 +1784,13 @@
                         background: "var(--tool-subtle)", minWidth: 38, borderLeft: i === 14 ? "2px dashed var(--tool-border)" : "none",
                       }}>
                         ${label}
-                        ${i < 2 && html`<div style=${{ fontSize: 8, color: PAL.cost, fontWeight: 400 }}>${t.statusLabels.mutterschutz}</div>`}
+                        ${i < prm.musch && html`<div style=${{ fontSize: 8, color: PAL.cost, fontWeight: 400 }}>${t.statusLabels.mutterschutz}</div>`}
                       </th>
                     `)}
                   </tr>
                 </thead>
                 <tbody>
-                  ${[["mother", mother, prm.M], ["father", father, prm.F]].map(([who, plan, P]) => html`
+                  ${[["mother", motherFit, prm.M], ["father", father, prm.F]].map(([who, plan, P]) => html`
                     <tr key=${who}>
                       <td style=${{
                         padding: "6px 12px", fontSize: 12, fontWeight: 600,
@@ -1622,8 +1798,8 @@
                       }}>${who === "mother" ? t.mother : t.father}</td>
                       ${plan.map((status, i) => {
                         const colors = STATUS_COLORS[status];
-                        const fixed = who === "mother" && i < 2;
-                        const amount = status === MU ? P.net
+                        const fixed = who === "mother" && i < prm.musch;
+                        const amount = status === MU ? muschAmount(P, prm, i + 1)
                           : status === "basis" ? egAmount(P, "basis", prm, i + 1)
                           : (status === "plus" || status === "bonus") ? egAmount(P, "plus", prm, i + 1) : null;
                         return html`
@@ -1718,7 +1894,7 @@
                   <div key=${i} style=${{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "flex-end", height: "100%" }}>
                     <div style=${{ display: "flex", flexDirection: "column", justifyContent: "flex-end", width: "100%", height: "100%" }}>
                       <div style=${{
-                        background: STATUS_COLORS[mother[i] === MU ? MU : mother[i] === "basis" ? "basis" : mother[i] === "bonus" ? "bonus" : "plus"].bg,
+                        background: STATUS_COLORS[motherFit[i] === MU ? MU : motherFit[i] === "basis" ? "basis" : motherFit[i] === "bonus" ? "bonus" : "plus"].bg,
                         height: `${mH}%`, borderRadius: "3px 3px 0 0", opacity: d.mAmount > 0 ? 1 : 0,
                       }} />
                       <!-- Gerundet wird der Stapel, nicht das Segment. Beide Hälften
@@ -1848,7 +2024,7 @@
                       <td style=${{ padding: "6px 8px", borderBottom: "1px solid var(--tool-hairline)" }}>${fmt(r.work)}</td>
                       <td style=${{ padding: "6px 8px", borderBottom: "1px solid var(--tool-hairline)", color: PAL.sel }}>${fmt(r.ersatz)}</td>
                       <td style=${{ padding: "6px 8px", borderBottom: "1px solid var(--tool-hairline)" }}>${fmt(r.zvE)}</td>
-                      <td style=${{ padding: "6px 8px", borderBottom: "1px solid var(--tool-hairline)" }}>${fmt(r.est)}</td>
+                      <td style=${{ padding: "6px 8px", borderBottom: "1px solid var(--tool-hairline)" }}>${fmt(r.est + r.soli)}</td>
                       <td style=${{ padding: "6px 8px", borderBottom: "1px solid var(--tool-hairline)", color: PAL.cost }}>${fmt(r.mehrsteuer)}</td>
                       <td style=${{ padding: "6px 8px", borderBottom: "1px solid var(--tool-hairline)", color: PAL.plusText }}>${fmt(r.kindergeld)}</td>
                       <td style=${{ padding: "6px 8px", borderBottom: "1px solid var(--tool-hairline)", fontWeight: 600 }}>${fmt(r.konto)}</td>
