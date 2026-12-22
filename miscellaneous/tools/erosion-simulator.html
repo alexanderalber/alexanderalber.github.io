@@ -801,7 +801,51 @@
       return out;
     }
 
+    /* transp(i) -> true for a fully transparent pixel. Those carry no height: the
+       value hidden under them is often 0 and would open a pit in the terrain.
+       They take the lowest height of the visible ones, as in heightmap-to-stl.
+       Changes data in place -> number of transparent pixels. If all are, data
+       stays as it is. */
+    function fillTransparent(data, transp) {
+      var n = data.length, low = Infinity, count = 0, i;
+      for (i = 0; i < n; i++) {
+        if (transp(i)) count++;
+        else if (data[i] < low) low = data[i];
+      }
+      if (count && count < n) for (i = 0; i < n; i++) if (transp(i)) data[i] = low;
+      return count;
+    }
+
+    function fillFromRGBA8(data, rgba) {
+      return fillTransparent(data, function (i) { return rgba[i * 4 + 3] === 0; });
+    }
+
+    /* img: result of UPNG.decode
+       -> {data Float32Array, width, height, bitDepth, transparent: pixel count} */
     function heightmapFromUPNG(img, toRGBA8) {
+      var hm = heightsFromUPNG(img, toRGBA8), d = new Uint8Array(img.data);
+      var key = img.tabs ? img.tabs.tRNS : null;     // PNG transparency by color key, 0 is a valid key
+      var t = null, src = null;
+      if (img.ctype === 0) {
+        if (key != null) {
+          // heights below 8 bit arrive scaled to 0..255
+          var kv = img.depth < 8 ? key * 255 / ((1 << img.depth) - 1) : key;
+          src = Float32Array.from(hm.data);          // the fill below may write the key value itself
+          t = function (i) { return src[i] === kv; };
+        }
+      } else if (img.depth === 16) {
+        if (img.ctype === 4) t = function (i) { return !d[i * 4 + 2] && !d[i * 4 + 3]; };
+        else if (img.ctype === 6) t = function (i) { return !d[i * 8 + 6] && !d[i * 8 + 7]; };
+        else if (key) t = function (i) {
+          var j = i * 6;
+          return ((d[j] << 8) | d[j + 1]) === key[0] && ((d[j + 2] << 8) | d[j + 3]) === key[1] && ((d[j + 4] << 8) | d[j + 5]) === key[2];
+        };
+      }
+      var count = hm.rgba ? fillFromRGBA8(hm.data, hm.rgba) : t ? fillTransparent(hm.data, t) : 0;
+      return { data: hm.data, width: hm.width, height: hm.height, bitDepth: hm.bitDepth, transparent: count };
+    }
+
+    function heightsFromUPNG(img, toRGBA8) {
       var W = img.width, H = img.height, n = W * H;
       var d = new Uint8Array(img.data);
       var out, i, j;
@@ -833,7 +877,7 @@
         return { data: out, width: W, height: H, bitDepth: 8 };
       }
       var rgba = new Uint8Array(toRGBA8(img)[0]);
-      return { data: lumFromRGBA8(rgba, n), width: W, height: H, bitDepth: 8 };
+      return { data: lumFromRGBA8(rgba, n), width: W, height: H, bitDepth: 8, rgba: rgba };
     }
 
     function formatBytes(b) {
@@ -1099,6 +1143,7 @@
       encodePNG16: encodePNG16,
       sniffFormat: sniffFormat,
       lumFromRGBA8: lumFromRGBA8,
+      fillFromRGBA8: fillFromRGBA8,
       heightmapFromUPNG: heightmapFromUPNG,
       formatBytes: formatBytes
     };
@@ -1115,10 +1160,18 @@
      2026-08-04. The split stays because file and image plumbing is testable on
      its own and has no business in the render path. */
   var EROApp = {
-    /* -> Promise<{data, width, height, bitDepth, name}>, rejects with {code, fmt}.
+    /* -> Promise<{data, width, height, bitDepth, transparent, name}>, rejects with
+       {code, fmt}; code is format, decode or transparent.
        Unlike heightmap-to-stl there is NO vertical flip: the exported PNG must
        round-trip with the same orientation as the uploaded file. */
     decodeFile: async function (file) {
+      const hm = await EROApp.decodePixels(file);
+      if (hm.transparent === hm.width * hm.height) throw { code: 'transparent' };
+      hm.name = file.name;
+      return hm;
+    },
+
+    decodePixels: async function (file) {
       const buf = await file.arrayBuffer();
       const bytes = new Uint8Array(buf);
       const fmt = ERO.sniffFormat(bytes);
@@ -1126,8 +1179,7 @@
       if (fmt === 'png') {
         try {
           const img = UPNG.decode(buf);
-          const hm = ERO.heightmapFromUPNG(img, UPNG.toRGBA8);
-          return { data: hm.data, width: hm.width, height: hm.height, bitDepth: hm.bitDepth, name: file.name };
+          return ERO.heightmapFromUPNG(img, UPNG.toRGBA8);
         } catch (e) { /* fall through to canvas (8 bit) */ }
       }
       const url = URL.createObjectURL(file);
@@ -1144,7 +1196,8 @@
         ctx.drawImage(el, 0, 0);
         const rgba = ctx.getImageData(0, 0, cv.width, cv.height).data;
         const data = ERO.lumFromRGBA8(rgba, cv.width * cv.height);
-        return { data: data, width: cv.width, height: cv.height, bitDepth: 8, name: file.name };
+        const transparent = ERO.fillFromRGBA8(data, rgba);
+        return { data: data, width: cv.width, height: cv.height, bitDepth: 8, transparent: transparent };
       } finally {
         URL.revokeObjectURL(url);
       }
@@ -1319,6 +1372,8 @@
         errFormat: (fmt) => fmt === 'tiff' || fmt === 'exr'
           ? `This looks like a ${fmt.toUpperCase()} file. Please export your heightmap as PNG (16 bit recommended) and try again.`
           : 'This file format is not supported. Please use PNG (8 or 16 bit) or JPEG.',
+        errTransparent: 'This image is fully transparent. It contains no terrain.',
+        transparentNote: (n) => `Fully transparent pixels: ${n}. They carry no height. The simulation puts them at the lowest terrain height, and the export contains them as terrain.`,
         errDecode: 'The image could not be decoded. Please try a different export, ideally a non-interlaced PNG.',
         helpTitle: 'How it works',
         help1h: 'Rain droplets.',
@@ -1422,6 +1477,8 @@
         errFormat: (fmt) => fmt === 'tiff' || fmt === 'exr'
           ? `Das sieht nach einer ${fmt.toUpperCase()}-Datei aus. Bitte die Heightmap als PNG exportieren (16 bit empfohlen) und erneut versuchen.`
           : 'Dieses Dateiformat wird nicht unterstützt. Bitte PNG (8 oder 16 bit) oder JPEG verwenden.',
+        errTransparent: 'Dieses Bild ist vollständig transparent. Es enthält kein Gelände.',
+        transparentNote: (n) => `Vollständig transparente Pixel: ${n}. Sie enthalten keine Höhe. Die Simulation legt sie auf die tiefste Geländehöhe, und der Export enthält sie als Gelände.`,
         errDecode: 'Das Bild ließ sich nicht lesen. Exportiere es erneut, am besten als PNG mit deaktivierter Option „Interlacing“.',
         helpTitle: 'Wie es funktioniert',
         help1h: 'Regentropfen.',
@@ -1675,9 +1732,10 @@
       function onFile(file) {
         setLoadErr(null);
         EROApp.decodeFile(file).then(decoded => {
-          applySource({ data: decoded.data, W: decoded.width, H: decoded.height, bitDepth: decoded.bitDepth, name: decoded.name, demo: false });
+          applySource({ data: decoded.data, W: decoded.width, H: decoded.height, bitDepth: decoded.bitDepth, transparent: decoded.transparent, name: decoded.name, demo: false });
         }).catch(e => {
-          setLoadErr(e && e.code === 'format' ? { code: 'format', fmt: e.fmt } : { code: 'decode' });
+          setLoadErr(e && e.code === 'format' ? { code: 'format', fmt: e.fmt }
+            : { code: e && e.code === 'transparent' ? 'transparent' : 'decode' });
         });
       }
 
@@ -1830,8 +1888,10 @@
           <input type="file" accept=".png,.jpg,.jpeg,image/png,image/jpeg" ref=${fileInput} style=${{ display: 'none' }}
                  onChange=${e => { if (e.target.files[0]) onFile(e.target.files[0]); e.target.value = ''; }} />
           ${loadErr && html`<div className="ero-msg error">
-            ${loadErr.code === 'format' ? T.errFormat(loadErr.fmt) : T.errDecode}
+            ${loadErr.code === 'format' ? T.errFormat(loadErr.fmt)
+              : loadErr.code === 'transparent' ? T.errTransparent : T.errDecode}
           </div>`}
+          ${src && src.transparent > 0 && html`<div className="ero-msg">${T.transparentNote(NUM.format(src.transparent))}</div>`}
 
           ${src && work && html`<div style=${{ marginTop: '1rem' }}>
             <!-- simulation parameters, one card with hairline-separated sections -->
