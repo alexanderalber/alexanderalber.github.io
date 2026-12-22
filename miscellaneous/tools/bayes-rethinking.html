@@ -807,9 +807,7 @@
           });
         },
         rng: function (rng, n, p) {
-          var k = 0;
-          for (var i = 0; i < n; i++) if (rng() < p) k++;
-          return k;
+          return rbinomCount(rng, n, p);
         },
         /* Size is normally a constant or a data column, but nothing forbids a
            model from computing it, so the rule is written out. It needs digamma
@@ -821,7 +819,12 @@
           },
           function (y, n, p) {
             var ip = 1 / p, iq = 1 / (1 - p);
-            return eachSum(y, function (v) { return v * ip - (n - v) * iq; });
+            /* A count of zero drops its term. Once p rounds to 0 or 1 the other
+               factor is Infinity, and 0 * Infinity is NaN, not nothing. */
+            return eachSum(y, function (v) {
+              var f = n - v;
+              return (v === 0 ? 0 : v * ip) - (f === 0 ? 0 : f * iq);
+            });
           }
         ],
         /* No dy: the outcome is a count. A parameter cannot be given a dbinom
@@ -839,12 +842,7 @@
           });
         },
         rng: function (rng, lam) {
-          /* Knuth. Fine for the lambdas a predictive simulation produces; it
-             degrades above lambda 30 or so, which is flagged nowhere because a
-             posterior predictive draw at that rate is still correct, just slow. */
-          var L = Math.exp(-lam), k = 0, p = 1;
-          do { k++; p *= rng(); } while (p > L);
-          return k - 1;
+          return rpoisCount(rng, lam);
         },
         d: [
           function (y, lam) { var il = 1 / lam; return eachSum(y, function (v) { return v * il - 1; }); }
@@ -995,6 +993,111 @@
     };
     /* rethinking calls the scaled-t dt2; accept both spellings. */
     DIST.dt2 = DIST.dstudent;
+
+    /* log(1 + exp(x)) without overflow on either side. */
+    function log1pexp(x) {
+      return x > 0 ? x + Math.log1p(Math.exp(-x)) : Math.log1p(Math.exp(x));
+    }
+
+    /* The binomial on the logit scale, which compileModel uses for the
+       likelihood whenever the probability is written as inv_logit(eta).
+
+       p = inv_logit(eta) rounds to exactly 1 from eta = 37 on. The density in p
+       is then either 0 or -Infinity and its slope is gone, although in eta both
+       are ordinary numbers. Same density, just not computed through p. Not an
+       entry of DIST, because it is not a name anyone can write in a model. */
+    var DBINOM_LOGIT = {
+      args: ['size', 'logit'], level: 1, support: 'count',
+      lp: function (y, n, eta) {
+        if (!(n >= 0)) return -Infinity;
+        var l1 = log1pexp(eta);
+        return eachSum(y, function (v) {
+          if (v < 0 || v > n || v !== Math.round(v)) return -Infinity;
+          return lchoose(n, v) + v * eta - n * l1;
+        });
+      },
+      d: [
+        function (y, n, eta) {
+          var dn = digamma(n + 1), l1 = log1pexp(eta);
+          return eachSum(y, function (v) { return dn - digamma(n - v + 1) - l1; });
+        },
+        function (y, n, eta) {
+          /* v*(1-p) - (n-v)*p rather than v - n*p: both tails keep their
+             digits when p is within rounding of 0 or 1. */
+          var p = 1 / (1 + Math.exp(-eta)), q = 1 / (1 + Math.exp(eta));
+          return eachSum(y, function (v) { return v * q - (n - v) * p; });
+        }
+      ],
+      dy: null
+    };
+
+    /* ---------- counts ----------
+
+       Small counts are drawn the plain way: one uniform per trial for the
+       binomial, Knuth's product for the Poisson. Both cost time proportional to
+       the count, and Knuth's version stops working altogether once exp(-lambda)
+       underflows near 745. Larger counts therefore use Hormann's transformed
+       rejection samplers, which are exact and take constant time: PTRS for the
+       Poisson (Hormann 1993, "The transformed rejection method for generating
+       Poisson random variables") and BTRS for the binomial (Hormann 1993, "The
+       generation of binomial random variates"). */
+    function rpoisCount(rng, lam) {
+      if (!(lam >= 30)) {
+        var L = Math.exp(-lam), k0 = 0, prod = 1;
+        do { k0++; prod *= rng(); } while (prod > L);
+        return k0 - 1;
+      }
+      /* Past this the counts themselves are at the edge of what a double can
+         hold exactly, and the skewness is below 1e-5. */
+      if (lam > 1e10) return Math.round(lam + Math.sqrt(lam) * rnorm1(rng));
+      var ll = Math.log(lam);
+      var b = 0.931 + 2.53 * Math.sqrt(lam), a = -0.059 + 0.02483 * b;
+      var ia = 1.1239 + 1.1328 / (b - 3.4), vr = 0.9277 - 3.6224 / (b - 2);
+      for (;;) {
+        var u = rng() - 0.5, v = rng(), us = 0.5 - Math.abs(u);
+        var k = Math.floor((2 * a / us + b) * u + lam + 0.43);
+        if (us >= 0.07 && v <= vr) return k;
+        if (k < 0 || (us < 0.013 && v > us)) continue;
+        if (Math.log(v * ia / (a / (us * us) + b)) <= k * ll - lam - lgamma(k + 1)) return k;
+      }
+    }
+
+    function rbinomCount(rng, size, p) {
+      /* A fraction of a trial is no trial. It only occurs for a size computed
+         inside a model. */
+      var n = Math.floor(size), k = 0, i;
+      if (!(n > 30)) {
+        for (i = 0; i < n; i++) if (rng() < p) k++;
+        return k;
+      }
+      if (!(p > 0)) return 0;
+      if (p >= 1) return n;
+      if (p > 0.5) return n - rbinomCount(rng, n, 1 - p);
+      var q = 1 - p;
+      if (n * p < 10) {
+        /* Few successes: walk up the distribution function. */
+        var pk = Math.exp(n * Math.log1p(-p)), u0 = rng(), r = p / q;
+        while (u0 > pk && k < n) {
+          u0 -= pk;
+          k++;
+          pk *= r * (n - k + 1) / k;
+        }
+        return k;
+      }
+      var spq = Math.sqrt(n * p * q);
+      var b = 1.15 + 2.53 * spq, a = -0.0873 + 0.0248 * b + 0.01 * p;
+      var c = n * p + 0.5, vr = 0.92 - 4.2 / b, al = (2.83 + 5.1 / b) * spq;
+      var lr = Math.log(p / q), m = Math.floor((n + 1) * p);
+      var h = lgamma(m + 1) + lgamma(n - m + 1);
+      for (;;) {
+        var u = rng() - 0.5, v = rng(), us = 0.5 - Math.abs(u);
+        k = Math.floor((2 * a / us + b) * u + c);
+        if (us >= 0.07 && v <= vr) return k;
+        if (k < 0 || k > n) continue;
+        if (Math.log(v * al / (a / (us * us) + b)) <=
+            h - lgamma(k + 1) - lgamma(n - k + 1) + (k - m) * lr) return k;
+      }
+    }
 
     /* Marsaglia-Tsang, with the shape < 1 boost. Only needed to draw from beta,
        gamma and t in predictive simulation; never on the fitting path. */
@@ -1190,7 +1293,13 @@
         return base;
       }
       function parseUnary() {
-        if (at('op', '-')) { next(); return { tag: 'neg', x: parseUnary() }; }
+        if (at('op', '-')) {
+          next();
+          var nx = parseUnary();
+          /* -20 is a number, not an operation on one. Everything that asks "is
+             this argument a plain number" would otherwise say no. */
+          return nx.tag === 'num' ? { tag: 'num', v: -nx.v } : { tag: 'neg', x: nx };
+        }
         if (at('op', '+')) { next(); return parseUnary(); }
         return parsePow();
       }
@@ -1308,11 +1417,12 @@
           var base = fr[inm];
           if (base === undefined) throw new Error('unknown symbol ' + inm);
           var ix = fidx(fr);
-          var len = ix.n === 1 ? base.n : ix.n;
+          /* As long as the index: a[1] is one value, whatever the length of a. */
+          var len = ix.n;
           var out = ctx.pool.take(len === 1 ? 1 : ctx.n);
           for (var k = 0; k < (len === 1 ? 1 : ctx.n); k++) {
             /* One-based, as in the notation this imitates. */
-            var j = (ix.n === 1 ? ix.d[0] : ix.d[k]) - 1;
+            var j = ix.d[k] - 1;
             out[k] = base.d[j];
           }
           return { n: len, d: out };
@@ -1466,12 +1576,12 @@
           if (baseRaw === undefined) throw new Error('unknown symbol ' + inm);
           var base = baseRaw.g ? baseRaw : tctx.wrap(baseRaw);
           var ix = fidx(fr, tape);
-          var len = ix.n === 1 ? base.n : ix.n;
+          var len = ix.n;
           var cnt = len, out = tctx.take(len);
           var pick = new Int32Array(cnt), k;
           for (k = 0; k < cnt; k++) {
             /* One-based, as in the notation this imitates. */
-            pick[k] = (ix.n === 1 ? ix.d[0] : ix.d[k]) - 1;
+            pick[k] = ix.d[k] - 1;
             out.d[k] = base.d[pick[k]];
           }
           /* Scatter-add, the reverse of a gather. The += is the whole point: an
@@ -1667,6 +1777,11 @@
        fold against, and rewriting it would only add noise to the parameter
        names for nothing. Same for a scalar parameter, which has no funnel by
        construction.
+
+       One more case stays as written: a prior that reads a data column, such as
+       a[g] ~ dnorm(g0 + g1*u, tau), when the model also uses a with an index
+       other than g. The rewrite puts g0 + g1*u in place of a[...], and u is the
+       value of the row's own group g, not of the group that other index names.
        ================================================================ */
 
     /* Replaces every index node reading `name` with the given builder, and
@@ -1705,9 +1820,9 @@
     }
 
     function nonCentre(input) {
-      var renamed = [], i, j;
+      var renamed = [], kept = [], i, j;
       if (!input.some(function (st) { return st.tag === 'stoch' && isHierarchical(st); })) {
-        return { stmts: input, renamed: renamed };
+        return { stmts: input, renamed: renamed, kept: kept };
       }
       /* Work on a copy. compileModel can be handed the same parsed statements
          twice (once per mode, once per chain), and a rewrite that edited them
@@ -1724,12 +1839,50 @@
       var taken = {};
       stmts.forEach(function (st) { taken[st.lhs.name] = true; });
 
+      /* A name with no line of its own is a data column. */
+      var detOf = {};
+      stmts.forEach(function (st) { if (st.tag === 'det') detOf[st.lhs.name] = st; });
+      function readsColumn(nodes) {
+        var queue = [], seenN = {}, v;
+        nodes.forEach(function (nd) { freeVars(nd, queue); });
+        while (queue.length) {
+          v = queue.pop();
+          if (seenN[v]) continue;
+          seenN[v] = true;
+          if (detOf[v]) freeVars(detOf[v].expr, queue);
+          else if (!taken[v]) return true;
+        }
+        return false;
+      }
+      function otherIndex(node, base, index) {
+        if (!node) return false;
+        if (node.tag === 'index') {
+          return (node.name === base && !(node.idx.tag === 'var' && node.idx.name === index)) ||
+            otherIndex(node.idx, base, index);
+        }
+        if (node.tag === 'neg') return otherIndex(node.x, base, index);
+        if (node.tag === 'bin') return otherIndex(node.l, base, index) || otherIndex(node.r, base, index);
+        if (node.tag === 'call') return node.args.some(function (a) { return otherIndex(a, base, index); });
+        return false;
+      }
+
       for (i = 0; i < targets.length; i++) {
         var t = targets[i], base = t.lhs.name;
+        var mu = t.dist.args[0], sd = t.dist.args[1];
+        if (readsColumn([mu, sd])) {
+          var ixn = t.lhs.idx.tag === 'var' ? t.lhs.idx.name : null;
+          var trees = renamed.reduce(function (acc, rn) { return acc.concat([rn.mu, rn.sd]); }, []);
+          stmts.forEach(function (st) {
+            if (st !== t) trees.push(st.tag === 'det' ? st.expr : st.dist);
+          });
+          if (trees.some(function (nd) { return otherIndex(nd, base, ixn); })) {
+            kept.push({ name: base, index: ixn });
+            continue;
+          }
+        }
         var zn = base + '_z';
         while (taken[zn]) zn = zn + '_';
         taken[zn] = true;
-        var mu = t.dist.args[0], sd = t.dist.args[1];
         var seen = { used: false, bare: false };
         var build = function (idxNode) {
           /* abar + z[idx] * tau, with mu and sd copied by reference: they are
@@ -1746,6 +1899,13 @@
           if (st2.tag === 'det') st2.expr = substIndexed(st2.expr, base, build, seen);
           else st2.dist = substIndexed(st2.dist, base, build, seen);
         }
+        /* The formulas already stored for display read the same names. Without
+           this a[g] ~ dnorm(b[g], t1), written above b's own prior, would keep
+           asking for a b that is now called b_z. */
+        renamed.forEach(function (rn) {
+          rn.mu = substIndexed(rn.mu, base, build, seen);
+          rn.sd = substIndexed(rn.sd, base, build, seen);
+        });
         if (seen.bare) {
           throw new ParseError('"' + base + '" is a vector of parameters, so every use of it needs ' +
             'an index, as in ' + base + '[' + (t.lhs.idx.tag === 'var' ? t.lhs.idx.name : 'j') + ']',
@@ -1756,9 +1916,9 @@
         t.lhs = { name: zn, idx: t.lhs.idx };
         t.dist = { tag: 'call', fn: 'dnorm', line: t.line, col: 1,
           args: [{ tag: 'num', v: 0 }, { tag: 'num', v: 1 }] };
-        renamed.push({ from: base, to: zn, mu: mu, sd: sd });
+        renamed.push({ from: base, to: zn, mu: mu, sd: sd, line: t.line });
       }
-      return { stmts: stmts, renamed: renamed };
+      return { stmts: stmts, renamed: renamed, kept: kept };
     }
 
     function compileModel(src, data, opts) {
@@ -1774,10 +1934,22 @@
          there is. */
       var nc = opts.nonCentred === undefined ? true : !!opts.nonCentred;
       var ncRenamed = [];
+      /* The parameters written directly as the spread of a group, as in
+         a[g] ~ dnorm(abar, tau). Read off the model as written, so that both
+         coordinate settings treat them alike. See the links below. */
+      var spreadOf = {};
+      stmts.forEach(function (st0) {
+        if (st0.tag === 'stoch' && isHierarchical(st0) && st0.dist.args[1] &&
+            st0.dist.args[1].tag === 'var') spreadOf[st0.dist.args[1].name] = true;
+      });
       if (nc) {
         var ncr = nonCentre(stmts);
         stmts = ncr.stmts;
         ncRenamed = ncr.renamed;
+        ncr.kept.forEach(function (k0) {
+          warnings.push(k0.name + ' is sampled directly. Its prior reads a data column, and the model ' +
+            'also uses ' + k0.name + ' with an index other than ' + k0.index + '.');
+        });
       }
 
       var cols = data && data.columns ? data.columns : {};
@@ -1898,6 +2070,7 @@
           if (stU.lhs.idx && stU.lhs.idx.tag === 'var' && stU.lhs.idx.name === c) used = true;
           stU.dist.args.forEach(scan);
         }
+        ncRenamed.forEach(function (rnU) { scan(rnU.mu); scan(rnU.sd); });
         return used;
       }
       var usedCols = colNames.filter(usesColumn);
@@ -2036,6 +2209,35 @@
         if (stv.lhs.idx) vecSpec[p] = vecSpecFor(stv, p);
       });
 
+      /* The name the user wrote for a block, which a non-centred rewrite hides. */
+      function writtenName(p) {
+        for (var w = 0; w < ncRenamed.length; w++) if (ncRenamed[w].to === p) return ncRenamed[w].from;
+        return p;
+      }
+
+      /* The columns used as an index, and a check on indices written as plain
+         numbers. Reading past the end of a vector gives NaN and with it a
+         density of zero everywhere, which the optimizer can only report as "no
+         starting point". */
+      var indexCols = {};
+      function scanIndex(nd, line) {
+        if (!nd) return;
+        if (nd.tag === 'index') {
+          freeVars(nd.idx).forEach(function (c) { if (cols[c]) indexCols[c] = true; });
+          var vs = vecSpec[nd.name];
+          if (vs && nd.idx.tag === 'num' &&
+              !(nd.idx.v >= 1 && nd.idx.v <= vs.K && nd.idx.v === Math.floor(nd.idx.v))) {
+            throw new ParseError('"' + writtenName(nd.name) + '" has ' + vs.K + ' levels, so ' +
+              writtenName(nd.name) + '[' + nd.idx.v + '] does not exist', line, 1);
+          }
+          scanIndex(nd.idx, line);
+        } else if (nd.tag === 'neg') scanIndex(nd.x, line);
+        else if (nd.tag === 'bin') { scanIndex(nd.l, line); scanIndex(nd.r, line); }
+        else if (nd.tag === 'call') nd.args.forEach(function (a) { scanIndex(a, line); });
+      }
+      stmts.forEach(function (st8) { scanIndex(st8.tag === 'det' ? st8.expr : st8.dist, st8.line); });
+      Object.keys(vecSpec).forEach(function (p) { indexCols[vecSpec[p].index] = true; });
+
       var pinfo = [];
       params.forEach(function (p) {
         var st3 = stochByName[p];
@@ -2054,13 +2256,25 @@
            a computed bound cannot, because the map would move with the
            parameters, so it falls back to identity and says so. */
         var link = LINKS.identity, linkName = 'identity';
+        /* The spread of a group cannot be negative, whatever its prior allows:
+           dnorm(abar, tau) has no density for tau < 0. So a real-line prior on
+           it, the usual dcauchy(0, 1) or dnorm(0, 1), is read as its positive
+           half, and the parameter gets the log link. That holds in both
+           coordinate settings. In the reparametrized one it is also what keeps
+           the answer right, since abar + z*tau would accept a negative tau and
+           return a posterior mirrored at zero. */
+        var spread = !!spreadOf[p] && !vecSpec[p];
+        var half = false;
         if (dd.support === 'positive') { link = LINKS.log; linkName = 'log'; }
+        else if (dd.support === 'real' && spread) { link = LINKS.log; linkName = 'log'; half = true; }
         else if (dd.support === 'unit') { link = LINKS.logit; linkName = 'logit'; }
         else if (dd.support === 'interval') {
           var a0 = st3.dist.args[0], b0 = st3.dist.args[1];
           if (a0.tag === 'num' && b0.tag === 'num') {
-            link = intervalLink(a0.v, b0.v);
-            linkName = 'interval(' + a0.v + ', ' + b0.v + ')';
+            half = spread && a0.v < 0 && b0.v > 0;
+            var aLo = half ? 0 : a0.v;
+            link = intervalLink(aLo, b0.v);
+            linkName = 'interval(' + aLo + ', ' + b0.v + ')';
           } else {
             warnings.push('The bounds of the prior for ' + p + ' are not plain numbers, so it is fitted ' +
               'without a change of variables. If the posterior sits near a bound the summary will be poor.');
@@ -2074,6 +2288,8 @@
             base: p,
             dist: dname, distArgs: st3.dist.args,
             link: link, linkName: linkName, stmt: st3,
+            /* True where only the positive half of the prior is used. */
+            half: half,
             /* vecOf is the name written in the model, vecLevel the one-based
                level this slot stands for. Both null for an ordinary scalar. */
             vecOf: spec ? p : null,
@@ -2145,15 +2361,108 @@
          broadcasts across rows in the likelihood, and the same machinery does
          both. It is also what makes a genuinely per-level argument such as
          mu[j] work, where the old code silently reduced the value to its first
-         element. */
+         element.
+
+         A DATA COLUMN in such an argument needs one more step. The column has
+         one value per row, the prior wants one per level: in
+         a[g] ~ dnorm(g0 + g1*u, tau) level k needs the u of group k. Reading
+         the column as it stands takes the u of ROW k, which is a different
+         number and raises no error. levelSpec therefore builds a small frame of
+         length K: the index column is 1..K, every other column its value for
+         that level, and the arrow lines the argument reads are computed again
+         from those. A column with two values inside one level has no such value,
+         and that is an error with its name in it.
+
+         A scalar prior is the same thing with a single level. */
+      function levelSpec(shown, K, index, nodes, line) {
+        var queue = [], seenV = {}, v;
+        nodes.forEach(function (nd) { freeVars(nd, queue); });
+        while (queue.length) {
+          v = queue.pop();
+          if (seenV[v]) continue;
+          seenV[v] = true;
+          if (detByName[v]) freeVars(detByName[v].expr, queue);
+        }
+        var use = colNames.filter(function (c) { return seenV[c]; });
+        if (!use.length) return null;
+        var spec = index ? vecSpecByIndex(index) : null;
+        var label = function (k) {
+          var lab = spec && spec.labels && spec.labels[k];
+          return lab === undefined || lab === null ? String(k + 1) : '"' + lab + '"';
+        };
+        var where = 'the prior of "' + shown + (index ? '[' + index + ']' : '') + '"';
+        var ix = index ? cols[index] : null, vals = {};
+        use.forEach(function (c) {
+          var a = new Float64Array(K), have = new Uint8Array(K), r, k;
+          if (c === index) {
+            for (k = 0; k < K; k++) a[k] = k + 1;
+            vals[c] = a;
+            return;
+          }
+          for (r = 0; r < nObs; r++) {
+            k = ix ? ix[r] - 1 : 0;
+            if (!have[k]) { have[k] = 1; a[k] = cols[c][r]; continue; }
+            if (a[k] === cols[c][r]) continue;
+            throw new ParseError(ix
+              ? '"' + c + '" varies within level ' + label(k) + ' of "' + index + '", but ' + where +
+                ' needs one value per level. Use "' + c + '" in the line for the outcome instead, or ' +
+                'give it one value per level in the data'
+              : '"' + c + '" varies from row to row, but ' + where + ' describes a single number. ' +
+                'Use "' + c + '" in the line for the outcome instead', line, 1);
+          }
+          for (k = 0; k < K; k++) {
+            if (!have[k]) {
+              throw new ParseError('level ' + label(k) + ' of "' + index + '" has no usable rows, so "' +
+                c + '" has no value there, and ' + where + ' needs one', line, 1);
+            }
+          }
+          vals[c] = a;
+        });
+        return { cols: vals, dets: sorted.filter(function (d) { return seenV[d]; }) };
+      }
+      function vecSpecByIndex(index) {
+        for (var q in vecSpec) if (vecSpec[q].index === index) return vecSpec[q];
+        return null;
+      }
+      /* compile is compileExpr or compileTape with its context bound, so the
+         level frame exists once and not once per evaluator. */
+      function compileLevel(ls, compile) {
+        if (!ls) return null;
+        var lc = {};
+        Object.keys(ls.cols).forEach(function (c) { lc[c] = { n: ls.cols[c].length, d: ls.cols[c] }; });
+        return { cols: lc, dets: ls.dets.map(function (d) {
+          return { name: d, fn: compile(detByName[d].expr) };
+        }) };
+      }
+      function levelFrame(lv, fr, tape) {
+        if (!lv) return fr;
+        var lf = Object.create(fr), c, i;
+        for (c in lv.cols) lf[c] = lv.cols[c];
+        for (i = 0; i < lv.dets.length; i++) lf[lv.dets[i].name] = lv.dets[i].fn(lf, tape);
+        return lf;
+      }
+
       var priorFns = blocks.map(function (b) {
-        var bctx = b.vec ? { n: b.K, pool: makePool(b.K) } : ctx;
+        var ls = levelSpec(b.name, b.K, b.index, b.distArgs, b.stmt.line);
+        var own = b.vec || !!ls;
+        var bctx = own ? { n: b.K, pool: makePool(b.K) } : ctx;
         return {
-          name: b.name, at: b.at, K: b.K, vec: b.vec, ctx: bctx,
-          dist: DIST[b.dist],
+          name: b.name, at: b.at, K: b.K, vec: b.vec, own: own, ctx: bctx,
+          dist: DIST[b.dist], levels: ls,
+          level: compileLevel(ls, function (e) { return compileExpr(e, bctx); }),
           args: b.distArgs.map(function (a) { return compileExpr(a, bctx); })
         };
       });
+
+      /* The inner expression eta when a dbinom gets its probability as
+         inv_logit(eta), written in place or through an arrow line. */
+      function logitOf(distName, args) {
+        if (distName !== 'dbinom') return null;
+        var a = args[1];
+        while (a.tag === 'var' && detByName[a.name]) a = detByName[a.name].expr;
+        return a.tag === 'call' && (a.fn === 'inv_logit' || a.fn === 'logistic') &&
+          a.args.length === 1 ? a.args[0] : null;
+      }
       var likeFns = outcomes.map(function (o) {
         var st4 = stochByName[o], dd2 = DIST[st4.dist.fn];
         if (!dd2) {
@@ -2164,7 +2473,9 @@
           throw new ParseError('"' + st4.dist.fn + '" takes ' + dd2.args.length + ' arguments (' +
             dd2.args.join(', ') + ') but got ' + st4.dist.args.length, st4.line, 1);
         }
-        return { name: o, dist: dd2, distName: st4.dist.fn, args: st4.dist.args.map(function (a) { return compileExpr(a, ctx); }) };
+        var eta = logitOf(st4.dist.fn, st4.dist.args);
+        return { name: o, dist: eta ? DBINOM_LOGIT : dd2, distName: st4.dist.fn,
+          args: (eta ? [st4.dist.args[0], eta] : st4.dist.args).map(function (a) { return compileExpr(a, ctx); }) };
       });
 
       /* Builds the frame: data columns, then parameters on their natural scale,
@@ -2240,10 +2551,17 @@
         }
         var fr;
         try { fr = frameFor(theta); } catch (e) { return -Infinity; }
+        /* The spread of a rewritten block has to be positive, as dnorm itself
+           demands in the form the user wrote. */
+        for (i = 0; i < dispBlocks.length; i++) {
+          if (!dispBlocks[i].guard) continue;
+          var gv = dispValues(dispBlocks[i], fr).sd;
+          for (j = 0; j < gv.n; j++) if (!(gv.d[j] > 0)) return -Infinity;
+        }
         for (i = 0; i < priorFns.length; i++) {
           var pf = priorFns[i], pv = fr[pf.name];
-          if (pf.vec) pf.ctx.pool.release();
-          var pa = argVals(pf.args, fr);
+          if (pf.own) pf.ctx.pool.release();
+          var pa = argVals(pf.args, levelFrame(pf.level, fr));
           var lpv = sumLogDens(pf.dist, pv.d, pf.K, pa);
           if (!isFinite(lpv)) return -Infinity;
           total += lpv;
@@ -2392,16 +2710,19 @@
            in compileTape reads tctx.n, so the level-length values need no
            separate context the way the forward pool does. That is the payoff of
            the exact-length buffers from the tape's own design. */
-        tPrior = blocks.map(function (b3) {
+        tPrior = blocks.map(function (b3, bi3) {
           var dd6 = DIST[b3.dist];
           if (!dd6.d || !dd6.dy) throw new NoTapeRule('the prior ' + b3.dist);
           return { name: b3.name, at: b3.at, K: b3.K, vec: b3.vec, dist: dd6,
+            level: compileLevel(priorFns[bi3].levels, function (e) { return compileTape(e, tctx); }),
             args: b3.distArgs.map(function (a) { return compileTape(a, tctx); }) };
         });
         tLike = outcomes.map(function (o2) {
           var st7 = stochByName[o2], dd7 = DIST[st7.dist.fn];
           if (!dd7.d) throw new NoTapeRule('the likelihood ' + st7.dist.fn);
-          return { name: o2, dist: dd7, args: st7.dist.args.map(function (a) { return compileTape(a, tctx); }) };
+          var eta2 = logitOf(st7.dist.fn, st7.dist.args);
+          return { name: o2, dist: eta2 ? DBINOM_LOGIT : dd7,
+            args: (eta2 ? [st7.dist.args[0], eta2] : st7.dist.args).map(function (a) { return compileTape(a, tctx); }) };
         });
       } catch (e) {
         if (!(e instanceof NoTapeRule)) throw e;
@@ -2479,7 +2800,8 @@
 
         for (i = 0; i < tPrior.length; i++) {
           var pf2 = tPrior[i], pav = new Array(pf2.args.length), a2;
-          for (a2 = 0; a2 < pf2.args.length; a2++) pav[a2] = pf2.args[a2](fr, tape);
+          var lf3 = levelFrame(pf2.level, fr, tape);
+          for (a2 = 0; a2 < pf2.args.length; a2++) pav[a2] = pf2.args[a2](lf3, tape);
           seedDist(pf2.dist, bnodes[i].d, pf2.K, pav, bnodes[i]);
         }
         for (i = 0; i < tLike.length; i++) {
@@ -2526,9 +2848,25 @@
       var dispBlocks = ncRenamed.map(function (rn) {
         var b6 = null, k6;
         for (k6 = 0; k6 < blocks.length; k6++) if (blocks[k6].name === rn.to) b6 = blocks[k6];
+        /* mu and sd are the arguments of a prior over levels, so they are read
+           on the level frame, exactly as the direct form reads them. */
+        var ls6 = levelSpec(rn.from, b6.K, b6.index, [rn.mu, rn.sd], rn.line);
+        var dctx = { n: b6.K, pool: makePool(b6.K) };
+        /* No check needed where the spread is a literal or a parameter that its
+           own link already keeps positive. */
+        var safe = false;
+        if (rn.sd.tag === 'var') {
+          pinfo.forEach(function (pi6) {
+            if (pi6.base === rn.sd.name && !pi6.vecOf && pi6.linkName !== 'identity') {
+              safe = !/^interval\(-/.test(pi6.linkName);
+            }
+          });
+        }
         return {
           from: rn.from, to: rn.to, at: b6.at, K: b6.K, labels: b6.labels,
-          muFn: compileExpr(rn.mu, ctx), sdFn: compileExpr(rn.sd, ctx),
+          ctx: dctx, levels: ls6, guard: !safe,
+          level: compileLevel(ls6, function (e) { return compileExpr(e, dctx); }),
+          muFn: compileExpr(rn.mu, dctx), sdFn: compileExpr(rn.sd, dctx),
           names: (function () {
             var out = [], j6;
             for (j6 = 0; j6 < b6.K; j6++) {
@@ -2539,6 +2877,12 @@
           })()
         };
       });
+
+      function dispValues(db, fr) {
+        db.ctx.pool.release();
+        var lf = levelFrame(db.level, fr);
+        return { mu: db.muFn(lf), sd: db.sdFn(lf) };
+      }
 
       /* The names as the user will see them, which differ from pinfo's only
          where a block was non-centred. */
@@ -2565,7 +2909,7 @@
         var fr = frameFor(theta);
         for (i8 = 0; i8 < dispBlocks.length; i8++) {
           var db2 = dispBlocks[i8];
-          var mv = db2.muFn(fr), sv = db2.sdFn(fr);
+          var dv8 = dispValues(db2, fr), mv = dv8.mu, sv = dv8.sd;
           for (j8 = 0; j8 < db2.K; j8++) {
             res[db2.at + j8] = mv.d[mv.n === 1 ? 0 : j8] + res[db2.at + j8] * sv.d[sv.n === 1 ? 0 : j8];
           }
@@ -2585,6 +2929,7 @@
                unconstrained scale, which is a sane point for every link here. */
             var consts = pi2.distArgs.map(function (a) { return a.tag === 'num' ? a.v : null; });
             if (consts.indexOf(null) < 0) x = dd3.rng.apply(null, [rng].concat(consts));
+            if (pi2.half && x !== null) x = Math.abs(x);
           } catch (e) { x = null; }
           var u = x === null ? 0 : pi2.link.to(x);
           if (!isFinite(u)) u = 0;
@@ -2686,6 +3031,18 @@
         names: pinfo.map(function (pi4) { return pi4.name; }),
         blocks: blocks,
         likeSpec: likeSpec,
+        /* Does a computed node read data only, and no parameter? */
+        dataOnly: function (name) {
+          var queue = [name], seenD = {}, v;
+          while (queue.length) {
+            v = queue.pop();
+            if (seenD[v]) continue;
+            seenD[v] = true;
+            if (detByName[v]) freeVars(detByName[v].expr, queue);
+            else if (!cols[v]) return false;
+          }
+          return true;
+        },
         outcome: outcomes[0],
         outcomes: outcomes,
         detNames: sorted,
@@ -2698,6 +3055,9 @@
         nDropped: nDropped,
         rows: rows,
         usedCols: usedCols,
+        /* The columns whose values are codes rather than quantities, because
+           something is indexed by them. */
+        indexCols: colNames.filter(function (c) { return indexCols[c]; }),
         /* The columns the model actually fitted on, already subset. Same objects
            the target function reads, not a copy: a test that checks the subset
            has to check the buffers that were used, or it checks nothing. */
@@ -2751,6 +3111,8 @@
                rewrite was applied. */
             disp: dispBlocks.map(function (db) {
               return { from: db.from, to: db.to, at: db.at, K: db.K, names: db.names,
+                /* The level frame as numbers, or null: { cols, dets }. */
+                levels: db.levels,
                 mu: (function () {
                   for (var i = 0; i < ncRenamed.length; i++) {
                     if (ncRenamed[i].to === db.to) return ncRenamed[i].mu;
@@ -3027,6 +3389,10 @@
         var t = typ && isFinite(typ[i]) && typ[i] > 0 ? typ[i] : 1;
         h[i] = 1.22e-4 * Math.max(t, 1e-4 * Math.max(1, Math.abs(x[i])));
       }
+      /* The roundoff of f grows with its size, and that size grows with the
+         number of rows. The fourth root of it is the matching step. */
+      var grow = Math.pow(Math.max(1, Math.abs(f(x))), 0.25);
+      if (isFinite(grow)) for (i = 0; i < n; i++) h[i] *= grow;
       var xs = Float64Array.from(x);
       function fAt(mods) {
         for (var k = 0; k < mods.length; k += 2) xs[mods[k]] += mods[k + 1];
@@ -3060,6 +3426,45 @@
       for (i = 0; i < n; i++) for (j = i + 1; j < n; j++) {
         var m2 = 0.5 * (H[i * n + j] + H[j * n + i]);
         H[i * n + j] = m2; H[j * n + i] = m2;
+      }
+      return H;
+    }
+
+    /* The Hessian as central differences of the analytic gradient, which is what
+       every model with a derivative tape uses.
+
+       numHessian above subtracts nearly equal values of the log posterior and
+       divides by h squared. At 150,000 rows that value is around -500,000, its
+       roundoff is around 1e-10, and at a step of 1e-4 sd the difference being
+       measured is 1e-8. The standard errors came out up to 40 percent wrong,
+       with nothing to show for it. A first difference of the gradient divides
+       by h once, so it keeps about ten digits at that size. */
+    function gradHessian(f, gf, x, typ) {
+      var n = x.length, H = new Float64Array(n * n), i, j;
+      var xs = Float64Array.from(x), g = [];
+      for (i = 0; i < 4; i++) g.push(new Float64Array(n));
+      for (i = 0; i < n; i++) {
+        var t = typ && isFinite(typ[i]) && typ[i] > 0 ? typ[i] : 1;
+        var h = 1e-3 * Math.max(t, 1e-4 * Math.max(1, Math.abs(x[i])));
+        var steps = [h, -h, 2 * h, -2 * h], ok = true, k;
+        for (k = 0; k < 4; k++) {
+          xs[i] = x[i] + steps[k];
+          /* The slope of a bounded density says nothing about the bound. The
+             value does, and a mode sitting on one has to be reported. */
+          if (!isFinite(f(xs))) ok = false;
+          else gf(xs, g[k]);
+        }
+        xs[i] = x[i];
+        for (j = 0; j < n; j++) {
+          /* Richardson again: (4 A(h) - A(2h)) / 3. */
+          H[i * n + j] = ok
+            ? (4 * (g[0][j] - g[1][j]) / (2 * h) - (g[2][j] - g[3][j]) / (4 * h)) / 3
+            : NaN;
+        }
+      }
+      for (i = 0; i < n; i++) for (j = i + 1; j < n; j++) {
+        var m = 0.5 * (H[i * n + j] + H[j * n + i]);
+        H[i * n + j] = m; H[j * n + i] = m;
       }
       return H;
     }
@@ -3218,7 +3623,7 @@
         var hv = best.Hinv ? best.Hinv[i * P + i] : 1;
         typ[i] = hv > 0 && isFinite(hv) ? Math.sqrt(hv) : 1;
       }
-      var H = numHessian(f, best.x, typ, opts);
+      var H = model.hasTape ? gradHessian(f, gf, best.x, typ) : numHessian(f, best.x, typ, opts);
       var cur = analyzeCurvature(H, model.names, !!opts.ridge);
       if (!cur.ok) {
         return { ok: false, kind: cur.kind, message: cur.message, messages: messages,
@@ -3880,7 +4285,8 @@
         }
       }
       return { S: S, P: P, raw: raw, natural: nat,
-        names: model.displayNames || model.names, nChains: chains.length };
+        names: model.displayNames || model.names, rawNames: model.names,
+        derived: model.derivedSlot || null, nChains: chains.length };
     }
 
     /* The series of one coordinate, one array per chain. Everything above takes
@@ -3941,28 +4347,47 @@
     }
 
     /* Posterior correlation from draws rather than from a covariance matrix, so
-       the correlations tab says something in both modes. */
+       the correlations tab says something in both modes.
+
+       On the fitted scale, like mean and sd in the summary, with the one
+       exception the summary makes too: a parameter rebuilt from standardized
+       offsets is correlated as itself. Its raw column is z, and the correlation
+       of z under the name of a can even have the other sign. */
     function sampleCor(samples) {
       var P = samples.P, S = samples.S, i, j, s;
+      var src = shownColumns(samples);
       var mean = new Float64Array(P), sd = new Float64Array(P);
       for (i = 0; i < P; i++) {
         var m = 0;
-        for (s = 0; s < S; s++) m += samples.raw[s * P + i];
+        for (s = 0; s < S; s++) m += src[s * P + i];
         mean[i] = m / S;
         var v = 0;
-        for (s = 0; s < S; s++) { var d = samples.raw[s * P + i] - mean[i]; v += d * d; }
+        for (s = 0; s < S; s++) { var d = src[s * P + i] - mean[i]; v += d * d; }
         sd[i] = Math.sqrt(v / (S - 1));
       }
       var R = new Float64Array(P * P);
       for (i = 0; i < P; i++) {
         for (j = 0; j < P; j++) {
           var cv = 0;
-          for (s = 0; s < S; s++) cv += (samples.raw[s * P + i] - mean[i]) * (samples.raw[s * P + j] - mean[j]);
+          for (s = 0; s < S; s++) cv += (src[s * P + i] - mean[i]) * (src[s * P + j] - mean[j]);
           cv /= (S - 1);
           R[i * P + j] = (sd[i] > 0 && sd[j] > 0) ? cv / (sd[i] * sd[j]) : NaN;
         }
       }
       return R;
+    }
+
+    /* The draws in the units the summary reports: the fitted scale, except for
+       a reconstructed parameter, which has none and is shown as itself. */
+    function shownColumns(samples) {
+      var der = samples.derived;
+      if (!der || der.indexOf(true) < 0) return samples.raw;
+      var out = Float64Array.from(samples.raw), P = samples.P;
+      for (var i = 0; i < P; i++) {
+        if (!der[i]) continue;
+        for (var s = 0; s < samples.S; s++) out[s * P + i] = samples.natural[s * P + i];
+      }
+      return out;
     }
 
     /* The paragraph a reader has to see before believing anything else on the
@@ -4019,12 +4444,19 @@
 
     /* Thinning for the trace plot. A thousand points per chain is more points
        than the plot is wide, and drawing them costs more than the transitions
-       that produced them. Every k-th draw, k chosen so about 400 survive. */
-    function traceSeries(chains, i, maxPoints) {
-      var mp = maxPoints || 400;
+       that produced them. Every k-th draw, k chosen so about 400 survive.
+
+       With `samples`, the pooled draws of the same chains, a reconstructed
+       parameter is traced as itself and not as the offset behind it. */
+    function traceSeries(chains, i, maxPoints, samples) {
+      var mp = maxPoints || 400, at = 0;
+      var der = !!(samples && samples.derived && samples.derived[i]);
       return chains.map(function (ch) {
         var step = Math.max(1, Math.ceil(ch.S / mp)), out = [];
-        for (var s = 0; s < ch.S; s += step) out.push(ch.draws[s * ch.P + i]);
+        for (var s = 0; s < ch.S; s += step) {
+          out.push(der ? samples.natural[(at + s) * samples.P + i] : ch.draws[s * ch.P + i]);
+        }
+        at += ch.S;
         return out;
       });
     }
@@ -4509,7 +4941,7 @@
 
       return {
         P: P, nTotal: samples.P, probs: probs,
-        names: samples.names.slice(0, P),
+        names: (opts.scale === 'raw' && samples.rawNames || samples.names).slice(0, P),
         marg: marg, panels: panels, nDivergent: nDiv, normals: normals,
         pts: thin, div: opts.divergent ? divCols : null,
         scale: opts.scale === 'raw' ? 'raw' : 'natural'
@@ -4530,7 +4962,8 @@
         else for (i = 0; i < P; i++) dv[i] = model.params[i].link.from(tmp[i]);
         for (i = 0; i < P; i++) nat[s * P + i] = dv[i];
       }
-      return { S: S, P: P, raw: raw, natural: nat, names: model.displayNames || model.names };
+      return { S: S, P: P, raw: raw, natural: nat, names: model.displayNames || model.names,
+        rawNames: model.names, derived: model.derivedSlot || null };
     }
 
     /* The summary table. Everything is reported on the scale the model is fitted
@@ -4586,12 +5019,22 @@
        quap replaces the posterior with a Gaussian at its mode. Sometimes that is
        exact, often it is close, and occasionally it is badly wrong, and the tool
        has no business staying quiet about which case it is in. So: walk each
-       parameter along a grid with the others held at the mode, normalize, and
-       compare the resulting mean and interval against what the Gaussian claims.
+       parameter along a grid, let the others follow, normalize, and compare the
+       resulting mean and interval against what the Gaussian claims.
 
-       This is a profile, not a marginal, so it is not a substitute for real
+       "Let the others follow" is the part that matters. With the others held at
+       the mode the walk measures how wide the parameter is GIVEN the others, and
+       quap reports how wide it is overall. For an intercept and a slope on an
+       uncentred predictor those differ by a factor of ten, and an exactly
+       Gaussian posterior came out as "poor". So the walk runs along the line on
+       which the Gaussian itself places the others: when parameter i moves by
+       delta, parameter j moves by delta * cov[j,i] / cov[i,i]. Along that line a
+       truly Gaussian posterior falls off with exactly the marginal sd, whatever
+       the correlations are, and anything else shows up as a difference.
+
+       This is still a line and not a marginal, so it is not a substitute for real
        sampling. It catches the failure it is aimed at, which is a posterior that
-       is visibly skewed or bounded in one coordinate.
+       is visibly skewed or bounded, or a ridge that bends away from the line.
        ================================================================ */
     function gridCheck(model, fit, opts) {
       opts = opts || {};
@@ -4605,10 +5048,13 @@
         var xs = new Float64Array(K), ls = new Float64Array(K), k;
         for (k = 0; k < K; k++) {
           var xv = x0 + (2 * k / (K - 1) - 1) * span * sd;
-          xs[k] = xv; x[i] = xv;
+          xs[k] = xv;
+          for (var jj = 0; jj < P; jj++) {
+            x[jj] = fit.mode[jj] + (xv - x0) * fit.cov[jj * P + i] / fit.cov[i * P + i];
+          }
+          x[i] = xv;
           ls[k] = model.logp(x);
         }
-        x[i] = x0;
         var norm = logSumExp(ls);
         var w = new Float64Array(K), tot = 0;
         for (k = 0; k < K; k++) { w[k] = Math.exp(ls[k] - norm); tot += w[k]; }
@@ -4617,11 +5063,19 @@
         for (k = 0; k < K; k++) mean += xs[k] * w[k] / tot;
         var varr = 0;
         for (k = 0; k < K; k++) varr += w[k] / tot * (xs[k] - mean) * (xs[k] - mean);
-        var cum = 0, glo = xs[0], ghi = xs[K - 1], haveLo = false;
+        /* Each grid point stands for the cell around it, so the distribution
+           function at the point itself has half of that cell below it. Read
+           between the points, the ends are not rounded to the grid. */
+        var cum = 0, prevC = 0, glo = xs[0], ghi = xs[K - 1], haveLo = false;
         for (k = 0; k < K; k++) {
+          var midC = cum + 0.5 * w[k] / tot;
+          var at = function (q) {
+            return k === 0 ? xs[0] : xs[k - 1] + (xs[k] - xs[k - 1]) * (q - prevC) / (midC - prevC);
+          };
+          if (!haveLo && midC >= qlo) { glo = at(qlo); haveLo = true; }
+          if (midC >= qhi) { ghi = at(qhi); break; }
           cum += w[k] / tot;
-          if (!haveLo && cum >= qlo) { glo = xs[k]; haveLo = true; }
-          if (cum >= qhi) { ghi = xs[k]; break; }
+          prevC = midC;
         }
         var z = qnorm(qhi);
         var qLo = x0 - z * sd, qHi = x0 + z * sd;
@@ -4650,6 +5104,9 @@
     /* Values of a deterministic node over the posterior, optionally at data the
        model has not seen. The equivalent of rethinking's link(). */
     function linkNode(model, samples, nodeName, newCols, maxDraws) {
+      /* Here and below: fewer draws than there are means an even sweep over all
+         chains. The first ones would be chain 1 alone, or chains 1 and 2. */
+      samples = thinSamples(samples, maxDraws);
       var S = Math.min(samples.S, maxDraws || samples.S), P = samples.P;
       var th = new Float64Array(P), rows = [];
       var first = null;
@@ -4694,16 +5151,34 @@
         return out;
       }
       var col = model.cols && model.cols[a0];
-      if (!col) return null;
-      for (i = 0; i < n; i++) out[i] = col[i];
+      if (!col) {
+        /* Eine Rechnung im Modell, etwa dbinom(2*pairs, p). Solange sie nur
+           Daten liest, ist sie so gut wie eine Spalte. Haengt sie an einem
+           Parameter, gibt es keine feste Versuchszahl. */
+        if (!model.dataOnly || !model.dataOnly(a0)) return null;
+        col = model.nodeValues(model.initial(1), a0);
+        if (!col) return null;
+      }
+      for (i = 0; i < n; i++) out[i] = col[col.length === 1 ? 0 : i];
       return out;
     }
 
     /* Draws of the outcome itself, so observation noise is included. The
-       equivalent of sim(). */
-    function simOutcome(model, samples, newCols, maxDraws, seed, outcome) {
+       equivalent of sim().
+
+       The noise gets a stream of its own. The posterior draws come from a
+       generator seeded with the same number, and with the same stream the
+       scatter of an observation would repeat the normals that made the
+       parameters.
+
+       opts.proportion, for a dbinom outcome: each count divided by the number of
+       trials it was drawn with. This has to happen draw by draw. With unequal
+       trials there is no single number to divide the finished band by. */
+    function simOutcome(model, samples, newCols, maxDraws, seed, outcome, opts) {
+      samples = thinSamples(samples, maxDraws);
       var S = Math.min(samples.S, maxDraws || samples.S), P = samples.P;
-      var rng = makeRng((seed === undefined ? 11 : seed) >>> 0);
+      var rng = makeRng(((seed === undefined ? 11 : seed) ^ 0x5F356495) >>> 0);
+      var prop = !!(opts && opts.proportion);
       var spec = model.likeSpec(outcome);
       var th = new Float64Array(P), rows = [];
       for (var s = 0; s < S; s++) {
@@ -4720,6 +5195,7 @@
             return a.length === 1 ? a[0] : a[r];
           });
           row[r] = spec.dist.rng.apply(null, [rng].concat(ra));
+          if (prop) row[r] = ra[0] >= 1 ? row[r] / Math.floor(ra[0]) : NaN;
         }
         rows.push(row);
       }
@@ -4757,6 +5233,7 @@
       if (!spec.muNode) return null;
       var conv = spec.dist && spec.dist.onOutcomeScale;
       if (!conv) return linkNode(model, samples, spec.muNode, newCols, maxDraws);
+      samples = thinSamples(samples, maxDraws);
       var S = Math.min(samples.S, maxDraws || samples.S), P = samples.P;
       var th = new Float64Array(P), rows = [];
       for (var s = 0; s < S; s++) {
@@ -4849,6 +5326,7 @@
        ================================================================ */
 
     function logLikMatrix(model, samples, maxDraws) {
+      samples = thinSamples(samples, maxDraws);
       var S = Math.min(samples.S, maxDraws || samples.S), P = samples.P;
       var n = model.nObs, th = new Float64Array(P);
       var M = new Float64Array(S * n), row = new Float64Array(n);
@@ -4932,8 +5410,11 @@
       khat /= n;
       var sigma = -khat / bhat;
       /* The weakly informative prior on k that Vehtari et al. use, which keeps a
-         small tail sample from producing an absurd k. */
-      khat = khat * n / (n + 5) + 0.5 * 5 / (n + 5);
+         small tail sample from producing an absurd k: 10 pseudo-observations at
+         k = 0.5. The 10 is from the source of the loo package, adjust_k_wip in
+         R/gpdfit.R (v2.6.0), and gpdfit in R/gpd.R of the posterior package,
+         which loo uses now. Both read on 2026-12-23. */
+      khat = khat * n / (n + 10) + 0.5 * 10 / (n + 10);
       return { k: khat, sigma: sigma };
     }
 
@@ -5068,7 +5549,8 @@
           /* A whole number has to stay a float, or an integer division or an
              integer power silently changes the arithmetic. */
           var v = nd.v;
-          return { s: (Number.isInteger(v) ? v.toFixed(1) : String(v)), prec: 4 };
+          /* A negative literal binds like a minus sign: -2.0 ** 2.0 is -4. */
+          return { s: (Number.isInteger(v) && Math.abs(v) < 1e15 ? v.toFixed(1) : String(v)), prec: v < 0 ? 2 : 4 };
         }
         if (nd.tag === 'var') {
           if (env.par[nd.name] !== undefined) {
@@ -5080,16 +5562,25 @@
                perfectly plausible wrong answer for any bounded parameter. */
             return { s: 'nat[:, ' + b.at + ':' + (b.at + 1) + ']', prec: 4 };
           }
-          if (env.det[nd.name] !== undefined) return { s: '_' + nd.name, prec: 4 };
-          if (env.col[nd.name] !== undefined) return { s: 'd_' + nd.name, prec: 4 };
+          /* The identifier toPython chose, or the plain prefix when the
+             environment does not name one. */
+          var de = env.det[nd.name], ce = env.col[nd.name];
+          if (de !== undefined) return { s: typeof de === 'string' ? de : '_' + nd.name, prec: 4 };
+          if (ce !== undefined) return { s: typeof ce === 'string' ? ce : 'd_' + nd.name, prec: 4 };
           throw new Error('"' + nd.name + '" is not a parameter, a computed node or a data column');
         }
         if (nd.tag === 'index') {
           var bb = env.par[nd.name];
           if (!bb) throw new Error('"' + nd.name + '" is indexed but is not a parameter');
+          /* A plain number names one level, which is a column of the draws. */
+          if (nd.idx.tag === 'num') {
+            var one = bb.at + nd.idx.v - 1;
+            return { s: 'nat[:, ' + one + ':' + (one + 1) + ']', prec: 4 };
+          }
           /* The index expression is one-based in the model language and
              zero-based in numpy, and it has to be an integer to index with. */
           var ix = emit(nd.idx, 0);
+          if (!freeVars(nd.idx).length) ix = 'np.asarray(' + ix + ')';
           return { s: 'nat[:, ' + bb.at + ':' + (bb.at + bb.K) + '][:, (' + ix +
             ').astype(np.intp).ravel() - 1]', prec: 4 };
         }
@@ -5162,7 +5653,34 @@
     }
 
     function pyStr(x) {
-      return '"' + String(x).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+      return '"' + String(x).replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+        .replace(/\n/g, '\\n').replace(/\r/g, '\\r') + '"';
+    }
+
+    /* Text inside the module docstring: a backslash or a triple quote in a model
+       comment would otherwise end the string or change it. */
+    function pyDoc(x) {
+      return String(x).replace(/\\/g, '\\\\').replace(/"{3}/g, '\\"\\"\\"');
+    }
+
+    /* Python identifiers for names of the model language, which allows dots:
+       body.weight is an ordinary column there and an attribute access here.
+       Every character Python does not take becomes an underscore, and since that
+       can make two names equal (a.b and a_b), a name already given away gets a
+       number. The prefix keeps the result clear of keywords, `taken` of the
+       names the generated file uses itself. */
+    function pyNames(names, prefix, taken) {
+      var out = {};
+      /* Names that need no change come first, so that a_b stays a_b and it is
+         a.b that gets the number. */
+      names.slice().sort(function (a, b) { return /\./.test(a) - /\./.test(b); })
+        .forEach(function (nm) {
+          var base = prefix + String(nm).replace(/[^A-Za-z0-9_]/g, '_'), id = base, k = 2;
+          while (taken[id]) id = base + '_' + (k++);
+          taken[id] = true;
+          out[nm] = id;
+        });
+      return out;
     }
 
     /* The generator itself.
@@ -5176,8 +5694,28 @@
       var P = model.nPar;
       var env = { par: {}, det: {}, col: {} };
       sp.blocks.forEach(function (b) { env.par[b.name] = b; });
-      sp.det.forEach(function (d) { env.det[d.name] = true; });
-      sp.columns.forEach(function (c) { env.col[c] = true; });
+      var takenPy = { _inv_logit: true, _logit: true, _natural: true, _displayed: true,
+        _frame: true, _lv: true, _c: true, _m: true, _bad: true };
+      (sp.disp || []).forEach(function (db, di) {
+        takenPy['_mu' + di] = true; takenPy['_sd' + di] = true;
+      });
+      env.det = pyNames(sp.det.map(function (d) { return d.name; }), '_', takenPy);
+      env.col = pyNames(sp.columns, 'd_', takenPy);
+
+      /* Is a computed node needed for these expressions, directly or through
+         another node? */
+      function usedIn(name, nodes) {
+        var queue = [], seenP = {}, v;
+        nodes.forEach(function (nd) { freeVars(nd, queue); });
+        while (queue.length) {
+          v = queue.pop();
+          if (v === name) return true;
+          if (seenP[v]) continue;
+          seenP[v] = true;
+          sp.det.forEach(function (d) { if (d.name === v) freeVars(d.expr, queue); });
+        }
+        return false;
+      }
 
       var lines = [];
       var W = function (t) { lines.push(t === undefined ? '' : t); };
@@ -5186,13 +5724,13 @@
       var title = opts.name ? String(opts.name) : 'model';
       var isNuts = !!fit.draws;
 
-      W('"""' + title + ': a fitted Bayesian model, exported from Quap Lab.');
+      W('"""' + pyDoc(title) + ': a fitted Bayesian model, exported from Quap Lab.');
       W();
       W('    https://alber.me/miscellaneous/tools/bayes-rethinking.html');
       W();
       W('The model, as it was written:');
       W();
-      String(opts.source || '').split('\n').forEach(function (l) { W('    ' + l); });
+      String(opts.source || '').split('\n').forEach(function (l) { W('    ' + pyDoc(l)); });
       W();
       if (isNuts) {
         W('Fitted by Hamiltonian Monte Carlo (NUTS). The posterior below is the');
@@ -5228,9 +5766,11 @@
       var likes = sp.likes || [{ outcome: sp.outcome, dist: sp.like.dist, args: sp.like.args }];
       var fnNames = ['median', 'mean', 'interval', 'percentiles', 'samples'];
       var allNames = fnNames.slice();
+      var sfxOf = likes.length > 1
+        ? pyNames(likes.map(function (lk) { return lk.outcome; }), '_', {}) : {};
       if (likes.length > 1) {
         likes.forEach(function (lk) {
-          fnNames.forEach(function (fn) { allNames.push(fn + '_' + lk.outcome); });
+          fnNames.forEach(function (fn) { allNames.push(fn + sfxOf[lk.outcome]); });
         });
       }
       W('__all__ = [' + allNames.map(pyStr).join(', ') + ',');
@@ -5358,6 +5898,25 @@
         W('    nat = _natural(th)');
         W('    out = nat.copy()');
         sp.disp.forEach(function (db, di) {
+          /* A data column in a group's prior has one value per level, and those
+             values belong to the fitted groups, not to the rows of some new
+             input. So they are written out here. */
+          if (db.levels) {
+            Object.keys(db.levels.cols).forEach(function (c) {
+              W('    ' + env.col[c] + ' = np.array([' +
+                Array.prototype.slice.call(db.levels.cols[c]).map(pyNum).join(', ') + '])[None, :]' +
+                '  # ' + c + ', one value per level');
+            });
+            db.levels.dets.forEach(function (dn) {
+              sp.det.forEach(function (d) {
+                if (d.name === dn) W('    ' + env.det[dn] + ' = ' + pyExpr(d.expr, env));
+              });
+            });
+          } else {
+            sp.det.forEach(function (d) {
+              if (usedIn(d.name, [db.mu, db.sd])) W('    ' + env.det[d.name] + ' = ' + pyExpr(d.expr, env));
+            });
+          }
           W('    _mu' + di + ' = ' + pyExpr(db.mu, env));
           W('    _sd' + di + ' = ' + pyExpr(db.sd, env));
           W('    out[:, ' + db.at + ':' + (db.at + db.K) + '] = (_mu' + di +
@@ -5393,17 +5952,17 @@
           W('        if _bad:');
           W('            raise ValueError(' + pyStr('unknown level in ' + c + ': ') + ' + repr(_bad)');
           W('                             + ' + pyStr(', known: ') + ' + repr(_lv))');
-          W('        d_' + c + ' = _c.map(_m).to_numpy(dtype=float)[None, :]');
+          W('        ' + env.col[c] + ' = _c.map(_m).to_numpy(dtype=float)[None, :]');
           W('    else:');
-          W('        d_' + c + ' = np.asarray(_c, dtype=float)[None, :]');
+          W('        ' + env.col[c] + ' = np.asarray(_c, dtype=float)[None, :]');
         } else {
-          W('    d_' + c + ' = np.asarray(df[' + pyStr(c) + '], dtype=float)[None, :]');
+          W('    ' + env.col[c] + ' = np.asarray(df[' + pyStr(c) + '], dtype=float)[None, :]');
         }
       });
       W('    out = {}');
       sp.det.forEach(function (d) {
-        W('    _' + d.name + ' = ' + pyExpr(d.expr, env));
-        W('    out[' + pyStr(d.name) + '] = np.broadcast_to(_' + d.name + ', (th.shape[0], n))');
+        W('    ' + env.det[d.name] + ' = ' + pyExpr(d.expr, env));
+        W('    out[' + pyStr(d.name) + '] = np.broadcast_to(' + env.det[d.name] + ', (th.shape[0], n))');
       });
       /* The arguments of the outcome's distribution belong here rather than in
          samples(), because this is the scope where the computed nodes and the
@@ -5454,7 +6013,7 @@
       var multi = likes.length > 1;
       var muLevels = [];
       likes.forEach(function (lk, li) {
-        var sfx = multi ? '_' + lk.outcome : '';
+        var sfx = multi ? sfxOf[lk.outcome] : '';
         var lvAt = DIST[lk.dist] && DIST[lk.dist].level ? DIST[lk.dist].level : 0;
         var a0 = lk.args[lvAt];
         var lvNode = a0 && a0.tag === 'var' && detNamesSet[a0.name] ? a0.name : null;
@@ -5561,9 +6120,9 @@
          das gegen einen frueheren Export geschrieben wurde, laeuft damit weiter,
          und wer nur ein Ergebnis hat, sieht den Unterschied nie. */
       if (multi) {
-        W('# Ohne Suffix: das erste Ergebnis, ' + likes[0].outcome + '.');
+        W('# Without a suffix: the first outcome, ' + likes[0].outcome + '.');
         ['samples', 'median', 'mean', 'interval', 'percentiles'].forEach(function (fn) {
-          W(fn + ' = ' + fn + '_' + likes[0].outcome);
+          W(fn + ' = ' + fn + sfxOf[likes[0].outcome]);
         });
         W();
         W();
@@ -5599,7 +6158,7 @@
          habe. */
       var pct = Math.round((opts.prob === undefined ? 0.8 : opts.prob) * 100);
       likes.forEach(function (lk, li) {
-        var sfx = likes.length > 1 ? '_' + lk.outcome : '';
+        var sfx = likes.length > 1 ? sfxOf[lk.outcome] : '';
         if (li) W('    print()');
         W('    print("the level (' + muLevels[li] + '), per row:")');
         W('    print(pd.DataFrame({"median": median' + sfx + '(demo),');
@@ -5803,6 +6362,37 @@
        profile is not, and the promise under the drop zone would stop being
        true.
        ================================================================ */
+
+    /* Does a result still belong to what is on the page?
+
+       A result is kept with the model text and the parsed data it was computed
+       from, and it is shown and compared only while both are what they were.
+       Asked at the point of use rather than enforced by clearing: clearing has
+       to be remembered at every place that can change a text or a file, and one
+       forgotten place puts a stale number into a comparison. */
+    function sameData(a, b) {
+      if (a === b) return true;
+      if (!a || !b || a.n !== b.n || a.names.length !== b.names.length) return false;
+      for (var i = 0; i < a.names.length; i++) {
+        if (a.names[i] !== b.names[i]) return false;
+        var la = a.levels && a.levels[i], lb = b.levels && b.levels[i], k;
+        if (!la !== !lb) return false;
+        if (la) {
+          if (la.length !== lb.length) return false;
+          for (k = 0; k < la.length; k++) if (la[k] !== lb[k]) return false;
+        }
+        var ca = a.columns[a.names[i]], cb = b.columns[a.names[i]];
+        if (!ca || !cb || ca.length !== cb.length) return false;
+        for (k = 0; k < ca.length; k++) {
+          if (ca[k] !== cb[k] && !(ca[k] !== ca[k] && cb[k] !== cb[k])) return false;
+        }
+      }
+      return true;
+    }
+    /* entry is { src, data, res }, or nothing. */
+    function currentResult(entry, src, data) {
+      return entry && entry.res && entry.src === src && sameData(entry.data, data) ? entry.res : null;
+    }
 
     var SESSION_KIND = 'quap-lab-session';
     var SESSION_VERSION = 1;
@@ -6030,7 +6620,8 @@
       var S = samples.S, P = samples.P;
       if (!cap || S <= cap) {
         return { S: S, P: P, raw: samples.raw, natural: samples.natural,
-          names: samples.names, nChains: samples.nChains };
+          names: samples.names, rawNames: samples.rawNames, derived: samples.derived,
+          nChains: samples.nChains };
       }
       /* Per chain, so the result still divides evenly into chains and the
          chain/draw columns of the CSV stay meaningful. */
@@ -6051,7 +6642,8 @@
         }
       }
       return { S: useS, P: P, raw: raw, natural: nat,
-        names: samples.names, nChains: samples.nChains };
+        names: samples.names, rawNames: samples.rawNames, derived: samples.derived,
+        nChains: samples.nChains };
     }
 
     function drawsCSV(samples, opts) {
@@ -6059,7 +6651,9 @@
       var scale = opts.scale === 'raw' ? 'raw' : 'natural';
       var src = scale === 'raw' ? samples.raw : samples.natural;
       var P = samples.P, S = samples.S, i, s;
-      var names = samples.names || [];
+      /* On the fitted scale a rewritten block holds its standardized offsets, and
+         they go out under their own name: a_z[Bremen], not a[Bremen]. */
+      var names = (scale === 'raw' && samples.rawNames) || samples.names || [];
       /* A display name can be "a[Bremen]", which contains no comma but does
          contain brackets, and under a hand-built model it could be anything.
          Quote whatever needs it and double an inner quote, which is the same
@@ -7063,11 +7657,29 @@
       var n = xcol.length, i, g, r, k;
       var lvAll = model.spec ? model.spec().levels : null;
       var lv = lvAll && lvAll[xname] ? lvAll[xname] : null;
+      /* Eine Spalte, mit der ein Vektorparameter indiziert wird, ist eine
+         Kategorie, auch wenn sie als 1..K in der Datei steht. Einen
+         Zwischenwert gibt es fuer sie nicht: a[2.5] ist kein Parameter. */
+      var idxCols = model.indexCols || [];
+      var isIdx = function (c) { return idxCols.indexOf(c) >= 0; };
+      var labels = lv ? lv.slice() : null;
+      /* Einmal ausgeduennt und ueber alle Ketten, nicht je Gitterpunkt. */
+      samples = thinSamples(samples, opts.draws || 800);
 
       /* Die Gitterwerte selbst. Eine Kategorie bekommt ihre Stufen und sonst
          nichts: Zwischenwerte zwischen Stufe 2 und 3 gibt es nicht. */
       var xs = [];
-      if (lv) {
+      if (isIdx(xname)) {
+        /* Nur Stufen, die Zeilen haben: der Vektorparameter ist so lang wie
+           der groesste vorkommende Code. */
+        var got = {};
+        for (i = 0; i < n; i++) if (isFinite(xcol[i])) got[xcol[i]] = 1;
+        xs = Object.keys(got).map(Number).sort(function (a, b) { return a - b; });
+        labels = xs.map(function (c) {
+          var lab = lv ? lv[c - 1] : null;
+          return lab === undefined || lab === null ? String(c) : lab;
+        });
+      } else if (lv) {
         for (i = 0; i < lv.length; i++) xs.push(i + 1);
       } else {
         /* Ganzzahlige Spalten mit wenigen Werten ebenfalls als Stufen, sonst
@@ -7103,6 +7715,21 @@
       var draws = opts.draws || 800;
       var lkG, smG;
 
+      /* Ein Binomialmodell wird als Anteil gezeichnet. Geteilt wird schon in
+         der Simulation, jede Zaehlung durch ihre eigene Versuchszahl. Das
+         fertige Band durch den Mittelwert zu teilen ergab bei ungleichen
+         Versuchszahlen Anteile ueber 1. */
+      var tr = binomTrials(model, outcome), prop = { proportion: !!tr };
+      var trialsCol = tr && typeof sp.argNodes[0] === 'string' && cols[sp.argNodes[0]]
+        ? sp.argNodes[0] : null;
+      var trLo = Infinity, trHi = -Infinity, trialsAt = null;
+      if (tr) {
+        for (i = 0; i < tr.length; i++) {
+          if (tr[i] < trLo) trLo = tr[i];
+          if (tr[i] > trHi) trHi = tr[i];
+        }
+      }
+
       if (mode === 'fixed') {
         /* Eine einzige Auswertung ueber GN Zeilen. Jede vom Modell gelesene
            Spalte bekommt einen Vektor, auch die unveraenderten: sonst behaelt
@@ -7114,13 +7741,21 @@
           if (c === xname) {
             for (kk = 0; kk < GN; kk++) a[kk] = xs[kk];
           } else {
-            var ref = refValue(cols[c], lvAll && lvAll[c]);
+            var ref = refValue(cols[c], isIdx(c) || (lvAll && lvAll[c]));
+            /* Eine Versuchszahl ist eine ganze Zahl, auch im Mittel. */
+            if (c === trialsCol) ref = Math.max(1, Math.round(ref));
             for (kk = 0; kk < GN; kk++) a[kk] = ref;
           }
           nc[c] = a;
         });
         lkG = levelDraws(model, samples, outcome, nc, draws);
-        smG = simOutcome(model, samples, nc, draws, opts.seed, outcome);
+        smG = simOutcome(model, samples, nc, draws, opts.seed, outcome, prop);
+        /* Auf welche Versuchszahl sich das Band bezieht. Nur gesagt, wenn die
+           Zeilen sich darin unterscheiden, denn nur dann ist es eine Frage. */
+        if (tr && trHi > trLo && trialsCol !== xname) {
+          trialsAt = trialsCol ? nc[trialsCol][0]
+            : Math.floor(model.nodeValues(model.initial(1), sp.argNodes[0], nc)[0]);
+        }
         if (!lkG || !smG) return null;
         /* Auf die Gitterlaenge zuschneiden. Der Auswertungskontext ist fest
            auf nObs dimensioniert (ctx.n und makePool(nObs) entstehen beim
@@ -7218,7 +7853,7 @@
             }
           });
           var lkb = levelDraws(model, samples, outcome, ncb, draws);
-          var smb = simOutcome(model, samples, ncb, draws, opts.seed, outcome);
+          var smb = simOutcome(model, samples, ncb, draws, opts.seed, outcome, prop);
           if (!lkb || !smb) return null;
           /* Der Auswertungskontext bleibt auf nObs dimensioniert und liefert
              deshalb weiter n Werte je Ziehung, auch wenn nur nUse davon
@@ -7256,39 +7891,34 @@
         for (sIdx = 0; sIdx < S1; sIdx++) {
           var nr = smRows[0].rows[sIdx].length;
           for (var rr3 = 0; rr3 < nr; rr3++) {
-            var orow2 = new Float64Array(GN);
+            var orow2 = new Float64Array(GN), whole = true;
             for (gIdx = 0; gIdx < GN; gIdx++) {
               var sr = smRows[gIdx].rows[sIdx];
               orow2[gIdx] = sr[rr3 < sr.length ? rr3 : sr.length - 1];
+              if (orow2[gIdx] !== orow2[gIdx]) whole = false;
             }
-            srows.push(orow2);
+            /* Eine Zeile mit null Versuchen hat keinen Anteil. */
+            if (whole) srows.push(orow2);
           }
         }
+        if (!srows.length) return null;
         smG = { S: srows.length, n: GN, rows: srows };
-      }
-
-      /* Die Versuchszahl je Gitterpunkt. Der Plot teilt das simulierte Band
-         durch sie, also muss hier dieselbe Zahl stehen, mit der simuliert
-         wurde: im festen Modus der Referenzwert, im marginalen der
-         Mittelwert ueber die Zeilen. */
-      var tr = binomTrials(model, outcome), trG = null;
-      if (tr && tr.length) {
-        trG = new Float64Array(GN);
-        var tsum = 0, tk = 0;
-        for (i = 0; i < tr.length; i++) { if (isFinite(tr[i])) { tsum += tr[i]; tk++; } }
-        var tmean = tk ? tsum / tk : 1;
-        for (g = 0; g < GN; g++) trG[g] = tmean;
       }
 
       return {
         outcome: outcome,
         node: sp.muNode,
         x: xs,
-        labels: lv ? lv.slice() : null,
+        labels: labels,
         mode: mode,
         link: summarizeDraws(lkG, opts.prob),
         sim: summarizeDraws(smG, opts.prob),
-        trials: trG ? Array.prototype.slice.call(trG) : null
+        /* Das simulierte Band steht bei dbinom schon als Anteil hier. trialsAt
+           ist die Versuchszahl hinter dem Band des festen Modus, sofern die
+           Zeilen verschiedene haben. */
+        proportion: !!tr,
+        trialsAt: trialsAt,
+        trialsRange: tr ? [trLo, trHi] : null
       };
     }
 
@@ -7305,12 +7935,13 @@
       return { S: d.S, n: k, rows: rows };
     }
 
-    /* Der Referenzwert einer Spalte: bei einer Kategorie die haeufigste Stufe,
-       sonst der Mittelwert. Der Modus und nicht die erste Stufe, weil "erste"
+    /* Der Referenzwert einer Spalte: bei einer Kategorie die haeufigste Stufe
+       (levels ist ihre Stufenliste, oder true fuer eine Zahlenspalte, die als
+       Index dient), sonst der Mittelwert. Der Modus und nicht die erste Stufe, weil "erste"
        nur heisst, dass sie in Zeile 1 stand. */
     function refValue(a, levels) {
       var i, s = 0, k = 0;
-      if (levels && levels.length) {
+      if (levels === true || (levels && levels.length)) {
         var cnt = {}, key;
         for (i = 0; i < a.length; i++) {
           if (!isFinite(a[i])) continue;
@@ -7415,7 +8046,7 @@
           var pysrc = null, pyerr = null;
           try {
             pysrc = toPython(model, fit, { name: msg.title || 'model', source: msg.model,
-              prob: msg.opts && msg.opts.prob, demo: data.columns });
+              prob: msg.opts && msg.opts.prob, demo: model.cols });
           } catch (e) { pyerr = e && e.message ? e.message : String(e); }
 
           /* The draws travel for the CSV export, thinned the same way and for
@@ -7440,7 +8071,9 @@
               ok: true,
               mode: 'quap',
               precis: pr,
-              cor: posteriorCor(fit, model.nPar),
+              /* Exact from the covariance, except where a reported parameter is
+                 not one of the fitted coordinates. */
+              cor: model.nonCentred ? sampleCor(samples) : posteriorCor(fit, model.nPar),
               grid: gc.map(function (g) { return { name: g.name, ok: g.ok, verdict: g.verdict, worst: g.worst,
                 gridMean: g.gridMean, gridLo: g.gridLo, gridHi: g.gridHi,
                 quapMean: g.quapMean, quapLo: g.quapLo, quapHi: g.quapHi }; }),
@@ -7450,6 +8083,7 @@
               python: pysrc, pythonError: pyerr, draws: qdr,
               messages: fit.messages, names: model.displayNames, links: fit.links,
               slotGroup: model.slotGroup, nonCentred: model.nonCentred,
+              usedCols: model.usedCols, indexCols: model.indexCols,
               nObs: model.nObs, nDropped: model.nDropped, rows: model.rows,
               nPar: model.nPar, iters: fit.iters, logp: fit.logp,
               outcome: model.outcome, outcomes: model.outcomes, pred: pred, grids: grids, pairs: qpairs,
@@ -7542,7 +8176,7 @@
             pysrc = toPython(mmodel, { draws: draws, S: useS, nChains: chains.length,
               links: mmodel.params.map(function (pp) { return pp.linkName; }) },
               { name: msg.title || 'model', source: msg.model,
-                prob: msg.opts && msg.opts.prob, demo: mcols });
+                prob: msg.opts && msg.opts.prob, demo: mmodel.cols });
           } catch (e) { pyerr = e && e.message ? e.message : String(e); }
 
           /* The same draws again for the CSV export, and thinned by a different
@@ -7573,7 +8207,7 @@
              thread would be the largest message this tool ever posts, for a plot
              a few hundred pixels wide. */
           var traces = [];
-          for (var ti = 0; ti < mmodel.nPar; ti++) traces.push(traceSeries(chains, ti, 400));
+          for (var ti = 0; ti < mmodel.nPar; ti++) traces.push(traceSeries(chains, ti, 400, msamples));
 
           var mmsgs = (msg.warnings || []).map(function (w) { return { kind: 'warn', text: w }; })
             .concat(diag.messages);
@@ -7592,6 +8226,7 @@
               messages: mmsgs, names: mmodel.displayNames,
               slotGroup: mmodel.slotGroup, nonCentred: mmodel.nonCentred,
               links: mmodel.params.map(function (pp) { return pp.linkName; }),
+              usedCols: mmodel.usedCols, indexCols: mmodel.indexCols,
               nObs: mmodel.nObs, nDropped: mmodel.nDropped, rows: mmodel.rows,
               nPar: mmodel.nPar,
               outcome: mmodel.outcome, outcomes: mmodel.outcomes, pred: mpred, grids: mgrids,
@@ -7636,7 +8271,7 @@
       compileModel: compileModel,
       nonCentre: nonCentre, isHierarchical: isHierarchical, substIndexed: substIndexed,
       bfgs: bfgs, nelderMead: nelderMead, lineSearchWolfe: lineSearchWolfe,
-      numHessian: numHessian, analyzeCurvature: analyzeCurvature,
+      numHessian: numHessian, gradHessian: gradHessian, analyzeCurvature: analyzeCurvature,
       fitQuap: fitQuap, extractSamples: extractSamples, precis: precis,
       leapfrog: leapfrog, kinetic: kinetic, uTurn: uTurn, buildTree: buildTree,
       logAddExp: logAddExp, findEpsilon: findEpsilon, makeDualAvg: makeDualAvg,
@@ -7657,12 +8292,13 @@
       summarizeDraws: summarizeDraws,
       logLikMatrix: logLikMatrix, waic: waic, waicParts: waicParts, psis: psis, gpdFit: gpdFit,
       comparable: comparable, compareFits: compareFits,
-      pyExpr: pyExpr, pyInvLink: pyInvLink, toPython: toPython,
+      pyExpr: pyExpr, pyNames: pyNames, pyInvLink: pyInvLink, toPython: toPython,
       PYFUNCS: PYFUNCS, PYRNG: PYRNG,
       parseCSV: parseCSV, detectDelim: detectDelim, describeColumns: describeColumns,
       numberIn: numberIn, looksNumericElsewhere: looksNumericElsewhere,
       jsonRows: jsonRows, typeRows: typeRows,
       drawsCSV: drawsCSV, thinSamples: thinSamples,
+      sameData: sameData, currentResult: currentResult,
       serializeSession: serializeSession, parseSession: parseSession,
       SESSION_KIND: SESSION_KIND, SESSION_VERSION: SESSION_VERSION,
       exampleData: exampleData, EXAMPLES: EXAMPLES,
@@ -7705,15 +8341,18 @@
     run: function (msg, onProgress) {
       return new Promise(function (resolve, reject) {
         var w = RTHRun._spawn();
-        RTHRun._job = { workers: [w] };
+        var job = { workers: [w] };
+        RTHRun._job = job;
         var settle = function (fn, v) {
+          /* A message can already be on its way when the run is cancelled. */
+          if (RTHRun._job !== job) return;
           RTHRun._kill(w);
           RTHRun._job = null;
           fn(v);
         };
         w.worker.onerror = function (e) { settle(reject, new Error(e.message || 'Worker error')); };
         w.worker.onmessage = function (ev) {
-          if (ev.data.type === 'progress') { if (onProgress) onProgress(ev.data); }
+          if (ev.data.type === 'progress') { if (onProgress && RTHRun._job === job) onProgress(ev.data); }
           else if (ev.data.type === 'done') settle(resolve, ev.data.res);
         };
         w.worker.postMessage(msg);
@@ -7738,7 +8377,7 @@
           RTHRun._job = null;
         };
         var fail = function (err) {
-          if (dead) return;
+          if (dead || RTHRun._job !== job) return;
           dead = true;
           teardown();
           reject(err);
@@ -7747,12 +8386,13 @@
         for (var k = 0; k < n; k++) {
           workers.push(RTHRun._spawn());
         }
-        RTHRun._job = { workers: workers };
+        var job = { workers: workers };
+        RTHRun._job = job;
 
         workers.forEach(function (w, idx) {
           w.worker.onerror = function (e) { fail(new Error(e.message || 'Worker error')); };
           w.worker.onmessage = function (ev) {
-            if (dead) return;
+            if (dead || RTHRun._job !== job) return;
             if (ev.data.type === 'progress') {
               if (ev.data.total) fracs[idx] = ev.data.it / ev.data.total;
               if (onProgress) {
@@ -9337,8 +9977,9 @@
           <p style=${{ fontSize: 12, color: 'var(--tool-note)', marginTop: 8, maxWidth: '78ch' }}>
             The two bars are the same compatibility interval computed two ways. Bars on top of each
             other: the Gaussian approximation does no harm for that parameter. Bars apart: the summary
-            is off in the direction shown, and that parameter needs NUTS. The grid varies one parameter
-            at a time and holds the others at the mode.
+            is off in the direction shown, and that parameter needs NUTS. The grid moves one parameter
+            at a time. The others follow the way the Gaussian expects them to, so correlated
+            parameters alone do not push the bars apart.
           </p>
         <//>`;
     }
@@ -9375,26 +10016,20 @@
          ist ("wie wahrscheinlich ist ja"), und p bleibt unangetastet die
          Groesse, die das Modell schaetzt.
 
-         Die Punkte werden je Zeile durch IHRE Versuchszahl geteilt, das Band
-         durch die des Gitters: pred.trials zaehlt die Zeilen des Fits,
-         grid.trials die Gitterpunkte, und die beiden sind seit dem Umbau auf
-         den Effektplot verschieden lang.
+         Die Punkte werden je Zeile durch IHRE Versuchszahl geteilt. Das Band
+         ist an dieser Stelle schon ein Anteil.
 
          trials ist null fuer jede andere Verteilung, und dann passiert hier
          nichts: dpois liefert mit lambda bereits den Erwartungswert der
          Zaehlung, dnorm mit mu die Sache selbst. */
       const rowTrials = pred.trials && pred.trials.length ? pred.trials : null;
-      const gridTrials = grid.trials && grid.trials.length ? grid.trials : null;
 
-      let simLo = grid.sim.lo, simHi = grid.sim.hi;
+      /* Das simulierte Band kommt bei einem Binomialmodell schon als Anteil
+         an. Dort wird je Ziehung geteilt, siehe effectGrid. */
+      const simLo = grid.sim.lo, simHi = grid.sim.hi;
       let linkLo = grid.link.lo, linkHi = grid.link.hi, linkMean = grid.link.mean;
       if (rowTrials) {
         y = Float64Array.from(y, (v, i) => (rowTrials[i] > 0 ? v / rowTrials[i] : NaN));
-      }
-      if (gridTrials) {
-        const gp = (arr) => Float64Array.from(arr, (v, i) => (
-          gridTrials[i] > 0 ? v / gridTrials[i] : NaN));
-        simLo = gp(simLo); simHi = gp(simHi);
       }
 
       /* Eine Kategorie bekommt keine Linie, sondern je Stufe einen Punkt mit
@@ -9464,7 +10099,11 @@
          denen sie intern laufen: "2" auf der Achse waere die Codierung und
          nicht die Auskunft. */
       const xt = isCat
-        ? grid.labels.map((lab, i) => ({ v: i + 1, s: lab }))
+        /* Bei vielen Stufen traegt nur jede k-te ihren Namen, sonst liegen die
+           Namen aufeinander. gx und nicht i + 1: eine Zahlenspalte als Index
+           darf Codes auslassen. */
+        ? grid.labels.map((lab, i) => ({ v: gx[i], s: lab }))
+          .filter((_, i) => i % Math.max(1, Math.ceil(grid.labels.length / 20)) === 0)
         : ticks(xlo, xhi, 5);
       const yt = ticks(ylo, yhi, 5);
       /* Die Achse traegt, was auf ihr steht. "yes" waere jetzt falsch, denn
@@ -9521,7 +10160,7 @@
       }
       if (isCat) {
         const stepPx = gx.length > 1
-          ? Math.abs(px(gx[1]) - px(gx[0]))
+          ? Math.abs(px(1) - px(0))
           : (W - pad - 12);
         const maxOff = stepPx * 0.4;
         /* Je Stufe die Zeilen einsammeln. Die Zuordnung laeuft ueber den
@@ -9793,9 +10432,21 @@
                 each other. The width of a clump is the number of rows at that value; the sideways
                 position means nothing. ` : ''}
             The dark band is the uncertainty in ${grid.node} itself. The pale band adds the
-            observation noise: about ${(grid.link.prob * 100).toFixed(0)} percent of real points
-            should fall inside it.
+            observation noise: ${grid.mode === 'marginal'
+              ? html`about ${(grid.link.prob * 100).toFixed(0)} percent of real points should fall
+                  inside it.`
+              : html`about ${(grid.link.prob * 100).toFixed(0)} percent of new rows like the average
+                  case would fall inside it.`}
             ${' '}
+            ${grid.proportion && grid.trialsRange && grid.trialsRange[1] > grid.trialsRange[0]
+              ? (grid.mode === 'marginal'
+                ? html`The rows have between ${grid.trialsRange[0]} and ${grid.trialsRange[1]} trials.
+                    The pale band mixes them in the proportions of the data. With very few trials
+                    only a few proportions are possible, and then the band covers more.${' '}`
+                : grid.trialsAt ? html`The pale band is for a row with ${grid.trialsAt} trials. The
+                    rows have between ${grid.trialsRange[0]} and ${grid.trialsRange[1]}, and a row
+                    with fewer trials scatters more widely than the band shows.${' '}` : null)
+              : null}
             ${grid.mode === 'marginal'
               ? html`Only ${xname} moves along the axis. The other predictors keep the values they
                   have in the data, and each point on the curve averages over all of them. The band
@@ -9876,22 +10527,31 @@
     }
 
     /* ---- the app ---- */
+    /* Ids fuer Modelle, eindeutig innerhalb der Seite. m0 ist das erste. */
+    let modelSeq = 0;
+    const newModelId = () => 'm' + (++modelSeq);
+
     function App() {
       /* Die REIHENFOLGE dieser useState-Aufrufe ist load-bearing: der
          Rendertest in notes/dev/bayes-rethinking.render.mjs ersetzt einzelne
          Anfangswerte ueber ihren Index, und nur so kommt er ueberhaupt in den
          Ergebniszweig. Wer hier eine Zeile einschiebt statt anhaengt, bricht
          den Test auf eine Weise, die wie ein Fehler in der Komponente aussieht.
-         0 csv, 1 model, 2 res, 3 err, 4 busy, 5 tab, 6 prob, 7 draws,
+         0 csv, 1 model, 2 results, 3 err, 4 busy, 5 tab, 6 prob, 7 draws,
          8 mode, 9 nChains, 10 nIter, 11 adaptDelta, 12 nonCentred,
-         13 others, 14 active, 15 cmpCrit, 16 sepFmt.
+         13 others, 14 active, 15 cmpCrit, 16 sepFmt, 17 meta.
          (Bis 2026-09-10 lag auf 8 ein `note` fuer den Info-Streifen der
          Beispiele. Mit dem Streifen ist es weg, und alles danach ist um eins
          nach vorn gerueckt; die Seeds im Rendertest sind mitgezogen.)
          ANHAENGEN, nicht einschieben. */
       const [csv, setCsv] = useState('');
       const [model, setModel] = useState(DEFAULT_MODEL);
-      const [res, setRes] = useState(null);
+      /* Die Ergebnisse, je Modell-id: { src, data, res }. Getrennt von den
+         Texten, damit ein fertiger Fit nie einen Text anfasst. Bis 2026-12-23
+         schrieb er beide zusammen zurueck, auf dem Stand vom Start des Laufs,
+         und nahm damit jede Eingabe von waehrenddessen mit. Gelesen wird ein
+         Eintrag nur ueber currentResult, das Text und Daten vergleicht. */
+      const [results, setResults] = useState({});
       const [err, setErr] = useState(null);
       const [busy, setBusy] = useState(null);
       const [tab, setTab] = useState('precis');
@@ -9922,11 +10582,9 @@
          und jeden Rendertest angefasst, fuer null Gewinn: das aktive Modell
          wird an fuenfzehn Stellen gelesen, die anderen an dreien.
 
-         Ein Eintrag ist { name, src, res }. res ist das Ergebnis DIESES
-         Modells, und der Vergleich unten lebt genau davon: ein Modell, dessen
-         Text sich seit dem Fit geaendert hat, verliert sein res sofort, weil
-         ein Vergleich gegen ein Ergebnis, das nicht mehr zum Text gehoert, die
-         teuerste Art von falsch ist. */
+         Ein Eintrag ist { id, name, src }. Die id bleibt, wenn sich Position,
+         Name oder Text aendern, und an ihr haengt das Ergebnis (siehe
+         results). Id und Name des aktiven Modells stehen in meta. */
       const [others, setOthers] = useState([]);
       const [active, setActive] = useState(0);
       const [cmpCrit, setCmpCrit] = useState('waic');
@@ -9950,67 +10608,7 @@
          ersten Zeile nach. So kommt eine aus der Tabellenkalkulation
          eingefuegte (tabgetrennte) Tabelle ohne Umstellen in Spalten an. */
       const [sepFmt, setSepFmt] = useState({ dec: '.', thou: 'none', delim: '' });
-
-      /* Die Modelle als eine Liste, in Anzeigereihenfolge, mit dem aktiven an
-         seiner Stelle. Alles unterhalb liest diese Sicht und nicht die beiden
-         Haelften. */
-      const models = useMemo(() => {
-        const out = others.slice();
-        out.splice(active, 0, { name: null, src: model, res: res });
-        return out.map((m, i) => ({
-          name: m.name || ('model ' + (i + 1)),
-          rawName: m.name || null,
-          src: m.src, res: m.res, i: i
-        }));
-      }, [others, active, model, res]);
-
-      /* Schreibt eine Aenderung an Modell i zurueck, egal ob es das aktive ist
-         oder nicht. Eine Stelle, damit die Aufspaltung oben nirgends sonst
-         auftaucht. */
-      const patchModel = useCallback((i, patch) => {
-        /* Text geaendert heisst Ergebnis ungueltig, ohne Ausnahme: ein
-           Vergleich gegen ein Ergebnis, das nicht mehr zum Text daneben
-           gehoert, ist die teuerste Art von falsch, weil er plausibel
-           aussieht. */
-        const cur = models.map((m, k) => {
-          if (k !== i) return { name: m.rawName, src: m.src, res: m.res };
-          const next = { name: patch.name !== undefined ? patch.name : m.rawName,
-            src: patch.src !== undefined ? patch.src : m.src,
-            res: patch.res !== undefined ? patch.res : m.res };
-          if (patch.src !== undefined && patch.src !== m.src && patch.res === undefined) next.res = null;
-          return next;
-        });
-        if (i === active) { setModel(cur[i].src); setRes(cur[i].res); }
-        setOthers(cur.filter((m, k) => k !== active));
-      }, [models, active]);
-
-      const addModel = useCallback(() => {
-        if (models.length >= 4) return;
-        setOthers((o) => o.concat([{ name: null, src: model, res: null }]));
-        setActive(models.length);
-        setModel(model);
-        setRes(null);
-      }, [models.length, model]);
-
-      const removeModel = useCallback((i) => {
-        if (models.length <= 1) return;
-        const keep = models.filter((m) => m.i !== i);
-        const nextActive = Math.min(active > i ? active - 1 : active, keep.length - 1);
-        setModel(keep[nextActive].src);
-        setRes(keep[nextActive].res);
-        setOthers(keep.filter((m, k) => k !== nextActive)
-          .map((m) => ({ name: m.rawName, src: m.src, res: m.res })));
-        setActive(nextActive);
-      }, [models, active]);
-
-      const selectModel = useCallback((i) => {
-        if (i === active) return;
-        const cur = models.map((m) => ({ name: m.rawName, src: m.src, res: m.res }));
-        setModel(cur[i].src);
-        setRes(cur[i].res);
-        setOthers(cur.filter((m, k) => k !== i));
-        setActive(i);
-      }, [models, active]);
+      const [meta, setMeta] = useState({ id: 'm0', name: null });
 
       /* 'none' ist die Wahl "es gibt keinen", der Kern erwartet dafuer den
          Leerstring. Eine noch nicht getroffene Wahl kommt als undefined an,
@@ -10026,7 +10624,70 @@
         try { return RTH.parseCSV(csv, fmtOpts); } catch (e) { return null; }
       }, [csv, fmtOpts]);
 
+      /* Die Modelle als eine Liste, in Anzeigereihenfolge, mit dem aktiven an
+         seiner Stelle. Alles unterhalb liest diese Sicht und nicht die beiden
+         Haelften. */
+      const models = useMemo(() => {
+        const out = others.slice();
+        out.splice(active, 0, { id: meta.id, name: meta.name, src: model });
+        return out.map((m, i) => ({
+          id: m.id,
+          name: m.name && m.name.trim() ? m.name : ('model ' + (i + 1)),
+          rawName: m.name || null,
+          src: m.src, res: RTH.currentResult(results[m.id], m.src, data), i: i
+        }));
+      }, [others, active, model, meta, results, data]);
+      const res = models[active] ? models[active].res : null;
 
+      /* Der Stand von JETZT fuer alles, was spaeter zurueckkommt. Ein Lauf
+         dauert Sekunden, und seine Closure kennt nur die Modelle von seinem
+         Start. */
+      const live = useRef({});
+      live.current = { models: models, data: data, activeId: meta.id };
+
+      /* Der laufende Lauf, als Marke. Wer sie austauscht oder loescht, hat den
+         Lauf beendet: danach schreibt er nichts mehr. */
+      const runRef = useRef(null);
+      const stopRun = useCallback(() => {
+        runRef.current = null;
+        RTHRun.cancel();
+        setBusy(null);
+      }, []);
+
+      /* Macht Modell i einer Liste zum aktiven. Die eine Stelle, die die
+         Aufspaltung in aktives Modell und andere kennt. */
+      const showModels = useCallback((list, i) => {
+        setModel(list[i].src);
+        setMeta({ id: list[i].id, name: list[i].rawName });
+        setOthers(list.filter((m, k) => k !== i)
+          .map((m) => ({ id: m.id, name: m.rawName, src: m.src })));
+        setActive(i);
+      }, []);
+
+      const renameModel = useCallback((name) => {
+        setMeta((m) => ({ id: m.id, name: name || null }));
+      }, []);
+
+      const addModel = useCallback(() => {
+        if (models.length >= 4) return;
+        showModels(models.concat([{ id: newModelId(), rawName: null, src: model }]), models.length);
+      }, [models, model, showModels]);
+
+      const removeModel = useCallback((i) => {
+        if (models.length <= 1) return;
+        const keep = models.filter((m) => m.i !== i);
+        const gone = models[i].id;
+        setResults((r) => {
+          const next = Object.assign({}, r);
+          delete next[gone];
+          return next;
+        });
+        showModels(keep, Math.min(active > i ? active - 1 : active, keep.length - 1));
+      }, [models, active, showModels]);
+
+      const selectModel = useCallback((i) => {
+        if (i !== active) showModels(models, i);
+      }, [models, active, showModels]);
 
       /* Hat das Modell ueberhaupt einen hierarchischen Prior? Nur dann ist der
          Schalter unten sinnvoll, und nur dann soll er sichtbar sein. Geprueft
@@ -10041,6 +10702,7 @@
 
       const onExample = useCallback((id) => {
         const ex = RTH.exampleData(id);
+        stopRun();
         setCsv(ex.csv);
         /* Die eingebauten Beispiele erzeugen ihren CSV-Text selbst, mit
            toFixed und einem Komma dazwischen. Ihre Schreibweise ist also
@@ -10054,8 +10716,8 @@
            Laden ohnehin geht; der Streifen wiederholte ihn nur eine Zeile
            weiter oben und schob dabei alles nach unten. Die erzeugenden
            Zahlen stehen weiterhin in truth, wogegen die Tests pruefen. */
-        setRes(null); setErr(null);
-      }, []);
+        setResults({}); setErr(null);
+      }, [stopRun]);
 
       /* Ein Modell fitten. Liefert das Ergebnis als Promise, statt State zu
          schreiben, damit der Treiber darunter mehrere davon hintereinander
@@ -10110,14 +10772,20 @@
           });
       }, [data, prob, draws, mode, nChains, nIter, adaptDelta, nonCentred]);
 
-      /* Der Treiber. `which` ist eine Liste von Modellindizes.
+      /* Der Treiber. `ids` ist eine Liste von Modell-ids.
 
          Nacheinander, nicht parallel: vier Modelle mal vier Ketten waeren
          sechzehn Worker, und die Maschine soll waehrenddessen bedienbar
          bleiben. Ein Modell nach dem anderen haelt die Spitze bei nChains,
          also genau bei dem, was der Nutzer ohnehin eingestellt hat. Bei quap
-         ist die Frage ohnehin akademisch, dort dauert ein Fit Millisekunden. */
-      const runThese = useCallback((which) => {
+         ist die Frage ohnehin akademisch, dort dauert ein Fit Millisekunden.
+
+         Jedes Ergebnis wird sofort abgelegt, sobald es da ist. So behaelt ein
+         abgebrochenes "Fit all" die Modelle, die schon fertig waren. Vorher
+         wird gegen `live` geprueft, ob das Modell noch denselben Text und die
+         Seite noch dieselben Daten hat; sonst gehoert das Ergebnis zu nichts
+         mehr, was auf der Seite steht, und wird mit einem Satz verworfen. */
+      const runThese = useCallback((ids) => {
         if (!data || !data.n) {
           /* Steht ein Grund im Datenpaneel, dann ist es nicht "keine Daten",
              sondern "diese Daten waren unlesbar", und der Grund ist die
@@ -10125,64 +10793,71 @@
           setErr({ message: (data && data.error) || 'Load or paste some data first, as CSV or JSON.' });
           return;
         }
-        const list = which.map((i) => models[i]).filter(Boolean);
-        if (!list.length) return;
+        const total = ids.length;
+        if (!total) return;
+        const token = {};
+        runRef.current = token;
+        const alive = () => runRef.current === token;
+        const put = (id, entry) => setResults((r) => {
+          const next = Object.assign({}, r);
+          if (entry) next[id] = entry; else delete next[id];
+          return next;
+        });
         setErr(null);
-        if (which.indexOf(active) >= 0) setRes(null);
+        if (ids.indexOf(meta.id) >= 0) put(meta.id, null);
 
-        const total = list.length;
-        /* Die Ergebnisse werden GESAMMELT und am Ende in einem Rutsch
-           geschrieben, nicht eines nach dem anderen. Der Grund ist eine
-           Falle und keine Vorliebe: patchModel rechnet gegen `models`, und
-           `models` ist in dieser Closure eingefroren. Vier Einzelschreiber
-           nacheinander wuerden also jeder auf demselben alten Stand aufsetzen
-           und sich gegenseitig ueberschreiben, was genau bei "alle fitten"
-           auffaellt und bei einem einzelnen Modell nie. */
-        const got = {};
-        let done = 0, stopped = false;
-        const commit = () => {
-          const cur = models.map((m) => ({ name: m.rawName, src: m.src,
-            res: Object.prototype.hasOwnProperty.call(got, m.i) ? got[m.i] : m.res }));
-          setModel(cur[active].src);
-          setRes(cur[active].res);
-          setOthers(cur.filter((m, k) => k !== active));
+        let done = 0;
+        const outdated = [];
+        const finish = () => {
+          runRef.current = null;
+          setBusy(null);
+          if (outdated.length) {
+            setErr({ kind: 'info', message: (total > 1 ? outdated.join(', ') + ': the' : 'The')
+              + ' text or the data changed during the run. The result was discarded. Fit again.' });
+          }
         };
         const step = () => {
-          if (stopped || done >= total) {
-            commit();
-            setBusy(null);
-            return Promise.resolve();
+          if (!alive()) return Promise.resolve();
+          if (done >= total) { finish(); return Promise.resolve(); }
+          const m = live.current.models.find((x) => x.id === ids[done]);
+          if (!m) { done++; return step(); }
+          if (!RTH.sameData(live.current.data, data)) {
+            outdated.push(m.name); done++; return step();
           }
-          const m = list[done];
           const label = total > 1 ? (m.name + ' (' + (done + 1) + ' of ' + total + '): ') : '';
-          return fitOne(m.src, m.name, (stage, frac) => setBusy({
-            stage: label + stage,
-            frac: (done + (frac || 0)) / total
-          })).then((out) => {
-            if (out && out.ok) {
-              got[m.i] = out;
-              if (m.i === active) setTab('precis');
-            } else if (out && out.cancelled) {
-              stopped = true;
-              setErr({ message: 'The run was cancelled.' });
+          return fitOne(m.src, m.name, (stage, frac) => {
+            if (alive()) setBusy({ stage: label + stage, frac: (done + (frac || 0)) / total });
+          }).then((out) => {
+            if (!alive()) return null;
+            const now = live.current.models.find((x) => x.id === m.id);
+            const shown = live.current.activeId === m.id;
+            if (!now || now.src !== m.src || !RTH.sameData(live.current.data, data)) {
+              outdated.push(now ? now.name : m.name);
+            } else if (out && out.ok) {
+              put(m.id, { src: m.src, data: data, res: out });
+              if (shown) setTab('precis');
             } else {
               /* Ein gescheitertes Modell haelt die anderen nicht auf: bei
                  einem Vergleich ist genau die Information interessant, WELCHES
                  nicht faellt. Der Fehler wird gezeigt, wenn es das aktive ist,
                  und sonst als fehlende Zeile in der Vergleichstabelle. */
-              got[m.i] = null;
-              if (m.i === active) setErr(out);
+              put(m.id, null);
+              if (shown) setErr(out);
             }
             done++;
             return step();
           });
         };
         setBusy({ stage: 'starting', frac: 0 });
-        step().catch((e) => { setBusy(null); setErr({ message: e.message }); });
-      }, [data, models, active, fitOne]);
+        step().catch((e) => {
+          if (!alive()) return;
+          finish();
+          setErr({ message: e.message });
+        });
+      }, [data, meta.id, fitOne]);
 
-      const run = useCallback(() => runThese([active]), [runThese, active]);
-      const runAll = useCallback(() => runThese(models.map((m) => m.i)), [runThese, models]);
+      const run = useCallback(() => runThese([meta.id]), [runThese, meta.id]);
+      const runAll = useCallback(() => runThese(models.map((m) => m.id)), [runThese, models]);
 
       /* Der Vergleich. Neu gerechnet, sobald sich irgendein Ergebnis aendert,
          und das ist billig: die pro-Beobachtung-Beitraege liegen fertig im
@@ -10240,6 +10915,7 @@
         const out = RTH.parseSession(text, { prob, draws, nChains, nIter, adaptDelta });
         if (!out.session) { setErr({ message: 'This session could not be read: ' + out.why }); return; }
         const s = out.session;
+        stopRun();
         /* Eine geladene Sitzung mit Beanstandungen wird geladen UND gemeldet.
            Der Kasten ist derselbe, den ein Fitfehler benutzt, nur ohne
            Fehlerzeile darin: sonst waere ein Tippfehler in der Datei
@@ -10250,8 +10926,7 @@
               ? 'One thing to check:' : s.warnings.length + ' things to check:'),
             messages: s.warnings.map((w) => ({ kind: 'warn', text: w })) }
           : null);
-        setRes(null);
-        setBusy(null);
+        setResults({});
         setCsv(s.csv);
         /* Fehlt der Block (alte Sitzung), bleibt es bei den leeren Feldern und
            das Gate greift wie bei jeder anderen Datei. */
@@ -10259,14 +10934,9 @@
         setMode(s.mode); setProb(s.prob); setDraws(s.draws);
         setNChains(s.nChains); setNIter(s.nIter); setAdaptDelta(s.adaptDelta);
         setNonCentred(s.nonCentred); setCmpCrit(s.cmpCrit);
-        /* Erst das aktive Modell, dann die anderen, in derselben Aufteilung,
-           die `models` oben wieder zusammensetzt. */
-        setModel(s.models[s.active].src);
-        setActive(s.active);
-        setOthers(s.models.filter((m, i) => i !== s.active)
-          .map((m) => ({ name: m.name, src: m.src, res: null })));
+        showModels(s.models.map((m) => ({ id: newModelId(), rawName: m.name, src: m.src })), s.active);
         setTab('precis');
-      }, [prob, draws, nChains, nIter, adaptDelta]);
+      }, [prob, draws, nChains, nIter, adaptDelta, stopRun, showModels]);
 
       /* Die Ziehungen als CSV. Erzeugt erst beim Klick: der Text ist bei
          2000 Ziehungen und vielen Parametern ein paar Megabyte, und die
@@ -10344,10 +11014,14 @@
          ohnehin erst ab zwei Optionen, und im logistischen Beispiel bleibt
          damit nur ad_spend uebrig, also gar keine Leiste: der Plot sieht dort
          wieder aus wie ein Modell mit einem Praediktor, was er auch ist. */
+      /* Gefragt wird das Ergebnis, welche Spalten es gelesen hat, und nicht der
+         Modelltext: ein Kommentar kann eine Spalte nennen, die das Modell nie
+         benutzt, und fuer die gibt es kein Gitter. */
       const xopts = useMemo(() => {
         if (!res || !data) return [];
         const outs = res.outcomes || [res.outcome];
         const cat = (c) => {
+          if ((res.indexCols || []).indexOf(c) >= 0) return 1;
           const li = data.names ? data.names.indexOf(c) : -1;
           return li >= 0 && data.levels && data.levels[li] ? 1 : 0;
         };
@@ -10368,11 +11042,10 @@
            jede davon fuer ihr eigenes Ergebnis der Nenner. */
         const trialCols = {};
         (res.pred || []).forEach((p) => { if (p.trialsCol) trialCols[p.trialsCol] = true; });
-        const inModel = Object.keys(data.columns).filter((c) => outs.indexOf(c) < 0 &&
-          !trialCols[c] && varies(c) &&
-          new RegExp('\\b' + c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b').test(model));
+        const inModel = (res.usedCols || []).filter((c) => outs.indexOf(c) < 0 &&
+          !trialCols[c] && data.columns[c] && varies(c));
         return inModel.slice().sort((a, b) => cat(a) - cat(b));
-      }, [res, data, model]);
+      }, [res, data]);
       const [xat, setXat] = useState(0);
       const xname = xopts.length ? xopts[Math.min(xat, xopts.length - 1)] : null;
 
@@ -10454,9 +11127,9 @@
                   </div>` : null}
                 <div className="qp-chips" style=${{ marginBottom: 8 }}>
                   ${models.length > 1 ? html`
-                    <input className="qp-name" type="text" value=${models[active] ? models[active].name : ''}
-                      aria-label="model name"
-                      onChange=${(e) => patchModel(active, { name: e.target.value })} />` : null}
+                    <input className="qp-name" type="text" value=${meta.name || ''}
+                      aria-label="model name" placeholder=${'model ' + (active + 1)}
+                      onChange=${(e) => renameModel(e.target.value)} />` : null}
                   ${models.length < 4 ? html`
                     <button className="tool-btn tool-btn-sm" disabled=${!!busy} onClick=${addModel}>
                       ${ToolIcons.el('plus')} add model
@@ -10562,7 +11235,14 @@
                       <b>Direct</b> moves in the parameters as written. Slightly better when every
                       group has plenty of rows. On a tight funnel it reports divergences and an
                       interval that is too narrow at the small end. The summary shows the parameters
-                      you named either way.</p>`}>
+                      you named either way.</p>
+                    <p>A group spread such as <code>tau</code> is always positive. If its prior also
+                      covers negative values, as <code>dnorm(0, 1)</code> or${' '}
+                      <code>dcauchy(0, 1)</code> do, both settings use the positive half and fit it
+                      on the log scale.</p>
+                    <p>A group prior may read a data column, as in${' '}
+                      <code>a[group] ~ dnorm(g0 + g1*size, tau)</code>. That column needs one value
+                      per group.</p>`}>
                     Your model stays the same. Only the coordinates the sampler moves in change.
                   <//>
                 </div>` : null}
@@ -10592,8 +11272,8 @@
                     help=${html`
                     <p>The quap fit is an optimization and draws nothing. These draws are taken
                       afterwards from the fitted Gaussian. They feed the natural column, the
-                      predictions and the information criteria. mode, sd and the interval do not
-                      depend on them.</p>`}>
+                      predictions and the information criteria. The two interval ends in the summary
+                      are quantiles of these draws too. mode and sd do not depend on them.</p>`}>
                     Taken from the fitted Gaussian after the fit.
                   <//>` : null}
               </div>
@@ -10608,7 +11288,7 @@
                     </button>` : null}
                   ${busy ? html`
                     <button className="tool-btn tool-btn-sm tool-danger"
-                      onClick=${() => { RTHRun.cancel(); setBusy(null); }}>Cancel</button>` : null}
+                      onClick=${stopRun}>Cancel</button>` : null}
                   ${busy ? html`<span style=${{ fontSize: 12, color: 'var(--tool-note)' }}>
                     ${busy.stage}${busy.frac ? ' ' + Math.round(busy.frac * 100) + '%' : ''}</span>` : null}
                   <!-- Die Entwarnung als Zeile statt als Kasten. Der ganze Satz
@@ -10863,6 +11543,9 @@
                           in: a bounded parameter as its log or logit. Rhat and the effective sample
                           sizes refer to that scale. Use that file to check convergence elsewhere, and
                           the natural one to report numbers.</p>
+                        ${res.nonCentred ? html`<p>In that file a group parameter appears as its
+                          standardized offset, under a name of its own: <code>a_z[...]</code> where
+                          the summary shows <code>a[...]</code>.</p>` : null}
                         <p>${isNuts
                           ? 'A chain column and a draw column come first, so the file can still be '
                             + 'checked for convergence. Thinned to at most 2000 draws, evenly and per '
@@ -10960,12 +11643,13 @@
               <p>
                 <b>quap</b> puts a Gaussian at the posterior mode, with the curvature from a numerical
                 second derivative. Exact when the posterior is Gaussian, wrong without warning when it
-                is not. The cross-check tab evaluates the posterior directly along each parameter and
-                shows the disagreement. Where quap and the chains disagree, believe the chains.
+                is not. The cross-check tab evaluates the posterior directly along each parameter,
+                with the others following their correlation, and shows the disagreement. Where quap and the chains disagree, believe the chains.
               </p>
               <p>
                 <b>Scales.</b> A bounded parameter is fitted on an unconstrained scale: a standard
-                deviation as its logarithm, a probability through a logit. mode and sd in the summary
+                deviation as its logarithm, a probability through a logit. The spread of a group is
+                fitted as a logarithm whatever its prior. mode and sd in the summary
                 are on that scale and differ from a textbook that works on the natural scale. Both
                 are correct.
               </p>
