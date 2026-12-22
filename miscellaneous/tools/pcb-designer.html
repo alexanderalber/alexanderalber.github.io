@@ -2342,6 +2342,15 @@ var PCB = (function () {
     };
   }
 
+  /* The largest board side the size fields take. Everything here is worked out
+     on rasters of the whole board, so time and memory grow with the area: at
+     300 by 300 mm the areas and the copper take about 40 seconds, and a typing
+     error like 7000 would never finish. A saved file may be larger, up to the
+     biggest board Aisler makes (500 mm), so that nothing saved before this
+     limit existed is locked out: slow, but it opens. */
+  var MAX_BOARD_MM = 300;
+  var MAX_LOAD_MM = 500;
+
   function validSeg(s) {
     if (!s || typeof s !== 'object') return false;
     if (s.c) return Array.isArray(s.c) && s.c.length === 8 && s.c.every(isFinite);
@@ -2369,6 +2378,9 @@ var PCB = (function () {
     else {
       ['widthMm', 'heightMm'].forEach(function (k) {
         if (!isFinite(doc.board[k]) || +doc.board[k] <= 0) push('board.' + k + ' must be a positive number');
+        else if (+doc.board[k] > MAX_LOAD_MM) {
+          push('board.' + k + ' is ' + (+doc.board[k]) + ' mm, and this tool handles boards up to ' + MAX_LOAD_MM + ' mm');
+        }
       });
       if (doc.board.fab != null && FABS.indexOf(doc.board.fab) < 0) push('board.fab is unknown: ' + doc.board.fab);
       if (doc.board.clearanceMm != null && (!isFinite(doc.board.clearanceMm) || +doc.board.clearanceMm <= 0)) {
@@ -2671,6 +2683,51 @@ var PCB = (function () {
     return (cmd.ids || []).map(function (id) { return { id: id, props: cmd.props || {} }; });
   }
 
+  /* The closed shape a point lies directly in: of all closed rings on this side
+     that contain it, the smallest one. The outline divides both sides, so it
+     counts on both. Null for a point in no closed shape. */
+  function shapeAround(objects, side, x, y) {
+    var best = null, bestArea = Infinity;
+    objects.forEach(function (o) {
+      if (o.side !== side && !(o.kind === 'contour' && o.role === 'outline')) return;
+      (o.path || []).forEach(function (sub) {
+        if (!subClosed(sub)) return;
+        var polys = flattenPath([sub], FLAT_TOL);
+        if (!pointInPolys(polys, x, y)) return;
+        var a = Math.abs(polysArea(polys));
+        if (a < bestArea) { bestArea = a; best = o.id; }
+      });
+    });
+    return best;
+  }
+
+  /* The seed list after some shapes have moved, or null when no seed follows.
+
+     An area has no object of its own: it is whatever the lines enclose, and its
+     material hangs on a seed point somewhere inside. Moving only the lines left
+     that point behind, so the window lost its material and the area now under
+     the point got it, on an ordinary board the whole rest of the front.
+
+     A seed follows when the shape directly around it moves. A seed of the area
+     AROUND a moved shape stays, because its own boundary did not move. After
+     the move the seed must still lie directly in the same shape; where the new
+     place falls into some other shape and the old one still fits, it stays. */
+  function seedsWithShapes(doc, objects, ids, transform) {
+    var t = normTransform(transform), any = false;
+    var seeds = doc.seeds.map(function (s) {
+      var id = shapeAround(doc.objects, s.side, s.x, s.y);
+      if (id == null || ids.indexOf(id) < 0) return s;
+      var nx = s.x * t.sx + t.tx, ny = s.y * t.sy + t.ty;
+      if (shapeAround(objects, s.side, nx, ny) !== id
+        && shapeAround(objects, s.side, s.x, s.y) === id) return s;
+      any = true;
+      var c = cloneSeed(s);
+      c.x = nx; c.y = ny;
+      return c;
+    });
+    return any ? seeds : null;
+  }
+
   function applyCommand(doc, cmd) {
     if (!cmd || typeof cmd.type !== 'string') throw new Error('command needs a type');
     var next, inverse, i;
@@ -2769,8 +2826,14 @@ var PCB = (function () {
         c2.path = restore ? clonePath(byId[src.id]) : transformPath(src.path, cmd.transform);
         arr[at] = c2;
       }
-      next = withLists(doc, arr, null);
+      /* The seed points inside a moved shape go with it, in the same command
+         and therefore in the same undo step. An undo carries the seeds from
+         before verbatim, for the same reason it carries the paths. */
+      var movedSeeds = restore ? (Array.isArray(cmd.seeds) ? cmd.seeds.map(cloneSeed) : null)
+        : seedsWithShapes(doc, arr, before.map(function (e) { return e.id; }), cmd.transform);
+      next = withLists(doc, arr, movedSeeds);
       inverse = { type: 'transformObjects', restore: before };
+      if (movedSeeds) inverse.seeds = doc.seeds.map(cloneSeed);
       return { doc: next, inverse: inverse };
     }
 
@@ -2816,8 +2879,11 @@ var PCB = (function () {
 
     if (cmd.type === 'setBoard') {
       next = cloneDoc(doc);
-      next.board = cloneBoard(Object.assign({}, doc.board, cmd.board || {}));
-      return { doc: next, inverse: { type: 'setBoard', board: cloneBoard(doc.board) } };
+      /* The inverse REPLACES the board instead of merging into it. cloneBoard
+         leaves an optional field out while it is unset, so a merge could never
+         take away a field the command had set for the first time. */
+      next.board = cloneBoard(cmd.replace ? (cmd.board || {}) : Object.assign({}, doc.board, cmd.board || {}));
+      return { doc: next, inverse: { type: 'setBoard', board: cloneBoard(doc.board), replace: true } };
     }
 
     if (cmd.type === 'setFab') {
@@ -2826,7 +2892,7 @@ var PCB = (function () {
          dropped here and not carried into the previews as a lie. */
       next.board = cloneBoard(Object.assign({}, doc.board,
         { fab: FABS.indexOf(cmd.fab) < 0 ? doc.board.fab : cmd.fab }));
-      return { doc: next, inverse: { type: 'setBoard', board: cloneBoard(doc.board) } };
+      return { doc: next, inverse: { type: 'setBoard', board: cloneBoard(doc.board), replace: true } };
     }
 
     /* Same four shapes as setSeeds, same reason for carrying the whole previous
@@ -3810,6 +3876,73 @@ var PCB = (function () {
     return out;
   }
 
+  /* Clear entries for areas that may have holes, WITHOUT the dark entry
+     groupEntries writes for a hole. Dark means dark, not "leave this alone", so
+     at the end of a layer such an entry is not a hole but a solid: it puts
+     copper back into every window, moat and edge pullback inside it, and the
+     island in a ring-shaped cutout came out with its masks open all over.
+
+     Leaving the hole out is no answer either, because a Gerber region is always
+     solid. That was the worse half of it: the isolation channel round a net has
+     that net as its hole, the preview kept the copper (nonzero rule) and the
+     exported file deleted the whole net (until 2026-12-23).
+
+     A slit from the hole to the outside, as bridgeRings makes for KiCad, is
+     what Gerber calls a cut-in, and readers differ in how well they take a
+     slanted one. So an area with holes goes out as several areas without any:
+     it is cut into upright strips through the middle of every hole. Neighbouring
+     strips overlap by a few pixels. All of them are clear, so an overlap costs
+     nothing, and a gap would leave a hair of copper. An area without a hole goes
+     out ring for ring as it came in. */
+  function holeFreePieces(polys, opts) {
+    var list = polys.filter(function (p) { return p && p.length >= 3; });
+    if (!list.some(function (p) { return polyArea(p) < 0; })) return list;
+    var t = ringTree(list), out = [];
+    list.forEach(function (outer, k) {
+      if (t.depth[k] % 2) return;
+      var holes = list.filter(function (p, j) { return t.parent[j] === k && t.depth[j] % 2; });
+      if (!holes.length) { out.push(outer); return; }
+      stripPieces(outer, holes, opts).forEach(function (p) { out.push(p); });
+    });
+    return out;
+  }
+
+  function stripPieces(outer, holes, opts) {
+    var px = 2 * PX_PER_MM, over = 3;
+    var b = boundsOfPolys([outer]);
+    var x0 = Math.floor(b.minX * px) - 1, y0 = Math.floor(b.minY * px) - 1;
+    var w = Math.ceil(b.maxX * px) + 2 - x0, h = Math.ceil(b.maxY * px) + 2 - y0;
+    var shift = function (p) {
+      return p.map(function (q) { return [q[0] - x0 / px, q[1] - y0 / px]; });
+    };
+    var mask = new Uint8Array(w * h);
+    fillPolysPx(mask, w, h, [shift(outer)], px, 1);
+    fillPolysPx(mask, w, h, holes.map(shift), px, 0);
+    var cuts = holes.map(function (p) {
+      var hb = boundsOfPolys([p]);
+      return Math.round((hb.minX + hb.maxX) / 2 * px) - x0;
+    }).sort(function (a, c) { return a - c; });
+    cuts = [0].concat(cuts, [w]);
+    var pieces = [];
+    for (var k = 0; k + 1 < cuts.length; k++) {
+      if (cuts[k + 1] === cuts[k]) continue;
+      var from = Math.max(0, cuts[k] - over), to = Math.min(w, cuts[k + 1] + over);
+      var sw = to - from, strip = new Uint8Array(sw * h);
+      for (var y = 0; y < h; y++) {
+        strip.set(mask.subarray(y * w + from, y * w + to), y * sw);
+      }
+      flattenPath(maskToPath(strip, sw, h, x0 + from, y0, px, opts || {}), FLAT_TOL)
+        .forEach(function (p) { if (polyArea(p) > 0) pieces.push(p); });
+    }
+    return pieces;
+  }
+
+  function clearEntries(groups, opts) {
+    return groups.filter(function (g) { return g.outer.length; }).map(function (g) {
+      return entry(g.holes.length ? holeFreePieces(g.outer.concat(g.holes), opts) : g.outer, 'clear');
+    });
+  }
+
   function nonEmpty(list) {
     return list.filter(function (e) { return e.polys.length > 0; });
   }
@@ -4095,11 +4228,10 @@ var PCB = (function () {
        which side the seed was dropped on. Every entry made from it is CLEAR and
        comes last on its layer, so a cutout wins over anything drawn into the
        same place, a plated ring included: a pad inside a hole is not a pad.
-       groupEntries keeps an island inside a cutout (a ring of hole with board in
-       the middle) intact, because a hole ring comes back in the opposite
-       polarity. */
+       An island inside a cutout (a ring of hole with board in the middle) keeps
+       everything it carries, see clearEntries. */
     var cut = F.cutout.concat(B.cutout);
-    var cutClear = groupEntries(cut, 'clear');
+    var cutClear = clearEntries(cut, opts);
     /* Every boundary of every cutout area, outer rings and island rings alike:
        each one is a path the router has to follow, or the piece it encloses does
        not come free. */
@@ -4197,22 +4329,27 @@ var PCB = (function () {
        copper off the back at that spot, and if that eats a pad the user has to
        see it. The connectivity check reports exactly that as pad-dead. */
     /* The back-copper solver, if it has run. ONE clear entry, the etch mask,
-       and it goes on last of the copper steps so it cuts through the pads and
-       the plated rings as well: the isolation channel between two nets is not
-       negotiable, and a pad the channel has to cross was in the wrong place.
-       The cutouts still come after it, because a hole beats everything.
+       and it cuts through the plane and the pads: the isolation channel between
+       two nets is not negotiable, and a pad the channel has to cross was in the
+       wrong place. It goes through holeFreePieces, because a channel that runs
+       all the way round one net has that net's copper as its hole.
+
+       The plated rings follow it untouched. A ring that lost half its copper to
+       a channel would only LOOK separated, since the barrel joins the halves
+       again, so the solver keeps the channels off the rings instead; see
+       barrelPlan. The cutouts still come last, because a hole beats everything.
 
        THE INVARIANT: deriveLayers never calls the solver. The solver calls
        deriveLayers WITHOUT opts.partition to get the plain copper mask, works
        out these polygons, and the app then derives a second time with them.
        Turning this into a call would make the two mutually recursive. */
     var etchEntries = (opts.partition && opts.partition.etchPolys && opts.partition.etchPolys.length)
-      ? [entry(opts.partition.etchPolys, 'clear', false, 'etch')] : [];
+      ? [entry(holeFreePieces(opts.partition.etchPolys, opts), 'clear', false, 'etch')] : [];
     layers['B.Cu'] = nonEmpty(board
       .concat([entry(padCu, 'dark', false, 'pad')])
       .concat(bCuWin)
-      .concat([entry(ring, 'dark', false, 'ring'), entry(bore, 'clear', false, 'bore')])
       .concat(etchEntries)
+      .concat([entry(ring, 'dark', false, 'ring'), entry(bore, 'clear', false, 'bore')])
       .concat(cutClear));
     /* Mask layers are negative files: what is drawn is an OPENING, and a cutout
        must therefore produce nothing here. Drawing it would tell the fab
@@ -4439,6 +4576,54 @@ var PCB = (function () {
     };
   }
 
+  /* What the plated holes join. Every barrel connects whatever copper touches it
+     on either side, so the back labelling alone cannot say what is one conductor:
+     two pieces of the back can meet through a barrel standing in both, or through
+     two barrels in the one front plane. Rewrites `labels` in place so that such
+     pieces carry one label, and returns, per surviving label, the ids of the
+     holes that joined something, or null when there is no plated hole.
+
+     Copper within a pixel and a half of the bore counts as touching: the ring
+     may be cut by an etch, but the plating goes round the whole bore. */
+  function joinThroughBarrels(doc, derived, px, labels, count, w, h) {
+    var plated = (doc.holes || []).filter(function (hh) { return hh.plated; });
+    if (!plated.length) return null;
+    var fr = rasterizeCopper(derived, 'front', px);
+    var front = traceLib().labelComponents(fr.data, w, h, 1);
+    var up = new Int32Array(count + front.count), i;
+    for (i = 0; i < up.length; i++) up[i] = i;
+    /* The smaller label always wins, and back labels come first, so a group that
+       holds any back copper is named after a piece of the back. */
+    var root = function (a) { while (up[a] !== a) a = up[a] = up[up[a]]; return a; };
+    var join = function (a, b) { a = root(a); b = root(b); if (a < b) up[b] = a; else up[a] = b; };
+    var touched = plated.map(function (hh) {
+      var r = +hh.d / 2, far = r + 1.5 / px, seen = {}, list = [];
+      var x0 = Math.max(0, Math.floor((+hh.x - far) * px)), x1 = Math.min(w - 1, Math.ceil((+hh.x + far) * px));
+      var y0 = Math.max(0, Math.floor((+hh.y - far) * px)), y1 = Math.min(h - 1, Math.ceil((+hh.y + far) * px));
+      for (var y = y0; y <= y1; y++) {
+        for (var x = x0; x <= x1; x++) {
+          var d = Math.hypot((x + 0.5) / px - +hh.x, (y + 0.5) / px - +hh.y);
+          if (d > far) continue;
+          var at = y * w + x;
+          [labels[at], front.labels[at] < 0 ? -1 : count + front.labels[at]].forEach(function (L) {
+            if (L >= 0 && !seen[L]) { seen[L] = 1; list.push(L); }
+          });
+        }
+      }
+      for (var j = 1; j < list.length; j++) join(list[0], list[j]);
+      return list;
+    });
+    var by = {};
+    plated.forEach(function (hh, k) {
+      var back = touched[k].filter(function (L) { return L < count; });
+      if (back.length) (by[root(back[0])] = by[root(back[0])] || []).push({ id: hh.id, x: +hh.x, y: +hh.y, back: back });
+    });
+    var moved = false;
+    for (i = 0; i < count; i++) if (root(i) !== i) moved = true;
+    if (moved) for (i = 0; i < labels.length; i++) if (labels[i] >= 0) labels[i] = root(labels[i]);
+    return by;
+  }
+
   /* Is this net one piece of copper, and are the right nets apart?
      The whole check is one labelling of the back copper plus a lookup of the
      label under every pad centre. A pad is part of that copper (deriveLayers
@@ -4452,6 +4637,10 @@ var PCB = (function () {
     var ras = rasterizeCopper(derived, 'back', px);
     var cc = traceLib().labelComponents(ras.data, ras.width, ras.height, 1);
     var info = expectedNets(doc);
+    /* The back labels as they were, then joined through the barrels. The first
+       set is only asked when there is a short to explain. */
+    var backOnly = (doc.holes || []).some(function (hh) { return hh.plated; }) ? cc.labels.slice() : null;
+    var barrels = joinThroughBarrels(doc, derived, px, cc.labels, cc.count, ras.width, ras.height);
     var findings = [];
     var labelOf = {};
 
@@ -4517,7 +4706,31 @@ var PCB = (function () {
       if (L == null) return;
       var a = firstOn(pair[0], L), b = firstOn(pair[1], L);
       var p = info.padByKey[a];
-      findings.push(finding('nets-shorted', [a, b], p.cx, p.cy, { nets: [pair[0], pair[1]] }));
+      /* Two nets on one piece of the back are a short in the drawing. Two nets
+         that only meet through the holes are a different fault with a different
+         remedy, so the finding names the holes: those whose barrel stands in a
+         piece of the back that carries a pad of one of the two. */
+      var holes = [];
+      if (backOnly && barrels && barrels[L]) {
+        var under = function (net) {
+          var s = {};
+          info.nets[net].forEach(function (k) {
+            var q = info.padByKey[k], at = Math.floor(q.cy * px) * ras.width + Math.floor(q.cx * px);
+            if (labelOf[k] === L) s[backOnly[at]] = 1;
+          });
+          return s;
+        };
+        var sa = under(pair[0]), sb = under(pair[1]);
+        if (!Object.keys(sa).some(function (k) { return sb[k]; })) {
+          holes = barrels[L].filter(function (hh) {
+            return hh.back.some(function (k) { return sa[k] || sb[k]; });
+          });
+        }
+      }
+      findings.push(finding('nets-shorted', [a, b], holes.length ? holes[0].x : p.cx,
+        holes.length ? holes[0].y : p.cy,
+        holes.length ? { nets: [pair[0], pair[1]], holes: holes.map(function (hh) { return hh.id; }) }
+          : { nets: [pair[0], pair[1]] }));
     });
 
     if (info.bridged && info.hasBattery && live(info.nets['BAT+']).length && live(info.nets.VCC).length) {
@@ -5331,7 +5544,7 @@ var PCB = (function () {
 
      A pad of the net being routed is deliberately NOT keepout: the corridor has
      to reach it, that being the point. */
-  function partitionKeepout(doc, derived, nets, px, clearanceMm, edgeMm, w, h) {
+  function partitionKeepout(doc, derived, nets, px, clearanceMm, edgeMm, w, h, rings) {
     var n = w * h, i;
     var out = {};
     var holeList = doc.holes || [];
@@ -5376,6 +5589,11 @@ var PCB = (function () {
       nets.groups[net].forEach(function (p) {
         fillPolysPx(m, w, h, [p.poly], px, 1);
         fillPolysPx(gm, w, h, [growPoly(p.poly, clearanceMm)], px, 1);
+      });
+      /* A plated ring that touches one of the net's pads is as good as a pad. */
+      ((rings && rings[net]) || []).forEach(function (r) {
+        fillPolysPx(m, w, h, [r], px, 1);
+        fillPolysPx(gm, w, h, [growPoly(r, clearanceMm)], px, 1);
       });
       perNet[net] = m;
       grown[net] = gm;
@@ -6856,6 +7074,61 @@ var PCB = (function () {
     return { applied: applied, flipped: flipped };
   }
 
+  /* PLATED HOLES. A barrel joins the front copper to the back copper, and the
+     front is one sheet, so every plated hole on the board hangs on the same
+     conductor, whatever its place. On the back that conductor used to meet
+     whichever net the ring happened to sit in: four corner holes shorted the
+     battery through the front, and a single one did when a channel ran across
+     it, because an etch cuts the ring and not the barrel.
+
+     So the ring is kept apart on the BACK. It gets the isolation distance all
+     round, exactly like a foreign net, and what is left is the front plane and
+     its barrels as one conductor of its own that no net touches. The other way
+     round, an annulus in the front plane, would do the same electrically and is
+     not done because the front is the picture.
+
+     Except where the ring reaches a pad. Those two cannot be separated, so the
+     barrel is part of that pad's net: seed, keepout for the others, and no
+     channel through it. One net may own such holes. If two nets do, the front
+     plane shorts them and there is nothing to route; connectivity says so.
+
+     Returns, per hole, either the isolated ring or the net it belongs to. */
+  function barrelPlan(doc, nets, minGapMm) {
+    var plan = { free: [], rings: {} };
+    nets.names.forEach(function (net) { plan.rings[net] = []; });
+    (doc.holes || []).forEach(function (h) {
+      if (!h.plated) return;
+      var x = +h.x, y = +h.y, r = +h.ring / 2, own = null;
+      nets.names.forEach(function (net) {
+        if (own) return;
+        nets.groups[net].forEach(function (p) {
+          if (own) return;
+          if (pointInPolys([p.poly], x, y) || distToPolys([p.poly], x, y) - r < minGapMm) own = net;
+        });
+      });
+      if (own) plan.rings[own].push(circlePoly(x, y, r, CIRC_TOL));
+      else plan.free.push({ id: h.id, x: x, y: y, r: r });
+    });
+    return plan;
+  }
+
+  /* The moat round every free ring, as a pixel mask, or null without one. A
+     pixel wider than asked, for the reason the channel is rounded up. Pads and
+     the other rings are left out: a pad closer than the isolation distance
+     keeps its copper, and barrels need no distance from each other. */
+  function barrelMoat(doc, plan, nets, clearanceMm, w, h, px) {
+    if (!plan.free.length) return null;
+    var moat = new Uint8Array(w * h);
+    plan.free.forEach(function (b) {
+      fillPolysPx(moat, w, h, [circlePoly(b.x, b.y, b.r + clearanceMm + 1 / px, CIRC_TOL)], px, 1);
+    });
+    nets.names.forEach(function (net) {
+      nets.groups[net].forEach(function (p) { fillPolysPx(moat, w, h, [p.poly], px, 0); });
+      plan.rings[net].forEach(function (r) { fillPolysPx(moat, w, h, [r], px, 0); });
+    });
+    return moat;
+  }
+
   /* The whole thing. See the pipeline comment at the top of this section.
 
      opts: { derived (the PLAIN derivation, without opts.partition), pxPerMm,
@@ -6913,6 +7186,22 @@ var PCB = (function () {
     var copper = ras.data;
 
     var nets = partitionNets(doc);
+
+    /* The free plated rings and their moats leave the copper before anything is
+       routed, so everything below sees a board where they are simply not there.
+       `moatEtch` is what of it was copper and has to be milled. */
+    var barrels = barrelPlan(doc, nets, lim.spaceMm || 0);
+    var moat = barrelMoat(doc, barrels, nets, clearanceMm, w, h, px);
+    var moatEtch = null, uncut = null;
+    if (moat) {
+      uncut = copper;
+      copper = copper.slice();
+      moatEtch = new Uint8Array(n);
+      for (i = 0; i < n; i++) if (moat[i] && copper[i]) { copper[i] = 0; moatEtch[i] = 1; }
+      barrels.free.forEach(function (b) {
+        fillPolysPx(moatEtch, w, h, [circlePoly(b.x, b.y, b.r, CIRC_TOL)], px, 0);
+      });
+    }
     var netIndex = {};
     nets.order.forEach(function (net, k) { netIndex[net] = k; });
 
@@ -6927,6 +7216,7 @@ var PCB = (function () {
        of that copper can join them, and saying so up front is far more useful
        than a corridor that quietly fails to route. */
     var cc = traceLib().labelComponents(copper, w, h, 1);
+    var ccUncut = null;
     nets.order.forEach(function (net) {
       var seen = null, seenPad = null;
       nets.groups[net].forEach(function (p) {
@@ -6935,14 +7225,22 @@ var PCB = (function () {
         if (L < 0) return;
         if (seen == null) { seen = L; seenPad = p; return; }
         if (L !== seen) {
-          findings.push(finding('copper-severed', [seenPad.key, p.key], p.cx, p.cy, { net: net }));
+          /* The graphic or the plated holes? Without the moats the two pads
+             would sit on one piece, and the user has to move a hole. */
+          var byHoles = false;
+          if (uncut) {
+            if (!ccUncut) ccUncut = traceLib().labelComponents(uncut, w, h, 1);
+            byHoles = ccUncut.labels[pxOf(seenPad)] === ccUncut.labels[idx];
+          }
+          findings.push(finding('copper-severed', [seenPad.key, p.key], p.cx, p.cy,
+            byHoles ? { net: net, holes: true } : { net: net }));
           seen = L; seenPad = p;
         }
       });
     });
 
     var keep = partitionKeepout(doc, derived, nets, px, clearanceMm,
-      lim.copperEdgeMm || 0, w, h);
+      lim.copperEdgeMm || 0, w, h, barrels.rings);
     var clearancePx = clearanceMm * px;
     var traceRPx = Math.max(0.5, (lim.traceMm || clearanceMm) * px / 2);
 
@@ -6983,6 +7281,10 @@ var PCB = (function () {
         stampPadSeed(seed, scratch, w, h, p.poly, px, k);
       });
       pads.forEach(function (p) { fillPolysPx(claimed, w, h, [p.poly], px, 1); });
+      barrels.rings[net].forEach(function (r) {
+        stampPadSeed(seed, scratch, w, h, r, px, k);
+        fillPolysPx(claimed, w, h, [r], px, 1);
+      });
       if (anchors.length < 2) return;
 
       /* Where this net's corridors may run: on copper, inside the eroded board,
@@ -7280,8 +7582,12 @@ var PCB = (function () {
       slivers = trimSlivers(etch, owner, copper, w, h, px, nets, netIndex, sliverMm);
     }
 
+    /* The moats join the etch last. Until here they were not copper, and no
+       step above may give them back. */
     var etchPx = 0;
-    for (i = 0; i < n; i++) if (etch[i] && copper[i]) etchPx++;
+    for (i = 0; i < n; i++) {
+      if (moatEtch && moatEtch[i]) { etch[i] = 1; etchPx++; } else if (etch[i] && copper[i]) etchPx++;
+    }
     var pxArea = 1 / (px * px);
 
     /* Step 9: the etch mask back into polygons, cropped to what is set, the
@@ -7391,6 +7697,158 @@ var PCB = (function () {
     };
   }
 
+  /* The outlines of a part: its body, its round body where that reaches past the
+     rectangle (the head of an LED), and its pads. All convex. */
+  function partShapes(p) {
+    var out = [], c = p.def.bodyCircle;
+    if (p.def.body) out.push(padPoly(p.def.body, p));
+    if (c) {
+      var at = partPoint(p, c.cxMm, c.cyMm);
+      out.push(circlePoly(at[0], at[1], c.rMm, 0.05));
+    }
+    var bodies = out.length;
+    partPads(p).forEach(function (pad) { out.push(pad.poly); });
+    return { all: out, bodies: out.slice(0, bodies) };
+  }
+
+  /* How deep two convex polygons reach into each other, 0 when they do not: the
+     smallest overlap over the normals of all their edges. */
+  function convexOverlap(a, b) {
+    var best = Infinity, polys = [a, b];
+    for (var k = 0; k < 2; k++) {
+      var p = polys[k];
+      for (var i = 0; i < p.length; i++) {
+        var q = p[(i + 1) % p.length], nx = q[1] - p[i][1], ny = p[i][0] - q[0];
+        var l = Math.hypot(nx, ny);
+        if (l < 1e-9) continue;
+        var r = polys.map(function (poly) {
+          var lo = Infinity, hi = -Infinity;
+          poly.forEach(function (v) {
+            var t = (v[0] * nx + v[1] * ny) / l;
+            if (t < lo) lo = t;
+            if (t > hi) hi = t;
+          });
+          return [lo, hi];
+        });
+        var o = Math.min(r[0][1], r[1][1]) - Math.max(r[0][0], r[1][0]);
+        if (o <= 0) return 0;
+        if (o < best) best = o;
+      }
+    }
+    return best === Infinity ? 0 : best;
+  }
+
+  /* How far a polygon reaches out of the board, in millimetres, measured along
+     its edge every quarter millimetre. */
+  function overhang(poly, outline) {
+    var worst = 0;
+    for (var i = 0; i < poly.length; i++) {
+      var a = poly[i], b = poly[(i + 1) % poly.length];
+      var steps = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 0.25));
+      for (var s = 0; s < steps; s++) {
+        var x = a[0] + (b[0] - a[0]) * s / steps, y = a[1] + (b[1] - a[1]) * s / steps;
+        if (pointInPolys(outline, x, y)) continue;
+        var d = distToPolys(outline, x, y);
+        if (d > worst) worst = d;
+      }
+    }
+    return worst;
+  }
+
+  /* 4c. The parts themselves: do they fit on the board, next to each other, and
+     is there still a pad to solder to.
+
+     A pad off the board is an error. A body off the board is only a warning, for
+     a holder may stick out on purpose and the body outlines are approximations.
+     Two parts in one place are an error once they overlap by a millimetre and a
+     warning below that, for the same reason. The connectivity check only looks
+     at the CENTRE of a pad, so a pad that lost its rim shows up here: a warning
+     under nine tenths of its copper, an error under half. */
+  var PART_SLACK_MM = 0.1;
+
+  function partChecks(doc, derived, backCu, w, h, px, findings) {
+    var outline = derived.outline || [], list = docParts(doc);
+    var push = function (rule, severity, x, y, valueMm, ref, other, share) {
+      var f = {
+        rule: rule, severity: severity, side: null, x: round4(x), y: round4(y),
+        valueMm: valueMm == null ? null : round4(valueMm), limitMm: null, ref: ref
+      };
+      if (other != null) f.other = other;
+      if (share != null) f.share = round4(share);
+      findings.push(f);
+    };
+    var bores = doc.holes || [];
+    var shapes = list.map(partShapes);
+    list.forEach(function (p, ip) {
+      var padOut = false;
+      partPads(p).forEach(function (pad) {
+        var key = p.id + '.' + pad.name, out = overhang(pad.poly, outline);
+        if (out > 0.02) {
+          padOut = true;
+          push('pad-outside', 'error', pad.cx, pad.cy, out, key);
+          return;
+        }
+        if (!backCu) return;
+        var cells = polyPixels(pad.poly, w, h, px), kept = 0;
+        if (!cells.length) return;
+        cells.forEach(function (i) {
+          if (backCu[i]) { kept++; return; }
+          /* A bore in a pad has its own finding. */
+          var x = (i % w + 0.5) / px, y = (Math.floor(i / w) + 0.5) / px;
+          if (bores.some(function (hh) { return Math.hypot(+hh.x - x, +hh.y - y) <= +hh.d / 2; })) kept++;
+        });
+        var share = kept / cells.length;
+        if (share < 0.9) push('pad-copper', share < 0.5 ? 'error' : 'warn', pad.cx, pad.cy, null, key, null, share);
+      });
+      if (!padOut) {
+        var worst = 0;
+        shapes[ip].bodies.forEach(function (poly) { worst = Math.max(worst, overhang(poly, outline)); });
+        if (worst > PART_SLACK_MM) push('body-outside', 'warn', p.x, p.y, worst, p.ref);
+      }
+      for (var iq = ip + 1; iq < list.length; iq++) {
+        var deep = 0;
+        shapes[ip].all.forEach(function (a) {
+          shapes[iq].all.forEach(function (b) { deep = Math.max(deep, convexOverlap(a, b)); });
+        });
+        if (deep > PART_SLACK_MM) {
+          push('part-part', deep < 1 ? 'warn' : 'error', (p.x + list[iq].x) / 2, (p.y + list[iq].y) / 2,
+            deep, p.ref, list[iq].ref);
+        }
+      }
+    });
+  }
+
+  /* The pieces of board that hang on nothing: every connected area but the
+     largest. A crumb nowhere wider than half a millimetre is left out, because
+     the raster leaves such hairs where a cutout runs along the outline. */
+  function loosePieces(board, dist2edge, w, h, px) {
+    var none = { list: [], at: function () { return false; } };
+    var cc = traceLib().labelComponents(board, w, h, 1);
+    if (cc.count < 2) return none;
+    var size = new Float64Array(cc.count), deep = new Float64Array(cc.count);
+    var where = new Int32Array(cc.count), big = 0, i, L;
+    for (i = 0; i < board.length; i++) {
+      L = cc.labels[i];
+      if (L < 0) continue;
+      size[L]++;
+      if (dist2edge[i] > deep[L]) { deep[L] = dist2edge[i]; where[L] = i; }
+    }
+    for (L = 1; L < cc.count; L++) if (size[L] > size[big]) big = L;
+    var min = 0.25 * px, isLoose = {}, list = [];
+    for (L = 0; L < cc.count; L++) {
+      if (L === big || deep[L] < min * min) continue;
+      isLoose[L] = 1;
+      list.push({ x: (where[L] % w + 0.5) / px, y: (Math.floor(where[L] / w) + 0.5) / px, areaMm2: size[L] / (px * px) });
+    }
+    return {
+      list: list,
+      at: function (x, y) {
+        var ix = Math.floor(x * px), iy = Math.floor(y * px);
+        return ix >= 0 && iy >= 0 && ix < w && iy < h && !!isLoose[cc.labels[iy * w + ix]];
+      }
+    };
+  }
+
   /* DRC-lite: the checks that can be made honestly from what this tool knows.
      Raster rules for everything about widths and clearances, exact arithmetic
      for the holes and the silk stroke widths.
@@ -7404,7 +7862,7 @@ var PCB = (function () {
     var lim = limits || fabLimits(doc.board && doc.board.fab, doc.board && doc.board.finish);
     var px = opts.pxPerMm == null ? DRC_PX_PER_MM : +opts.pxPerMm;
     var derived = opts.derived || deriveLayers(doc, opts);
-    var findings = [], state = { truncated: false };
+    var findings = [], state = { truncated: false }, backCu = null;
     var area = rasterizeBoardArea(derived, px);
     var w = area.width, h = area.height, n = w * h, i;
 
@@ -7422,6 +7880,8 @@ var PCB = (function () {
 
     SIDES.forEach(function (side) {
       var cu = rasterizeCopper(derived, side, px);
+
+      if (side === 'back') backCu = cu.data;
 
       /* 1. minimum copper feature width. Both sides, because decorative front
             copper is manufactured exactly like a trace. */
@@ -7580,6 +8040,19 @@ var PCB = (function () {
       });
     });
 
+    partChecks(doc, derived, backCu, w, h, px, findings);
+
+    /* Board that is not attached to the rest: it falls out when the profile is
+       milled. Copper at its edge is then beside the point, so the filter below
+       drops those findings in favour of this one. */
+    var loose = loosePieces(area.data, areaDist, w, h, px);
+    loose.list.forEach(function (p) {
+      findings.push({
+        rule: 'loose-piece', severity: 'error', side: null, x: round4(p.x), y: round4(p.y),
+        valueMm: null, limitMm: null, areaMm2: round4(p.areaMm2)
+      });
+    });
+
     /* The derivation keeps copper off the edge everywhere except at a plated
        ring, which it draws last on purpose. So copper at the edge is nearly
        always a ring, and saying which one is the useful part of the finding. A
@@ -7588,6 +8061,7 @@ var PCB = (function () {
     findings.forEach(function (f) { if (f.rule === 'hole-outside') offBoard[f.ref] = 1; });
     findings = findings.filter(function (f) {
       if (f.rule !== 'copper-edge') return true;
+      if (f.x != null && loose.at(f.x, f.y)) return false;
       var owner = holeList.filter(function (hh) {
         return hh.plated && Math.hypot(f.x - +hh.x, f.y - +hh.y) <= +hh.ring / 2 + 1 / px;
       })[0];
@@ -10145,6 +10619,8 @@ var PCB = (function () {
     DRC_MAX_FINDINGS: DRC_MAX_FINDINGS,
     PARTITION_PX_PER_MM: PARTITION_PX_PER_MM,
     MIN_SOLVE_CLEARANCE_MM: MIN_SOLVE_CLEARANCE_MM,
+    MAX_BOARD_MM: MAX_BOARD_MM,
+    MAX_LOAD_MM: MAX_LOAD_MM,
     DEFAULT_CLEARANCE_MM: DEFAULT_CLEARANCE_MM,
     fabColors: fabColors,
     GERBER_LAYERS: GERBER_LAYERS,
@@ -10367,6 +10843,15 @@ var PCB = (function () {
     }
     function runLocal(job) {
       if (!local) local = {};
+      /* On the page's own thread an oversized board would freeze the tab for
+         minutes, so there it is refused instead of worked out. */
+      var b = job.doc && job.doc.board;
+      if (b && b.widthMm * b.heightMm > PCB.MAX_BOARD_MM * PCB.MAX_BOARD_MM) {
+        setTimeout(function () {
+          deliver({ id: job.id, op: job.op, error: 'the board is too large for this browser. Make it smaller on board config.' });
+        }, 0);
+        return;
+      }
       setTimeout(function () { deliver(PCB.pipeStep(local, job)); }, 0);
     }
     function giveUp() {
@@ -13547,7 +14032,12 @@ var PCB = (function () {
     'hole-hole': 'Holes overlap or sit too close',
     'hole-pad': 'Hole on or too close to a part pad',
     'hole-body': 'Hole under a part',
-    'hole-copper': 'Copper too close to an unplated hole'
+    'hole-copper': 'Copper too close to an unplated hole',
+    'pad-outside': 'Part pad reaches past the board edge',
+    'pad-copper': 'Part pad has lost copper',
+    'body-outside': 'Part sticks out over the board edge',
+    'part-part': 'Two parts in the same place',
+    'loose-piece': 'A piece of the board is not attached to the rest and falls out'
   };
 
   /* The editable limits, in the order they are shown. Every entry names the
@@ -13642,6 +14132,19 @@ var PCB = (function () {
   /* One decimal, and the trailing zero dropped: a summary line saying where a
      part sits wants "36.9" and "40", not "36.90" and "40.0". */
   const fmt1 = (v) => (v == null || !isFinite(+v) ? '?' : String(Math.round(+v * 10) / 10));
+
+  /* Where the autosave lives, and where the one of an earlier visit waits. */
+  const SAVE_KEYS = {
+    saved: { doc: 'pcbDesignerDoc2', ref: 'pcbDesignerRef2' },
+    parked: { doc: 'pcbDesignerDocOld', ref: 'pcbDesignerRefOld' }
+  };
+
+  /* Whether a document holds anything a user would miss. One question, asked in
+     one place: the autosave once kept boards the restore bar did not offer, and
+     then deleted them. */
+  function hasWork(d) {
+    return !!(d.objects.length || d.seeds.length || d.holes.length || (d.parts || []).length || d.ref);
+  }
 
   function App() {
     const [doc, setDoc] = useState(() => PCB.emptyDoc());
@@ -13756,13 +14259,19 @@ var PCB = (function () {
     const showIslands = checkOverlay === 'islands';
     const [markSel, setMarkSel] = useState(null);
     const [limDraft, setLimDraft] = useState(() => limitDraftOf('aisler', 'enig'));
-    const [restorePrompt, setRestorePrompt] = useState(null);
+    /* Boards of earlier visits that can still be brought back, the newest first,
+       as { doc, slot }. Slot 'saved' is the autosave itself, 'parked' the copy it
+       is moved to once this visit has work of its own; see parkSaved. */
+    const [restoreList, setRestoreList] = useState([]);
+    const restorePrompt = restoreList.length ? restoreList[0] : null;
     const [bundles, setBundles] = useState(null);
 
     const fileRef = useRef(null);
     const jsonRef = useRef(null);
     const tabsRef = useRef(null);
     const refURLRef = useRef(null);
+    const restoreRef = useRef(restoreList);
+    restoreRef.current = restoreList;
     const docRef = useRef(doc);
     const undoRef = useRef(undoStack);
     const redoRef = useRef(redoStack);
@@ -14244,40 +14753,80 @@ var PCB = (function () {
     }, [undo, redo, runCmds]);
 
     useEffect(() => {
-      try {
-        const raw = localStorage.getItem('pcbDesignerDoc2');
-        if (!raw) return;
-        const v = PCB.validateDoc(JSON.parse(raw));
-        if (v.ok && (v.doc.objects.length || v.doc.seeds.length || v.doc.holes.length)) setRestorePrompt(v.doc);
-      } catch (e) { /* a corrupt autosave is not worth a message */ }
+      const list = [];
+      ['saved', 'parked'].forEach((slot) => {
+        try {
+          const raw = localStorage.getItem(SAVE_KEYS[slot].doc);
+          if (!raw) return;
+          const v = PCB.validateDoc(JSON.parse(raw));
+          if (v.ok && hasWork(v.doc)) list.push({ doc: v.doc, slot: slot });
+        } catch (e) { /* a corrupt autosave is not worth a message */ }
+      });
+      if (list.length) { restoreRef.current = list; setRestoreList(list); }
     }, []);
 
+    /* The autosave of the last visit is still waiting for an answer and still
+       lies where this visit would save. */
+    function savedPending() {
+      const l = restoreRef.current;
+      return !!(l.length && l[0].slot === 'saved');
+    }
+
+    /* Out of the way with it: the board of the last visit moves to a second
+       pair of keys, still offered by the bar, and the autosave is free for the
+       board on screen. There is one parking place, so a board parked earlier
+       and never asked for gives way. Moved rather than copied, because a
+       reference picture can fill the storage on its own. */
+    function parkSaved() {
+      const from = SAVE_KEYS.saved, to = SAVE_KEYS.parked;
+      ['doc', 'ref'].forEach((k) => {
+        const raw = localStorage.getItem(from[k]);
+        localStorage.removeItem(to[k]);
+        localStorage.removeItem(from[k]);
+        if (raw == null) return;
+        try { localStorage.setItem(to[k], raw); } catch (e) { /* the bar still has the document in memory */ }
+      });
+      const list = [{ doc: restoreRef.current[0].doc, slot: 'parked' }];
+      restoreRef.current = list;
+      setRestoreList(list);
+    }
+
     useEffect(() => {
-      if (restorePrompt) return undefined;
       const id = setTimeout(() => {
         try {
-          if (doc.objects.length || doc.seeds.length || doc.holes.length || doc.ref || (doc.parts || []).length) {
+          if (savedPending()) {
+            if (!workAtRisk()) return;
+            parkSaved();
+          }
+          if (hasWork(doc)) {
             /* Stamped like the downloaded file, so a restored board is not
                treated as one from before the solver and does not come back with
                its battery and button pinned. */
-            localStorage.setItem('pcbDesignerDoc2', JSON.stringify(stamped()));
+            const text = JSON.stringify(stamped());
+            try { localStorage.setItem('pcbDesignerDoc2', text); }
+            catch (e) {
+              /* Full. The parked picture is the least important thing in there. */
+              localStorage.removeItem(SAVE_KEYS.parked.ref);
+              localStorage.setItem('pcbDesignerDoc2', text);
+            }
           } else {
             localStorage.removeItem('pcbDesignerDoc2');
           }
         } catch (e) { /* quota or private mode: autosave is a convenience */ }
       }, 600);
       return () => clearTimeout(id);
-    }, [doc, restorePrompt]);
+    }, [doc, restoreList]);
 
     useEffect(() => {
-      if (restorePrompt || !img || !refURLRef.current) return undefined;
+      if (!img || !refURLRef.current) return undefined;
       const id = setTimeout(() => {
+        if (savedPending()) return;
         try {
           localStorage.setItem('pcbDesignerRef2', JSON.stringify({ url: refURLRef.current, w: img.w, h: img.h }));
         } catch (e) { /* a big reference image can blow the quota; the document matters more */ }
       }, 600);
       return () => clearTimeout(id);
-    }, [img, restorePrompt]);
+    }, [img, restoreList]);
 
     useEffect(() => {
       setBoardDraft({ w: String(doc.board.widthMm), h: String(doc.board.heightMm) });
@@ -14379,9 +14928,9 @@ var PCB = (function () {
       setView({ z: 1, cx: (+doc.board.widthMm) / 2, cy: (+doc.board.heightMm) / 2 });
     }, [doc.board.widthMm, doc.board.heightMm]);
 
-    function loadRefImage() {
+    function loadRefImage(slot) {
       try {
-        const raw = localStorage.getItem('pcbDesignerRef2');
+        const raw = localStorage.getItem(SAVE_KEYS[slot].ref);
         if (!raw) return;
         const r = JSON.parse(raw);
         refURLRef.current = r.url;
@@ -14406,25 +14955,38 @@ var PCB = (function () {
     }
 
     function acceptRestore() {
-      const pr = promoteOnLoad(restorePrompt);
+      if (workAtRisk() && !window.confirm('Replace the current board with the one from an earlier visit? This cannot be undone.')) return;
+      const pr = promoteOnLoad(restorePrompt.doc);
       const d = pr.doc;
       docRef.current = d;
       setDoc(d);
       setUndoStack([]);
       setRedoStack([]);
       setSel([]);
-      loadRefImage();
-      setRestorePrompt(null);
+      setDraft(null);
+      /* Whatever picture is loaded belongs to the board that is being replaced. */
+      setImg(null);
+      refURLRef.current = null;
+      if (restorePrompt.slot === 'parked') forgetRefImage();
+      loadRefImage(restorePrompt.slot);
+      if (restorePrompt.slot === 'parked') dropSaved('parked');
+      restoreRef.current = restoreList.slice(1);
+      setRestoreList(restoreRef.current);
       setExample(null);
       setMsg('Last session restored.' + pr.note);
     }
 
-    function discardRestore() {
+    function dropSaved(slot) {
       try {
-        localStorage.removeItem('pcbDesignerDoc2');
-        localStorage.removeItem('pcbDesignerRef2');
+        localStorage.removeItem(SAVE_KEYS[slot].doc);
+        localStorage.removeItem(SAVE_KEYS[slot].ref);
       } catch (e) { /* nothing to do */ }
-      setRestorePrompt(null);
+    }
+
+    function discardRestore() {
+      dropSaved(restorePrompt.slot);
+      restoreRef.current = restoreList.slice(1);
+      setRestoreList(restoreRef.current);
     }
 
     /* ---- base config ---- */
@@ -14473,6 +15035,12 @@ var PCB = (function () {
         setErr('Board width and height have to be positive numbers.');
         return;
       }
+      /* A loaded file may be larger than the limit; its own size stays legal. */
+      if (w > Math.max(PCB.MAX_BOARD_MM, +doc.board.widthMm) || h > Math.max(PCB.MAX_BOARD_MM, +doc.board.heightMm)) {
+        setBoardDraft({ w: String(doc.board.widthMm), h: String(doc.board.heightMm) });
+        setErr('The board can be at most ' + PCB.MAX_BOARD_MM + ' mm on each side. Larger boards take minutes to work out.');
+        return;
+      }
       setErr('');
       if (Math.abs(w - doc.board.widthMm) < 1e-9 && Math.abs(h - doc.board.heightMm) < 1e-9) return;
       runCmds([{ type: 'setBoard', board: { widthMm: w, heightMm: h } }]);
@@ -14493,12 +15061,19 @@ var PCB = (function () {
            bottom edge, and tx/ty of 0 put every image in the top left corner. */
         const bW = +docRef.current.board.widthMm, bH = +docRef.current.board.heightMm;
         const k = Math.min(bW / w, bH / h);
-        runCmds([{ type: 'setRef', ref: {
-          opacity: 0.55, k: k,
-          tx: (bW - w * k) / 2, ty: (bH - h * k) / 2,
-          iw: w, ih: h, rotDeg: 0
-        } }]);
-        setMsg('Image loaded, ' + w + ' by ' + h + ' pixels, fitted to the board and centered.');
+        const was = docRef.current.ref;
+        if (was && !img && was.iw === w && was.ih === h) {
+          /* A loaded project knows where its picture sat but does not hold the
+             picture. One of exactly that size, with none loaded, goes there. */
+          setMsg('Image loaded, ' + w + ' by ' + h + ' pixels, placed where the project had it.');
+        } else {
+          runCmds([{ type: 'setRef', ref: {
+            opacity: 0.55, k: k,
+            tx: (bW - w * k) / 2, ty: (bH - h * k) / 2,
+            iw: w, ih: h, rotDeg: 0
+          } }]);
+          setMsg('Image loaded, ' + w + ' by ' + h + ' pixels, fitted to the board and centered.');
+        }
         try {
           const s = Math.min(1, 900 / Math.max(w, h));
           const c = scratch(Math.max(1, Math.round(w * s)), Math.max(1, Math.round(h * s)));
@@ -15446,6 +16021,13 @@ var PCB = (function () {
         return f.net + ' is not one piece of copper: ' + padName(a) + ' and ' + padName(b)
           + ' are not connected.';
       }
+      if (f.code === 'nets-shorted' && f.holes) {
+        const n = f.holes.map(holeName);
+        return f.nets[0] + ' and ' + f.nets[1] + ' are shorted through the metal inside '
+          + (n.length > 1 ? 'the plated holes ' + n.slice(0, -1).join(', ') + ' and ' + n[n.length - 1] : 'plated hole ' + n[0])
+          + ': it joins the copper on the front and the back. Untick Plated on the drill tab, or move the hole'
+          + (n.length > 1 ? 's' : '') + ' away from the pads.';
+      }
       if (f.code === 'nets-shorted') {
         return f.nets[0] + ' and ' + f.nets[1] + ' are shorted: ' + padName(a) + ' and ' + padName(b)
           + ' sit on the same copper.';
@@ -15466,6 +16048,11 @@ var PCB = (function () {
        with what to DO about it. */
     function solverText(f) {
       const a = f.refs[0], b = f.refs[1];
+      if (f.code === 'copper-severed' && f.holes) {
+        return f.net + ' cannot be one piece of copper: the plated holes cut ' + padName(a) + ' off from '
+          + padName(b) + '. The tool keeps the back copper away from every plated ring. Move a hole, make its ring'
+          + ' smaller, or untick Plated on the drill tab.';
+      }
       if (f.code === 'copper-severed') {
         return f.net + ' cannot be one piece of copper: ' + padName(a) + ' and ' + padName(b)
           + ' sit on copper the graphic has cut apart. A window on the front takes the copper off the'
@@ -15502,16 +16089,21 @@ var PCB = (function () {
       return f.code;
     }
 
+    /* The label the holes list shows, because a hole's id appears nowhere on
+       the page. Empty for anything that is not a hole. */
+    function holeName(id) {
+      const i = doc.holes.findIndex((h) => h.id === id);
+      return i < 0 ? '' : (doc.holes[i].plated ? 'PTH ' : 'NPTH ') + (i + 1);
+    }
+
     function drcText(f) {
       const ring = f.rule === 'copper-edge' && !!f.ref;
       const name = ring ? 'Copper ring of a plated hole reaches the board edge' : (RULE_LABEL[f.rule] || f.rule);
-      const val = f.valueMm == null ? '' : mm2(f.valueMm) + ' against ' + mm2(f.limitMm);
-      /* The label the holes list shows, because a hole's id appears nowhere on
-         the page. Empty for anything that is not a hole. */
-      const holeName = (id) => {
-        const i = doc.holes.findIndex((h) => h.id === id);
-        return i < 0 ? '' : (doc.holes[i].plated ? 'PTH ' : 'NPTH ') + (i + 1);
-      };
+      const val = f.rule === 'pad-copper' ? Math.round(f.share * 100) + '% of the pad is left'
+        : f.rule === 'loose-piece' ? f.areaMm2.toFixed(1) + ' mm²'
+        : (f.rule === 'pad-outside' || f.rule === 'body-outside') ? 'by ' + mm2(f.valueMm)
+        : f.rule === 'part-part' ? 'overlap ' + mm2(f.valueMm)
+        : f.valueMm == null ? '' : mm2(f.valueMm) + ' against ' + mm2(f.limitMm);
       const named = (id) => holeName(id) || padName(id);
       const where = f.side
         ? [holeName(f.ref), f.side].filter(Boolean).join(', ')
@@ -15745,7 +16337,7 @@ var PCB = (function () {
           clearanceMm: solveClearance,
           fab: doc.board.fab,
           finish: doc.board.finish,
-          algo: 1
+          algo: 2   // 2: plated rings are kept apart on the back (2026-12-23)
         };
       }
       return out;
@@ -15755,12 +16347,16 @@ var PCB = (function () {
       download(new Blob([JSON.stringify(stamped(), null, 2)], { type: 'application/json' }), projName + '-project.json');
     }
 
-    function applyProject(text, label) {
+    /* `ask` puts the question the example and New board also put, but only once
+       the file has turned out to be readable. */
+    function applyProject(text, label, ask) {
       let parsed = null;
       try { parsed = JSON.parse(text); }
       catch (e) { setErr('That file is not valid JSON.'); return false; }
       const v = PCB.validateDoc(parsed);
       if (!v.ok) { setErr('Not a valid project file: ' + v.errors.slice(0, 3).join('; ')); return false; }
+      if (ask && workAtRisk()
+        && !window.confirm('Replace the current board with the project file? This cannot be undone.')) return false;
       const pr = promoteOnLoad(v.doc);
       docRef.current = pr.doc;
       setDoc(pr.doc);
@@ -15777,7 +16373,14 @@ var PCB = (function () {
     function loadJson(file) {
       if (!file) return;
       const r = new FileReader();
-      r.onload = () => { applyProject(String(r.result), 'Project loaded'); };
+      r.onload = () => {
+        if (!applyProject(String(r.result), 'Project loaded', true)) return;
+        /* A project file never holds its picture, so the one on screen belongs
+           to the board that is gone and would sit at the new one's place. */
+        setImg(null);
+        refURLRef.current = null;
+        forgetRefImage();
+      };
       r.readAsText(file);
     }
 
@@ -15785,13 +16388,13 @@ var PCB = (function () {
     function workAtRisk() {
       const d = docRef.current;
       if (example && d === example.doc) return false;
-      return !!(d.objects.length || d.seeds.length || d.holes.length || (d.parts || []).length || d.ref);
+      return hasWork(d);
     }
 
-    /* While the restore prompt is open, that key still belongs to the unfinished
-       board it offers to bring back. */
+    /* As long as the saved board of the last visit still sits under the autosave
+       keys, the picture there is its picture. */
     function forgetRefImage() {
-      if (restorePrompt) return;
+      if (savedPending()) return;
       try { localStorage.removeItem('pcbDesignerRef2'); } catch (e) { /* nothing to do */ }
     }
 
@@ -16675,7 +17278,8 @@ var PCB = (function () {
     /* ------------------------------------------------------------- markup */
 
     const restoreBar = restorePrompt ? html`<div className="pcb-restore">
-      <span>An unfinished board from your last visit is still here.</span>
+      <span>${restorePrompt.slot === 'parked' ? 'An unfinished board from an earlier visit is still here.'
+        : 'An unfinished board from your last visit is still here.'}</span>
       <button type="button" className="tool-btn" onClick=${acceptRestore}>Restore</button>
       <button type="button" className="tool-btn tool-danger" onClick=${discardRestore}>${ToolIcons.el('remove')}Discard</button>
     </div>` : null;
@@ -17621,8 +18225,9 @@ var PCB = (function () {
         ${lead('drill', 'What this tab is for', html`<${React.Fragment}>
           <p>
             Round holes: for hanging the board up, for a screw, for whatever the artwork needs. A plated hole gets a copper ring
-            on both sides and an opening in both masks. An unplated hole is drilled and nothing else. The two go into separate
-            Excellon files. The origin is the top left corner of the board, y pointing down.
+            on both sides and an opening in both masks. An unplated hole is drilled and nothing else. The metal inside a plated
+            hole connects the front copper to the back, so on the back the tool mills a gap around its ring and the circuit
+            never touches it. The two kinds go into separate Excellon files. The origin is the top left corner of the board, y pointing down.
           </p>
           <p>
             The finished BACK shows dimmed under the artwork: the copper, the milled channels between the nets, the pads, and
