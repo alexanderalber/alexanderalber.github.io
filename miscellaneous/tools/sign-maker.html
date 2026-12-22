@@ -203,6 +203,7 @@
       // a rod no thicker than the sign, so it never stands above the head it leaves
       s.rod = Math.min(s.rod, P.plate + P.relief);
       P.fillet = clamp(P.fillet, 0, 20); P.margin = clamp(P.margin, 0, 15);
+      P.fillet = freeFillet(P);
       return P;
     }
 
@@ -220,7 +221,8 @@
         var base = ch.normalize('NFD').replace(/[̀-ͯ]/g, '');
         g = font.glyphs[base];
       }
-      if (!g) g = font.glyphs['?'];
+      var missing = !g;
+      if (missing) g = font.glyphs['?'];
       var rings = [], cur = null, x = 0, y = 0;
       var o = g.o ? g.o.trim().split(/\s+/) : [], i = 0;
       var num = function () { return Number(o[i++]); };
@@ -247,7 +249,23 @@
         if (r.length >= 4 && r[0] === r[r.length - 2] && r[1] === r[r.length - 1]) r.length -= 2;
         return r.length >= 6;
       });
-      return (cache[ch] = { adv: g.ha || 0, rings: rings });
+      return (cache[ch] = { adv: g.ha || 0, rings: rings, parts: glyphParts(rings), missing: missing });
+    }
+
+    /* The rings of a glyph as shapes: each outer ring with the counters cut
+       out of it. The ring on an Å overlaps the A, a cedilla its c, so the
+       shapes are filled one by one and united afterwards. Outer rings all run
+       the way the largest ring does, counters the other way; a counter goes to
+       the smallest outer ring around it. */
+    function glyphParts(rings) {
+      var big = 0, outers = [], holes = [];
+      rings.forEach(function (r) { var a = ringArea(r); if (Math.abs(a) > Math.abs(big)) big = a; });
+      rings.forEach(function (r) { var a = ringArea(r); (a * big > 0 ? outers : holes).push({ a: Math.abs(a), rings: [r] }); });
+      outers.sort(function (p, q) { return p.a - q.a; });
+      holes.forEach(function (h) {
+        for (var i = 0; i < outers.length; i++) if (outers[i].a > h.a && inRing(outers[i].rings[0], h.rings[0][0], h.rings[0][1])) { outers[i].rings.push(h.rings[0]); return; }
+      });
+      return outers.map(function (o) { return o.rings; });
     }
 
     // the capital height in font units, from the top of an H
@@ -302,33 +320,39 @@
       return bb;
     }
 
+    // composed characters, because the typefaces have an ü but no combining dots
     function textLines(content) {
-      return String(content || '').replace(/\r/g, '').split('\n').map(function (s) { return s.replace(/\s+$/, ''); })
+      return String(content || '').normalize('NFC').replace(/\r/g, '').split('\n').map(function (s) { return s.replace(/\s+$/, ''); })
         .slice(0, MAX_LINES);
     }
 
     /* The lines set in font units: aligned left, centred or right on x = 0,
        baselines pitch capital heights apart, the whole block centred on its
-       own bounding box. */
+       own bounding box. "parts" holds the same rings grouped into shapes,
+       "missing" the characters the typeface lacks. */
     function layoutText(font, content, pitch, align) {
-      var cap = capHeight(font), lines = textLines(content), rings = [];
+      var cap = capHeight(font), lines = textLines(content), rings = [], parts = [], missing = [];
       while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
       lines.forEach(function (line, li) {
         var chars = Array.from(line), adv = 0, gl = chars.map(function (c) { var g = glyphRings(font, c); adv += g.adv; return g; });
         var x = align === 'left' ? 0 : align === 'right' ? -adv : -adv / 2, y0 = -li * pitch * cap;
-        gl.forEach(function (g) {
-          g.rings.forEach(function (r) {
-            var q = new Float64Array(r.length);
-            for (var i = 0; i < r.length; i += 2) { q[i] = r[i] + x; q[i + 1] = r[i + 1] + y0; }
-            rings.push(q);
+        gl.forEach(function (g, gi) {
+          if (g.missing && missing.indexOf(chars[gi]) < 0) missing.push(chars[gi]);
+          g.parts.forEach(function (part) {
+            parts.push(part.map(function (r) {
+              var q = new Float64Array(r.length);
+              for (var i = 0; i < r.length; i += 2) { q[i] = r[i] + x; q[i + 1] = r[i + 1] + y0; }
+              rings.push(q);
+              return q;
+            }));
           });
           x += g.adv;
         });
       });
-      if (!rings.length) return { rings: [], bbox: null, cap: cap, lines: lines.length };
+      if (!rings.length) return { rings: [], parts: [], missing: missing, bbox: null, cap: cap, lines: lines.length };
       var bb = ringsBox(rings), cx = (bb[0] + bb[2]) / 2, cy = (bb[1] + bb[3]) / 2;
       rings.forEach(function (q) { for (var i = 0; i < q.length; i += 2) { q[i] -= cx; q[i + 1] -= cy; } });
-      return { rings: rings, bbox: [bb[0] - cx, bb[1] - cy, bb[2] - cx, bb[3] - cy], cap: cap, lines: lines.length };
+      return { rings: rings, parts: parts, missing: missing, bbox: [bb[0] - cx, bb[1] - cy, bb[2] - cx, bb[3] - cy], cap: cap, lines: lines.length };
     }
 
     /* ---------- 2D distance fields, negative inside ---------- */
@@ -383,8 +407,16 @@
 
     /* A cloud: bumps of one radius whose centres sit evenly, by arc length,
        on an ellipse inset by that radius, one at the top centre; how far
-       they overlap sets the depth of the valleys between them. */
+       they overlap sets the depth of the valleys between them. On a flat
+       cloud a few bumps are not enough: none lands at the ends, or only a
+       thin strip joins them. Such a cloud gets as many more as it takes. */
     function cloudCircles(A, B, n, puff) {
+      var C = cloudRing(A, B, n, puff);
+      for (var m = n + 1; C.bare && m <= 80; m++) C = cloudRing(A, B, m, puff);
+      return C;
+    }
+
+    function cloudRing(A, B, n, puff) {
       var k = 0.55 + 0.35 * (1 - puff), rb = Math.min(A, B) * 0.3;
       for (var it = 0; it < 6; it++) {
         var a = Math.max(A - rb, 1), b = Math.max(B - rb, 1);
@@ -406,32 +438,58 @@
         }
         return res;
       };
-      // the bumps rarely land on the ends of the axes, so stretch their ellipse until the cloud is as wide and tall as asked
-      for (var it2 = 0; it2 < 4; it2++) {
-        out = place();
-        var mx = 0, my = 0;
-        out.forEach(function (p) { mx = Math.max(mx, Math.abs(p[0]) + rb); my = Math.max(my, Math.abs(p[1]) + rb); });
-        a2 = Math.max(0.5, a2 + A - mx); b2 = Math.max(0.5, b2 + B - my);
+      /* The bumps rarely land on the ends of the axes, so stretch their ellipse
+         until the cloud is as wide and tall as asked. The ellipse is part of
+         the cloud and counts too, and so does the blend that fills the valley
+         when two bumps straddle an end. An odd number has no bump at the
+         bottom, so the whole is moved up or down to be centred. */
+      var right, top, low, side, foot;
+      var measure = function () {
+        out = place(); side = 0; top = 0; foot = 0;
+        out.forEach(function (p) { side = Math.max(side, Math.abs(p[0]) + rb); top = Math.max(top, p[1] + rb); foot = Math.max(foot, rb - p[1]); });
+        right = Math.max(side, a2); low = Math.max(foot, b2);
+        var d = cloudField({ r: rb, a: a2, b: b2, y0: 0, centres: out });
+        right = reach(right, function (t) { return d(t, 0); });
+        low = reach(low, function (t) { return d(0, -t); });
+      };
+      // how far the cloud goes along an axis, at least from
+      var reach = function (from, g) {
+        if (g(from + 1e-4) >= 0) return from;
+        var lo = from, hi = from + rb;
+        for (var i = 0; i < 24; i++) { var m = (lo + hi) / 2; if (g(m) < 0) lo = m; else hi = m; }
+        return lo;
+      };
+      for (var it2 = 0; it2 < 12; it2++) {
+        measure();
+        if (Math.abs(A - right) + Math.abs(2 * B - top - low) < 1e-3) break;
+        a2 = Math.max(0.5, a2 + A - right); b2 = Math.max(0.5, b2 + (2 * B - top - low) / 2);
       }
-      out = place();
-      return { r: rb, a: a2, b: b2, centres: out };
+      measure();
+      var y0 = (low - top) / 2, gap = 0;
+      out.forEach(function (p, i) { var q = out[(i + 1) % n]; gap = Math.max(gap, Math.hypot(p[0] - q[0], p[1] - q[1])); });
+      out.forEach(function (p) { p[1] += y0; });
+      return { r: rb, a: a2, b: b2, y0: y0, centres: out, bare: a2 > side + 1e-3 || b2 > foot + 1e-3 || (gap > 1.9 * rb && Math.min(a2, b2) < 0.25 * rb) };
+    }
+
+    function cloudField(C) {
+      var r = C.r, ks = 0.25 * r;
+      return function (x, y) {
+        var d = sdEllipse(x, y - C.y0, C.a, C.b);
+        for (var i = 0; i < C.centres.length; i++) {
+          var dx = x - C.centres[i][0], dy = y - C.centres[i][1];
+          // circles far from here cannot matter: skip the square root
+          if (dx * dx + dy * dy > (r + d + ks + 1) * (r + d + ks + 1) && d < r + 1) continue;
+          d = smin(d, Math.sqrt(dx * dx + dy * dy) - r, ks);
+        }
+        return d;
+      };
     }
 
     function headFn(P) {
       var h = P.head, A = h.w / 2, B = h.h / 2;
       if (h.shape === 'ellipse') return function (x, y) { return sdEllipse(x, y, A, B); };
       if (h.shape === 'cloud') {
-        var C = cloudCircles(A, B, h.bumps, h.puff), r = C.r, ks = 0.25 * r;
-        return function (x, y) {
-          var d = sdEllipse(x, y, C.a, C.b);
-          for (var i = 0; i < C.centres.length; i++) {
-            var dx = x - C.centres[i][0], dy = y - C.centres[i][1];
-            // circles far from here cannot matter: skip the square root
-            if (dx * dx + dy * dy > (r + d + ks + 1) * (r + d + ks + 1) && d < r + 1) continue;
-            d = smin(d, Math.sqrt(dx * dx + dy * dy) - r, ks);
-          }
-          return d;
-        };
+        return cloudField(cloudCircles(A, B, h.bumps, h.puff));
       }
       var rr = Math.min(h.radius, A, B);
       return function (x, y) { return sdRoundBox(x, y, A, B, rr); };
@@ -467,9 +525,12 @@
         } else {
           /* The rod leaves the side of the head as a square of its own
              thickness, reaching only 0.5 mm into the head, and turns into an
-             octagon of the same thickness over a short transition. */
-          var d = s.rod, b = P.plate;
-          it.rod = { x: x, y0: ya + 0.5, ya: ya, yb: ya - Math.min(Math.max(6, 3 * d), (ya - tipY) * 0.4), y1: tipY, d: d, b: b - 0.02 };
+             octagon of the same thickness over a short transition. Where the
+             outline is not level it reaches further, at most by its own
+             thickness, so that its whole width meets the head. */
+          var d = s.rod, b = P.plate, yh = ya;
+          for (var e = -4; e <= 4; e++) yh = Math.max(yh, headBottom(head, x + e * d / 8));
+          it.rod = { x: x, y0: Math.min(yh, ya + d) + 0.5, ya: ya, yb: ya - Math.min(Math.max(6, 3 * d), (ya - tipY) * 0.4), y1: tipY, d: d, b: b - 0.02 };
         }
         out.items.push(it);
       });
@@ -490,6 +551,23 @@
         }
         return s === Infinity ? head(x, y) : smin(head(x, y), s, k);
       };
+    }
+
+    /* The fillet as built. Close to the side of the head the blend would swell
+       past it and make the sign wider than asked, so the fillet shrinks until
+       the head keeps its size. */
+    function freeFillet(P) {
+      if (!(P.fillet > 0) || (P.stake.shape !== 'spike' && P.stake.shape !== 'band')) return P.fillet;
+      var A = P.head.w / 2 + 0.02, B = P.head.h / 2 + 0.02, head = headFn(P), st = stakeLayout(P, head), N = 120;
+      var swells = function (k) {
+        var f = outlineFn({ fillet: k }, head, st), out = function (x, y) { return f(x, y) < 0 && head(x, y) >= 0; };
+        for (var i = 0; i <= N; i++) if (out(A, -B - 5 + (2 * B + 5) * i / N) || out(A * i / N, B)) return true;
+        return false;
+      };
+      if (!swells(P.fillet)) return P.fillet;
+      var lo = 0, hi = P.fillet;
+      for (var it = 0; it < 10; it++) { var m = (lo + hi) / 2; if (swells(m)) hi = m; else lo = m; }
+      return lo;
     }
 
     /* ---------- grid fields ---------- */
@@ -578,54 +656,69 @@
       return S;
     }
 
+    // a point off the grid takes the value at the nearest edge plus the way there
     function bilinear(G, F, x, y) {
-      var fx = (x - G.x0) / G.c, fy = (y - G.y0) / G.c;
-      var i = Math.max(0, Math.min(G.nx - 2, Math.floor(fx))), j = Math.max(0, Math.min(G.ny - 2, Math.floor(fy)));
+      var gx = (x - G.x0) / G.c, gy = (y - G.y0) / G.c, fx = clamp(gx, 0, G.nx - 1), fy = clamp(gy, 0, G.ny - 1);
+      var off = Math.hypot(gx - fx, gy - fy) * G.c;
+      var i = Math.min(G.nx - 2, Math.floor(fx)), j = Math.min(G.ny - 2, Math.floor(fy));
       var u = fx - i, v = fy - j, o = j * G.nx + i;
-      return (F[o] * (1 - u) + F[o + 1] * u) * (1 - v) + (F[o + G.nx] * (1 - u) + F[o + G.nx + 1] * u) * v;
+      return off + (F[o] * (1 - u) + F[o + 1] * u) * (1 - v) + (F[o + G.nx] * (1 - u) + F[o + G.nx + 1] * u) * v;
     }
 
-    /* Exact signed distance to a set of closed rings (even-odd inside) within
-       band of them; further out only the sign is right, at magnitude band. */
-    function ringField(G, rings, band) {
+    /* Signed distance to a union of shapes, each a set of closed rings, exact
+       within band of them; further out only the sign is right, at magnitude
+       band. Every shape gets a field of its own with nonzero winding inside,
+       and the smallest value wins, so shapes that overlap add up instead of
+       punching a hole into each other. */
+    function ringField(G, parts, band) {
       var nx = G.nx, ny = G.ny, c = G.c, D = new Float32Array(nx * ny).fill(band);
-      var rows = [];
-      for (var j = 0; j < ny; j++) rows.push(null);
-      rings.forEach(function (r) {
-        var n = r.length / 2;
-        for (var a = 0; a < n; a++) {
-          var b = (a + 1) % n, ax = r[2 * a], ay = r[2 * a + 1], bx = r[2 * b], by = r[2 * b + 1];
-          // crossings of the row lines, for the inside test
-          var ja = Math.ceil((Math.min(ay, by) - G.y0) / c), jb = Math.floor((Math.max(ay, by) - G.y0) / c);
-          if (ay !== by) for (var j2 = Math.max(0, ja); j2 <= Math.min(ny - 1, jb); j2++) {
-            var yy = G.y0 + j2 * c;
-            if ((ay <= yy) !== (by <= yy)) (rows[j2] || (rows[j2] = [])).push(ax + (yy - ay) / (by - ay) * (bx - ax));
-          }
-          // distance within the band
-          var i0 = Math.max(0, Math.floor((Math.min(ax, bx) - band - G.x0) / c)), i1 = Math.min(nx - 1, Math.ceil((Math.max(ax, bx) + band - G.x0) / c));
-          var k0 = Math.max(0, Math.floor((Math.min(ay, by) - band - G.y0) / c)), k1 = Math.min(ny - 1, Math.ceil((Math.max(ay, by) + band - G.y0) / c));
-          var ex = bx - ax, ey = by - ay, ll = ex * ex + ey * ey || 1e-12;
-          for (var k = k0; k <= k1; k++) {
-            var py = G.y0 + k * c, o = k * nx;
-            for (var i = i0; i <= i1; i++) {
-              var px = G.x0 + i * c, wx = px - ax, wy = py - ay, t = (wx * ex + wy * ey) / ll;
-              t = t < 0 ? 0 : t > 1 ? 1 : t;
-              var dx = wx - ex * t, dy = wy - ey * t, dd = Math.sqrt(dx * dx + dy * dy);
-              if (dd < D[o + i]) D[o + i] = dd;
+      parts.forEach(function (rings) {
+        // the part of the grid this shape can reach
+        var bb = ringsBox(rings);
+        var gi = Math.max(0, Math.floor((bb[0] - band - G.x0) / c)), gj = Math.max(0, Math.floor((bb[1] - band - G.y0) / c));
+        var w = Math.min(nx - 1, Math.ceil((bb[2] + band - G.x0) / c)) - gi + 1, h = Math.min(ny - 1, Math.ceil((bb[3] + band - G.y0) / c)) - gj + 1;
+        if (!(w > 0 && h > 0)) return;
+        var x0 = G.x0 + gi * c, y0 = G.y0 + gj * c, L = new Float32Array(w * h).fill(band), rows = [];
+        for (var j = 0; j < h; j++) rows.push(null);
+        rings.forEach(function (r) {
+          var n = r.length / 2;
+          for (var a = 0; a < n; a++) {
+            var b = (a + 1) % n, ax = r[2 * a], ay = r[2 * a + 1], bx = r[2 * b], by = r[2 * b + 1];
+            // crossings of the row lines with their direction, for the inside test
+            var ja = Math.ceil((Math.min(ay, by) - y0) / c), jb = Math.floor((Math.max(ay, by) - y0) / c);
+            if (ay !== by) for (var j2 = Math.max(0, ja); j2 <= Math.min(h - 1, jb); j2++) {
+              var yy = y0 + j2 * c;
+              if ((ay <= yy) !== (by <= yy)) (rows[j2] || (rows[j2] = [])).push([ax + (yy - ay) / (by - ay) * (bx - ax), by > ay ? 1 : -1]);
+            }
+            // distance within the band
+            var i0 = Math.max(0, Math.floor((Math.min(ax, bx) - band - x0) / c)), i1 = Math.min(w - 1, Math.ceil((Math.max(ax, bx) + band - x0) / c));
+            var k0 = Math.max(0, Math.floor((Math.min(ay, by) - band - y0) / c)), k1 = Math.min(h - 1, Math.ceil((Math.max(ay, by) + band - y0) / c));
+            var ex = bx - ax, ey = by - ay, ll = ex * ex + ey * ey || 1e-12;
+            for (var k = k0; k <= k1; k++) {
+              var py = y0 + k * c, o = k * w;
+              for (var i = i0; i <= i1; i++) {
+                var px = x0 + i * c, wx = px - ax, wy = py - ay, t = (wx * ex + wy * ey) / ll;
+                t = t < 0 ? 0 : t > 1 ? 1 : t;
+                var dx = wx - ex * t, dy = wy - ey * t, dd = Math.sqrt(dx * dx + dy * dy);
+                if (dd < L[o + i]) L[o + i] = dd;
+              }
             }
           }
+        });
+        for (var j3 = 0; j3 < h; j3++) {
+          var xs = rows[j3], o2 = j3 * w, o3 = (gj + j3) * nx + gi;
+          if (xs) {
+            xs.sort(function (p, q) { return p[0] - q[0]; });
+            for (var m = 0, wind = 0; m + 1 < xs.length; m++) {
+              wind += xs[m][1];
+              if (!wind) continue;
+              var ia = Math.max(0, Math.ceil((xs[m][0] - x0) / c)), ib = Math.min(w - 1, Math.ceil((xs[m + 1][0] - x0) / c) - 1);
+              for (var i3 = ia; i3 <= ib; i3++) L[o2 + i3] = -L[o2 + i3];
+            }
+          }
+          for (var i4 = 0; i4 < w; i4++) if (L[o2 + i4] < D[o3 + i4]) D[o3 + i4] = L[o2 + i4];
         }
       });
-      for (var j3 = 0; j3 < ny; j3++) {
-        var xs = rows[j3];
-        if (!xs) continue;
-        xs.sort(function (p, q) { return p - q; });
-        var o2 = j3 * nx;
-        for (var m = 0; m + 1 < xs.length; m += 2) {
-          var ia = Math.max(0, Math.ceil((xs[m] - G.x0) / c)), ib = Math.min(nx - 1, Math.floor((xs[m + 1] - G.x0) / c));
-          for (var i3 = ia; i3 <= ib; i3++) D[o2 + i3] = -D[o2 + i3];
-        }
-      }
       return D;
     }
 
@@ -832,18 +925,25 @@
     /* ---------- the build ---------- */
     var SIMPLIFY = 0.01;
 
-    // the largest text scale (mm per font unit) at which every point of the text keeps inset inside the head
-    function fitScale(dist, rings, inset) {
+    /* The largest text scale (mm per font unit) at which every point of the
+       text keeps inset inside the head; most is a scale that is surely too
+       large or just fits, the text's box as large as the head's. */
+    function fitScale(dist, rings, inset, most) {
       var pts = [];
       rings.forEach(function (r) { for (var i = 0; i < r.length; i += 2) pts.push(r[i], r[i + 1]); });
       var ok = function (s) {
         for (var i = 0; i < pts.length; i += 2) if (dist(pts[i] * s, pts[i + 1] * s) > -inset) return false;
         return true;
       };
-      var lo = 0, hi = 1;
-      while (ok(hi) && hi < 100) { lo = hi; hi *= 2; }
+      var lo = 0, hi = most;
+      if (ok(hi)) return hi;
       for (var it = 0; it < 32; it++) { var m = (lo + hi) / 2; if (ok(m)) lo = m; else hi = m; }
       return lo;
+    }
+
+    // a character by name if it would not show on its own: spaces, joiners, combining marks
+    function charName(c) {
+      return /[\p{M}\p{C}\p{Z}]/u.test(c) ? 'U+' + c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0') : c;
     }
 
     function build(P0, font, opts) {
@@ -851,7 +951,8 @@
       var t0 = Date.now(), P = resolve(P0), notes = [];
       var head = headFn(P), st = stakeLayout(P, head), outline = outlineFn(P, head, st);
       var A = P.head.w / 2, B = P.head.h / 2, f = P.frame;
-      var bb = [-A - 2, Math.min(-B, st.tipY) - 2, A + 2, B + 2];
+      // the blend of a fillet reaches a quarter of its size past the shapes it joins
+      var pad = 2 + P.fillet / 4, bb = [-A - pad, Math.min(-B, st.tipY) - pad, A + pad, B + pad];
       var G = makeGrid(bb, opts.maxNodes || 4e6);
       var O = sample(G, outline);
 
@@ -864,17 +965,34 @@
         Shead = Shead || signedDistance(G, st.items.length ? sample(G, head) : O);
         return function (x, y) { return bilinear(G, Shead, x, y); };
       };
+      // a frame needs room for its width all round, or it closes up into a ridge or vanishes
+      var wantFrame = f.on;
+      if (f.on) {
+        var depth = Math.min(A, B);
+        if (P.head.shape === 'cloud') { headDist(); depth = 0; for (var kd = 0; kd < Shead.length; kd++) if (-Shead[kd] > depth) depth = -Shead[kd]; }
+        if (f.gap + f.width > depth) {
+          f.on = false;
+          notes.push('There is no room for a frame ' + f.width.toFixed(1) + ' mm wide at ' + f.gap.toFixed(1) + ' mm from the edge, so it is left out. A larger head, a narrower frame or a shorter distance makes room.');
+        }
+      }
       // text, fitted into the head inside the frame
       var inset = P.margin + (f.on ? f.gap + f.width : 0) + Math.max(0, P.text.weight);
-      var text = null, textRings = [];
-      if (font) {
+      var text = null, textParts = [], hasText = textLines(P.text.content).some(function (l) { return l.trim(); });
+      if (hasText && !font) throw new Error('The typeface is not loaded, so the lettering cannot be built.');
+      if (hasText) {
         var L = layoutText(font, P.text.content, P.text.pitch, P.text.align);
         if (L.rings.length) {
-          var smax = fitScale(headDist(), L.rings, inset), s = smax * P.text.size;
-          textRings = L.rings.map(function (r) { var q = new Float64Array(r.length); for (var i = 0; i < r.length; i++) q[i] = r[i] * s; return q; });
-          var thin = thinStroke(font) * s + 2 * P.text.weight;
-          text = { capH: L.cap * s, scale: s, thin: thin, lines: L.lines };
-          if (text.capH < 2.5) notes.push('The text is ' + text.capH.toFixed(1) + ' mm tall, too small to read well once printed. For larger text, use fewer or shorter lines, or a larger head.');
+          var most = Math.min(P.head.w / (L.bbox[2] - L.bbox[0]), P.head.h / (L.bbox[3] - L.bbox[1]));
+          var smax = fitScale(headDist(), L.rings, inset, most), s = smax * P.text.size;
+          // below a millimetre there is no lettering left to speak of, only a dot
+          if (L.cap * smax >= 1) {
+            textParts = L.parts.map(function (part) {
+              return part.map(function (r) { var q = new Float64Array(r.length); for (var i = 0; i < r.length; i++) q[i] = r[i] * s; return q; });
+            });
+            text = { capH: L.cap * s, scale: s, thin: thinStroke(font) * s + 2 * P.text.weight, lines: L.lines };
+          } else notes.push('There is no room for the text inside the ' + (f.on ? 'frame and its margin' : 'margin') + ', so it is left out. A larger head, a smaller margin' + (f.on ? ', a narrower frame' : '') + ' or fewer lines make room.');
+          if (L.missing.length) notes.push('Not in this typeface, shown as "?": ' + L.missing.slice(0, 12).map(charName).join(' ') + (L.missing.length > 12 ? ' and more' : '') + '.');
+          if (text && text.capH < 2.5) notes.push('The text is ' + text.capH.toFixed(1) + ' mm tall, too small to read well once printed. For larger text, use fewer or shorter lines, or a larger head.');
         }
       }
 
@@ -887,8 +1005,8 @@
         R = new Float32Array(S.length);
         for (var k = 0; k < S.length; k++) R[k] = Math.max(S[k] + g, -(S[k] + g + w));
       }
-      if (textRings.length) {
-        var T = ringField(G, textRings, Math.abs(P.text.weight) + 3 * G.c), wt = P.text.weight;
+      if (textParts.length) {
+        var T = ringField(G, textParts, Math.abs(P.text.weight) + 3 * G.c), wt = P.text.weight;
         if (!R) { R = T; for (var k2 = 0; k2 < R.length; k2++) R[k2] -= wt; }
         else for (var k3 = 0; k3 < R.length; k3++) R[k3] = Math.min(R[k3], T[k3] - wt);
       }
@@ -907,9 +1025,9 @@
       var relief = Mr.done();
       var mesh = concat([plate, relief]);
 
-      if (st.shape === 'rod' && P.stake.rod > b + 1e-6)
+      if (st.shape === 'rod' && reliefRings.length && P.stake.rod > b + 1e-6)
         notes.push('The rod is ' + P.stake.rod.toFixed(1) + ' mm thick and the plate ' + b.toFixed(1) + ' mm. The top of the rod lies above the filament change and prints in the second color.');
-      if (!reliefRings.length) notes.push('The sign has no text and no frame, so nothing is raised. It prints in one color.');
+      if (!reliefRings.length) notes.push(hasText || wantFrame ? 'Nothing is raised, so the sign prints in one color.' : 'The sign has no text and no frame, so nothing is raised. It prints in one color.');
 
       var bbx = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity], p = mesh.positions;
       for (var i = 0; i < p.length; i += 3) for (var c = 0; c < 3; c++) { if (p[i + c] < bbx[c]) bbx[c] = p[i + c]; if (p[i + c] > bbx[c + 3]) bbx[c + 3] = p[i + c]; }
@@ -968,7 +1086,7 @@
       headFn: headFn, headBottom: headBottom, stakeLayout: stakeLayout, outlineFn: outlineFn,
       makeGrid: makeGrid, sample: sample, edt: edt, signedDistance: signedDistance, ringField: ringField,
       contour: contour, simplify: simplify, ringArea: ringArea, groupRings: groupRings, extrude: extrude, meshVolume: meshVolume,
-      fitScale: fitScale, build: build, writeSTL: writeSTL, workerMain: workerMain
+      fitScale: fitScale, bilinear: bilinear, build: build, writeSTL: writeSTL, workerMain: workerMain
     };
   })();
   </script>
@@ -1005,7 +1123,10 @@
   const QS = new URLSearchParams(location.search);
   const SYNC = QS.has('sync');
   let START = {}, START_ERR = null;
-  try { START = QS.get('p') ? JSON.parse(QS.get('p')) : {}; } catch (e) { START = {}; START_ERR = "The settings in the link could not be read, so the default sign is shown."; }
+  try {
+    START = QS.get('p') ? JSON.parse(QS.get('p')) : {};
+    if (!START || typeof START !== 'object') throw new Error('not a set of settings');
+  } catch (e) { START = {}; START_ERR = "The settings in the link could not be read, so the default sign is shown."; }
   const START_COLOURS = { plate: 'white', relief: 'gold', ...(START.colours || {}) };
   delete START.colours;
 
@@ -1351,7 +1472,8 @@
     // the filament change, in world space for the clipping planes
     V.group.updateMatrixWorld(true);
     // a hair above the plate top, so the top face itself belongs to the plate colour
-    const zc = r.params.plate + 0.01;
+    // with nothing raised there is no change, and a thick rod is one colour too
+    const zc = r.change ? r.params.plate + 0.01 : 1e4;
     V.below.set(new THREE.Vector3(0, 0, -1), zc).applyMatrix4(V.group.matrixWorld);
     V.above.set(new THREE.Vector3(0, 0, 1), -zc).applyMatrix4(V.group.matrixWorld);
     V.camera.near = S * 0.02; V.camera.far = S * 40; V.camera.updateProjectionMatrix();
@@ -1384,7 +1506,7 @@
     return [
       'Sign Maker, two parts (alber.me/miscellaneous/tools/sign-maker.html)',
       '',
-      'plate.stl   the plate' + (P.stake.shape === 'rod' ? ' and the rod' : '') + ', from 0 to ' + P.plate.toFixed(2) + ' mm.',
+      'plate.stl   the plate' + (P.stake.shape === 'rod' ? ', from 0 to ' + P.plate.toFixed(2) + ' mm, and the rod, up to ' + P.stake.rod.toFixed(2) + ' mm.' : ', from 0 to ' + P.plate.toFixed(2) + ' mm.'),
       'relief.stl  lettering and frame, from ' + P.plate.toFixed(2) + ' to ' + (P.plate + P.relief).toFixed(2) + ' mm.',
       '',
       'Both files share one coordinate system. Load them together as one object',
@@ -1412,8 +1534,11 @@
     const [res, setRes] = useState(null);
     const [busy, setBusy] = useState(0);
     const [exporting, setExporting] = useState(false);
-    const [error, setError] = useState(START_ERR);
+    const [error, setError] = useState(null);
     const [fonts, setFonts] = useState({});
+    const [fontFail, setFontFail] = useState({}), [fontTry, setFontTry] = useState(0);
+    // a link that could not be read is reported until the first change
+    const firstP = useRef(P), linkErr = P === firstP.current ? START_ERR : null;
     const [shareMsg, setShareMsg] = useState(null);
     const [printer, setPrinter] = useState(loadPrinter);
     useEffect(() => { try { localStorage.setItem('sign-printer', JSON.stringify(printer)); } catch (e) { /* private mode */ } }, [printer]);
@@ -1433,21 +1558,23 @@
     useEffect(() => {
       if (fonts[fontKey]) return;
       let live = true;
-      fetch(FONT_URL[fontKey]).then((r) => r.json()).then((data) => { if (live) setFonts((f) => ({ ...f, [fontKey]: data })); })
-        .catch(() => setError('The typeface could not be loaded. The sign is built without lettering.'));
+      setFontFail((f) => ({ ...f, [fontKey]: false }));
+      fetch(FONT_URL[fontKey]).then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then((data) => { if (live) setFonts((f) => ({ ...f, [fontKey]: data })); })
+        .catch(() => { if (live) setFontFail((f) => ({ ...f, [fontKey]: true })); });
       return () => { live = false; };
-    }, [fontKey]);
+    }, [fontKey, fontTry]);
 
     const onResult = useCallback((d) => {
       running.current = false;
       if (d.error) { console.error(d.error); setError(d.error.split('\n')[0]); setBusy(0); setExporting(false); return; }
+      if (!pending.current.length) setBusy(0);
       if (d.id[0] === 'x') { if (exportCb.current) exportCb.current(d.result); return; }
       setError(null);
       lastRes.current = d.result;
       const r = d.result;
       setRes({ stats: r.stats, notes: r.notes, text: r.text, change: r.change, ms: r.ms, print: r.print, params: r.params });
       if (V.current) showResult(V.current, r);
-      if (!pending.current.length) setBusy(0);
     }, []);
 
     const run = useCallback((job) => {
@@ -1482,9 +1609,10 @@
     }, []);
 
     const font = fonts[fontKey];
-    const hasText = !!R.text.content.trim();
+    const hasText = SGCORE.textLines(R.text.content).some((l) => l.trim());
+    const typeReady = !hasText || !!font, typeFailed = !typeReady && fontFail[fontKey];
     useEffect(() => {
-      if (hasText && !font) return;
+      if (!typeReady) return;
       const t = setTimeout(() => {
         setBusy(0.5);
         run({ id: 'p' + (++jobId.current), params, font, fontKey, maxNodes: PREVIEW_NODES });
@@ -1517,6 +1645,8 @@
       const base = 'sign' + (words ? '-' + words : '');
       exportCb.current = (r) => {
         setExporting(false);
+        // the text can have gone since the button was last drawn
+        if (two && !r.change) return;
         if (two) {
           const zip = ZipStore.build([
             { name: 'plate.stl', data: new Uint8Array(SGCORE.writeSTL(r.plate, 'alber.me sign maker, plate')) },
@@ -1561,6 +1691,14 @@
     const st = res && res.stats, tx = res && res.text, ch = res && res.change;
     const lineW = PT.PRINT_NOZZLE[printer.nozzle].w;
     const thinBad = tx && tx.thin < lineW;
+    const bumps = useMemo(() => (R.head.shape === 'cloud' ? SGCORE.cloudCircles(R.head.w / 2, R.head.h / 2, R.head.bumps, R.head.puff).centres.length : 0), [R]);
+    const rodMax = Math.round((R.plate + R.relief) * 10) / 10;
+    // Enter in a full text would push the last line out
+    const keyText = (e) => {
+      const a = e.target;
+      if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+      if ((a.value.slice(0, a.selectionStart) + '\n' + a.value.slice(a.selectionEnd)).split('\n').length > SGCORE.MAX_LINES) e.preventDefault();
+    };
     const rod = R.stake.shape === 'rod', stakeOn = R.stake.shape !== 'none';
     const headAside = HEAD_LABEL[R.head.shape] + ', ' + Math.round(R.head.w) + ' × ' + Math.round(R.head.h) + ' mm';
     const stakeAside = STAKE_LABEL[R.stake.shape] + (stakeOn ? (R.stake.count === 2 ? ' × 2' : '') + ', ' + Math.round(R.stake.length) + ' mm' : '');
@@ -1575,6 +1713,8 @@
           <div className="sg-stage" ref=${stageRef} onDoubleClick=${() => setView((v) => (v === 'cake' ? 'bed' : 'cake'))}>
             <div className="sg-bar" style=${{ width: (busy ? busy * 100 : 100) + '%', opacity: busy ? 1 : 0 }}></div>
           </div>
+          ${linkErr && html`<p className="sg-check bad"><b>Broken link.</b> ${linkErr}</p>`}
+          ${typeFailed && html`<p className="sg-check bad"><b>The typeface could not be loaded.</b> Without it this sign cannot be drawn or downloaded. <button type="button" className="tool-btn tool-btn-sm" onClick=${() => setFontTry((n) => n + 1)}>Try again</button></p>`}
           ${error && html`<p className="sg-check bad"><b>Something went wrong.</b> ${error}</p>`}
           ${st && html`<div className="sg-stats">
             <span>Size <b>${st.size[0].toFixed(0)} × ${st.size[1].toFixed(0)} × ${st.size[2].toFixed(1)} mm</b></span>
@@ -1582,7 +1722,9 @@
             ${est && html`<span>Filament about <b>${Math.max(1, Math.round(est.grams * SIGN_GRAMS))} g</b></span>`}
           </div>`}
           ${ch && html`<p className="sg-check"><b>Filament change at ${ch.z.toFixed(2)} mm</b>, before layer ${ch.layer} with ${layer} mm layers. <${Info} label="the filament change"><p>Everything below ${ch.z.toFixed(2)} mm is the plate. Everything above it is lettering and frame.</p><p>In Bambu Studio: slice, open the preview, drag the layer slider to layer ${ch.layer} (labeled ${ch.top.toFixed(2)} mm, the top of that layer) and add a filament change there. The printer stops, you swap the filament, and the printer goes on with the raised parts.</p><p>Plate and raised parts are rounded to whole layers of the nozzle chosen under "Printer". A different nozzle may shift both thicknesses by a fraction of a millimeter.</p><//></p>`}
-          ${tx && html`<p className=${'sg-check' + (thinBad ? ' bad' : '')}>${thinBad
+          ${tx && html`<p className=${'sg-check' + (thinBad ? ' bad' : '')}>${tx.thin <= 0
+            ? html`<b>The thinnest strokes disappear.</b> The negative "Stroke weight" takes away more than their width. To fix it, raise "Stroke weight" or make the text larger.`
+            : thinBad
             ? html`<b>The thinnest strokes are ${tx.thin.toFixed(2)} mm</b>, less than one ${lineW} mm line of the ${printer.nozzle} mm nozzle. The slicer may draw them as a single wobbly line or leave them out. To fix it, raise "Stroke weight"${printer.nozzle === '0.4' ? ' or make the text larger' : ', make the text larger or pick a finer nozzle'}.`
             : html`Capitals <b>${mm(tx.capH)}</b>, thinnest strokes <b>${tx.thin.toFixed(2)} mm</b>, ${(tx.thin / lineW).toFixed(1)} lines of the ${printer.nozzle} mm nozzle.`}</p>`}
           ${res && res.notes.map((n, i) => html`<p key=${i} className="sg-note">${n}</p>`)}
@@ -1590,7 +1732,7 @@
 
         <div className="ctl-card">
           <${Sec} k="text" title="Text" aside=${textAside} open=${openSec} onToggle=${toggleSec}>
-            <textarea className="sg-text" rows=${3} aria-label="Text, up to three lines" value=${P.text.content}
+            <textarea className="sg-text" rows=${3} aria-label="Text, up to three lines" value=${P.text.content} onKeyDown=${keyText}
               onChange=${(e) => setText('content')(e.target.value.split('\n').slice(0, SGCORE.MAX_LINES).join('\n'))}></textarea>
             <div className="sg-segpair"><${Seg} value=${R.text.font} onChange=${setText('font')} options=${[['serif', 'Serif'], ['sans', 'Sans']]}/>
             <${Seg} value=${R.text.align} onChange=${setText('align')} options=${[['left', 'Left'], ['center', 'Center'], ['right', 'Right']]}/></div>
@@ -1607,7 +1749,7 @@
             <${Slider} label="Height" value=${R.head.h} min=${15} max=${150} step=${1} fmt=${mm} onChange=${setHead('h')}/>
             ${R.head.shape === 'rect' && html`<${Slider} label="Corner radius" value=${R.head.radius} min=${0} max=${30} step=${0.5} fmt=${mm} onChange=${setHead('radius')}/>`}
             ${R.head.shape === 'cloud' && html`
-              <${Slider} label="Bumps" value=${R.head.bumps} min=${5} max=${20} step=${1} onChange=${setHead('bumps')}/>
+              <${Slider} label=${html`Bumps <${Info} label="the bumps"><p>A flat cloud needs a minimum number of bumps to reach its full width. If the slider is set lower, the sign is built with that minimum, and the number used is shown first.</p><//>`} value=${R.head.bumps} min=${5} max=${20} step=${1} fmt=${(v) => (bumps > v ? bumps + ' instead of ' + v : String(v))} onChange=${setHead('bumps')}/>
               <${Slider} label="Puffiness" value=${R.head.puff} min=${0} max=${1} step=${0.01} fmt=${pct} onChange=${setHead('puff')}/>`}
           <//>
           <${Sec} k="stake" title="Stake" aside=${stakeAside} open=${openSec} onToggle=${toggleSec}>
@@ -1615,13 +1757,13 @@
             ${stakeOn && html`
               <${Slider} label=${html`Length <${Info} label="the length"><p>Measured from the bottom of the head to the tip, at the middle of the head. Two stakes under a round head end level at the tips. Each of them is then a little longer than this value, because the head curves up away from the middle.</p><//>`}
                 value=${R.stake.length} min=${20} max=${200} step=${1} fmt=${mm} onChange=${setStake('length')}/>
-              ${rod ? html`<${Slider} label=${html`Rod thickness <${Info} label="the rod"><p>Measured across the flats. The rod is an octagon lying on one flat side. Its lower faces lean 45°, so the rod prints without support. Next to the head the rod starts as a square and turns into the octagon over a short stretch. The end is flat.</p><p>The maximum is the full sign thickness, plate plus raised parts. A rod thicker than the plate reaches past the filament change, and its top prints in the second color. A rod as thick as the plate prints in one color.</p><//>`}
-                  value=${R.stake.rod} min=${2} max=${Math.round((R.plate + R.relief) * 10) / 10} step=${0.1} fmt=${mm} onChange=${setStake('rod')}/>`
+              ${rod ? (rodMax <= 2 ? html`<p className="sg-hint">The rod is ${mm(R.stake.rod)} thick, the full thickness of this sign. A thicker plate allows a thicker rod.</p>` : html`<${Slider} label=${html`Rod thickness <${Info} label="the rod"><p>Measured across the flats. The rod is an octagon lying on one flat side. Its lower faces lean 45°, so the rod prints without support. Next to the head the rod starts as a square and turns into the octagon over a short stretch. The end is flat.</p><p>The maximum is the full sign thickness, plate plus raised parts. A rod thicker than the plate reaches past the filament change, and its top prints in the second color. A rod as thick as the plate prints in one color.</p><//>`}
+                  value=${R.stake.rod} min=${2} max=${rodMax} step=${0.1} fmt=${mm} onChange=${setStake('rod')}/>`)
                 : html`<${Slider} label="Width" value=${R.stake.width} min=${3} max=${Math.round(R.head.w * 0.8)} step=${0.5} fmt=${mm} onChange=${setStake('width')}/>`}
               ${R.stake.shape === 'spike' && html`<${Slider} label="Point" value=${R.stake.tip} min=${0.05} max=${1} step=${0.01} fmt=${(v) => pct(v) + ' of the length'} onChange=${setStake('tip')}/>`}
               <${Seg} value=${R.stake.count} onChange=${setStake('count')} options=${[[1, 'One'], [2, 'Two']]}/>
               ${R.stake.count === 2 && html`<${Slider} label="Spacing" value=${R.stake.spacing} min=${0.2} max=${0.8} step=${0.01} fmt=${(v) => pct(v) + ' of the width'} onChange=${setStake('spacing')}/>`}
-              ${!rod && html`<${Slider} label=${html`Fillet <${Info} label="the fillet"><p>Rounds the inner corner where a spike or band meets the head. Larger values give a wider curve. At 0 the corner is sharp.</p><//>`} value=${R.fillet} min=${0} max=${15} step=${0.5} fmt=${mm} onChange=${setTop('fillet')}/>`}`}
+              ${!rod && html`<${Slider} label=${html`Fillet <${Info} label="the fillet"><p>Rounds the inner corner where a spike or band meets the head. Larger values give a wider curve. At 0 the corner is sharp. Close to the side of the head the curve is limited, so that the head keeps its width.</p><//>`} value=${P.fillet} shown=${R.fillet} min=${0} max=${15} step=${0.5} fmt=${mm} onChange=${setTop('fillet')}/>`}`}
           <//>
           <${Sec} k="frame" title="Frame" aside=${R.frame.on ? mm(R.frame.width) + (R.frame.gap ? ', ' + mm(R.frame.gap) + ' in' : ', at the edge') : 'none'} open=${openSec} onToggle=${toggleSec}>
             <label className="sg-tog"><input type="checkbox" role="switch" checked=${R.frame.on} onChange=${(e) => setFrame('on')(e.target.checked)}/>Raised frame</label>
@@ -1656,8 +1798,8 @@
           <//>
           <div className="ctl-sec">
             <div className="sg-actions">
-              <button className="tool-btn tool-btn-primary" disabled=${exporting || !res} onClick=${() => exportFiles(false)}>${ToolIcons.el('download')} ${exporting ? 'Building…' : 'Download STL'}</button>
-              <button className="tool-btn" disabled=${exporting || !res} onClick=${() => exportFiles(true)} title="Plate and relief as two files, for printers with more than one filament">${ToolIcons.el('download')} Two parts</button>
+              <button className="tool-btn tool-btn-primary" disabled=${exporting || !res || !typeReady} onClick=${() => exportFiles(false)}>${ToolIcons.el('download')} ${exporting ? 'Building…' : !typeReady && !typeFailed ? 'Loading typeface…' : 'Download STL'}</button>
+              <button className="tool-btn" disabled=${exporting || !ch || !typeReady} onClick=${() => exportFiles(true)} title=${res && !ch ? 'Nothing is raised, so there is only one part' : 'Plate and relief as two files, for printers with more than one filament'}>${ToolIcons.el('download')} Two parts</button>
               <button className="tool-btn" onClick=${screenshot}>${ToolIcons.el('download')} PNG</button>
               <button className="tool-btn" onClick=${copyLink}>${ToolIcons.el('link')} Copy link</button>
             </div>
