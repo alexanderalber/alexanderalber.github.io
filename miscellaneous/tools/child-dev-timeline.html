@@ -26,6 +26,13 @@
     /* Pico hängt an jedes Formularelement ein margin-bottom; in der Bedienleiste macht das
        die Umschalter zu hoch und alles gegeneinander schief. */
     .ctl-bar button, .ctl-bar input { margin-bottom: 0; }
+    .cdt-row:focus-visible { outline: 2px solid var(--pico-primary); outline-offset: -2px; }
+    /* Auf Papier gibt es kein seitliches Scrollen: das Diagramm passt sich der Seite an. */
+    @media print {
+      .ctl-bar button[title], .cdt-filter, .cdt-tip { display: none !important; }
+      .cdt-chart { overflow: visible !important; padding: 0 !important; border: 0 !important; }
+      .cdt-chart > svg { width: 100% !important; min-width: 0 !important; height: auto !important; max-height: 250mm; break-inside: avoid; }
+    }
   </style>
   <script src="/assets/js/react.production.min.js"></script>
   <script src="/assets/js/react-dom.production.min.js"></script>
@@ -84,6 +91,257 @@
     <script>(function(){if((localStorage.getItem('lang')||'de')!=='en')return;var r=document.getElementById('root');r.querySelector('h1').textContent='Child Development Timeline (0 - 48 Months)';r.querySelector('p').textContent='Interactive timeline of child development from 0 to 48 months: motor skills, language, cognition and more, plus the WHO growth curves. Each band shows the age range in which children typically reach one milestone.';})()</script>
   </main>
 
+  <script id="cdtcore">
+    // Daten, Datums- und Perzentilrechnung, ohne DOM. Die Tests in notes/dev lesen
+    // diesen Block über seine id aus der Seite.
+    const CDT = (() => {
+    const DAY = 86400000;
+    const MAX_MO = 48;
+
+    // ---- Datum ------------------------------------------------------------
+    // Gerechnet wird mit ganzen Tagen (Tageszahl seit 1970, UTC), damit weder
+    // Sommerzeit noch Zeitzone einen Tag verschieben.
+    const pad = (n) => String(n).padStart(2, '0');
+    const parseISO = (s) => {
+      const m = typeof s === 'string' && /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+      if (!m || +m[1] < 1900) return null;
+      const d = new Date(Date.UTC(+m[1], m[2] - 1, +m[3]));
+      return d.getUTCMonth() === m[2] - 1 && d.getUTCDate() === +m[3] ? d.getTime() / DAY : null;
+    };
+    const toISO = (day) => new Date(day * DAY).toISOString().slice(0, 10);
+    const localISO = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    // Kalendermonate; den 31. gibt es nicht überall, dann zählt der Monatsletzte.
+    const addMonths = (day, n) => {
+      const d = new Date(day * DAY), y = d.getUTCFullYear(), m = d.getUTCMonth() + n;
+      const last = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+      return Date.UTC(y, m, Math.min(d.getUTCDate(), last)) / DAY;
+    };
+    // Vollendete Monate plus der Anteil des laufenden Monats; negativ vor der Geburt.
+    const monthsBetween = (from, to) => {
+      if (to < from) return (to - from) / 30.4375;
+      const a = new Date(from * DAY), b = new Date(to * DAY);
+      let n = (b.getUTCFullYear() - a.getUTCFullYear()) * 12 + b.getUTCMonth() - a.getUTCMonth();
+      if (addMonths(from, n) > to) n--;
+      const lo = addMonths(from, n);
+      return n + (to - lo) / (addMonths(from, n + 1) - lo);
+    };
+
+    const monthsText = (n, lang) => {
+      const y = Math.floor(n / 12), m = n % 12, en = lang === 'en';
+      if (y === 0) return `${m}\u00a0${en ? 'mo' : 'Mo'}`;
+      if (m === 0) return `${y}\u00a0${en ? 'y' : 'J'}`;
+      return en ? `${y}y\u00a0${m}mo` : `${y}J\u00a0${m}Mo`;
+    };
+    // Alter des Kindes: immer vollendet, unter drei Monaten in Wochen.
+    const ageText = (from, to, lang) => {
+      if (from === null || to === null || to < from) return '–';
+      const n = Math.floor(monthsBetween(from, to)), days = to - from, en = lang === 'en';
+      if (n >= 3) return monthsText(n, lang);
+      if (days < 7) return `${days}\u00a0${en ? 'd' : 'T'}`;
+      return `${Math.floor(days / 7)}\u00a0${en ? 'wk' : 'Wo'}`;
+    };
+
+    // Für DateInput. parts = [JJJJ, MM, TT], so wie getippt.
+    const partsToISO = ([y, m, d]) => {
+      const iso = `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+      return parseISO(iso) === null ? '' : iso;
+    };
+    const editPart = (parts, i, raw) => {
+      const next = [...parts];
+      next[i] = raw.replace(/\D/g, '').slice(0, i === 0 ? 4 : 2);
+      return next;
+    };
+    // Nur ein Wert, der nicht aus der eigenen Eingabe stammt, ersetzt die Felder.
+    const syncParts = (parts, value) =>
+      partsToISO(parts) === (value || '') ? parts : value ? value.split('-') : ['', '', ''];
+
+    // ---- Wachstum ---------------------------------------------------------
+    // WHO Child Growth Standards, LMS-Werte aus weianthro.txt und lenanthro.txt
+    // (github.com/WorldHealthOrganization/anthro). Eine Zeile je Monat zu
+    // 30.4375 Tagen, zwischen den Tageszeilen linear interpoliert. Bis 24 Monate
+    // Länge im Liegen, ab 24 Monaten Größe im Stehen. Gewicht [L,M,S], Länge und Größe [M,S] mit L = 1.
+    const WFA = { m: [
+      [0.3487,3.3464,0.14602],[0.2297,4.4709,0.13395],[0.197,5.5676,0.12385],
+      [0.1738,6.3762,0.11727],[0.1552,7.0023,0.11316],[0.1395,7.5105,0.1108],
+      [0.1258,7.9341,0.10958],[0.1134,8.297,0.10902],[0.1021,8.6151,0.10882],
+      [0.0917,8.9013,0.10881],[0.082,9.1649,0.1089],[0.073,9.4121,0.10906],[0.0644,9.6479,0.10925],
+      [0.0564,9.8749,0.10949],[0.0487,10.0953,0.10976],[0.0413,10.3108,0.11008],
+      [0.0343,10.5228,0.11041],[0.0275,10.7319,0.11078],[0.021,10.9385,0.1112],
+      [0.0148,11.143,0.11164],[0.0087,11.3461,0.11211],[0.0029,11.5486,0.11261],
+      [-0.0028,11.7503,0.11314],[-0.0083,11.9514,0.11369],[-0.0136,12.1515,0.11426],
+      [-0.0189,12.3502,0.11485],[-0.024,12.5466,0.11544],[-0.0289,12.7401,0.11604],
+      [-0.0338,12.9304,0.11664],[-0.0385,13.1169,0.11722],[-0.0431,13.3,0.11781],
+      [-0.0476,13.4798,0.11839],[-0.052,13.6567,0.11896],[-0.0564,13.8309,0.11953],
+      [-0.0607,14.0031,0.12008],[-0.0648,14.1737,0.12063],[-0.0689,14.3429,0.12116],
+      [-0.0729,14.5113,0.12168],[-0.0769,14.679,0.1222],[-0.0808,14.8465,0.12271],
+      [-0.0846,15.014,0.12322],[-0.0883,15.1813,0.12373],[-0.092,15.3486,0.12425],
+      [-0.0957,15.5158,0.12478],[-0.0993,15.6829,0.12532],[-0.1028,15.8497,0.12586],
+      [-0.1063,16.0163,0.12642],[-0.1098,16.1827,0.127],[-0.1131,16.3489,0.12759],
+    ], f: [
+      [0.3809,3.2322,0.14171],[0.1714,4.1873,0.13724],[0.0962,5.1282,0.13],[0.0402,5.8458,0.12619],
+      [-0.005,6.4237,0.12402],[-0.043,6.8985,0.12273],[-0.0755,7.297,0.12204],
+      [-0.104,7.6423,0.12178],[-0.1288,7.9487,0.1218],[-0.1507,8.2254,0.12199],
+      [-0.17,8.4799,0.12222],[-0.1872,8.7193,0.12247],[-0.2023,8.948,0.12267],
+      [-0.2158,9.17,0.12283],[-0.2278,9.387,0.12294],[-0.2384,9.6007,0.12299],
+      [-0.2478,9.8124,0.12303],[-0.2562,10.0226,0.12305],[-0.2637,10.2315,0.12309],
+      [-0.2703,10.4393,0.12315],[-0.2762,10.6464,0.12324],[-0.2814,10.8534,0.12335],
+      [-0.2862,11.0608,0.12351],[-0.2903,11.2688,0.12369],[-0.2941,11.4775,0.1239],
+      [-0.2975,11.6864,0.12414],[-0.3005,11.8948,0.12441],[-0.3033,12.1015,0.12472],
+      [-0.3057,12.3059,0.12506],[-0.308,12.5073,0.12545],[-0.3101,12.7055,0.12587],
+      [-0.312,12.9005,0.12633],[-0.3138,13.093,0.12683],[-0.3155,13.2837,0.12737],
+      [-0.3171,13.4731,0.12794],[-0.3186,13.6618,0.12855],[-0.3201,13.8503,0.1292],
+      [-0.3216,14.0385,0.12987],[-0.323,14.2265,0.13059],[-0.3243,14.414,0.13134],
+      [-0.3257,14.601,0.13212],[-0.327,14.7873,0.13294],[-0.3283,14.9727,0.13376],
+      [-0.3296,15.1573,0.1346],[-0.3309,15.341,0.13545],[-0.3322,15.524,0.1363],
+      [-0.3335,15.7064,0.13715],[-0.3348,15.8882,0.138],[-0.3361,16.0697,0.13884],
+    ] };
+    const LFA = { m: [
+      [49.8842,0.03795],[54.7243,0.03557],[58.4248,0.03423],[61.4291,0.03328],[63.8859,0.03257],
+      [65.9026,0.03204],[67.6236,0.03165],[69.1645,0.03139],[70.5994,0.03124],[71.9686,0.03117],
+      [73.2811,0.03118],[74.5388,0.03125],[75.7488,0.03137],[76.9186,0.03154],[78.0497,0.03174],
+      [79.1458,0.03197],[80.2113,0.03222],[81.2487,0.03249],[82.2587,0.03279],[83.2418,0.0331],
+      [84.1996,0.03342],[85.1348,0.03375],[86.0478,0.0341],[86.941,0.03445],[87.816,0.0348],
+    ], f: [
+      [49.1477,0.0379],[53.6871,0.0364],[57.0672,0.03568],[59.8028,0.0352],[62.0898,0.03486],
+      [64.0301,0.03463],[65.7311,0.03448],[67.2873,0.03441],[68.7498,0.0344],[70.1435,0.03444],
+      [71.4818,0.03452],[72.771,0.03464],[74.0149,0.03479],[75.2175,0.03496],[76.3817,0.03514],
+      [77.5098,0.03534],[78.6055,0.03555],[79.671,0.03576],[80.7079,0.03598],[81.7182,0.0362],
+      [82.7036,0.03643],[83.6653,0.03665],[84.604,0.03689],[85.5203,0.03711],[86.4154,0.03734],
+    ] };
+    const HFA = { m: [
+      [87.1161,0.03507],[87.972,0.03542],[88.8065,0.03576],[89.6197,0.0361],[90.412,0.03642],
+      [91.1828,0.03674],[91.9327,0.03704],[92.6631,0.03733],[93.3753,0.03761],[94.0711,0.03787],
+      [94.7531,0.03812],[95.4236,0.03836],[96.0835,0.03858],[96.7338,0.03879],[97.3749,0.039],
+      [98.0073,0.03919],[98.6311,0.03937],[99.2459,0.03954],[99.8515,0.0397],[100.4485,0.03986],
+      [101.0374,0.04002],[101.6187,0.04017],[102.1933,0.04031],[102.7625,0.04045],
+      [103.3273,0.04059],
+    ], f: [
+      [85.7154,0.03764],[86.5904,0.03786],[87.4462,0.03808],[88.283,0.0383],[89.1004,0.03851],
+      [89.8991,0.03872],[90.6797,0.03893],[91.443,0.03913],[92.1906,0.03933],[92.9239,0.03952],
+      [93.6444,0.03971],[94.3532,0.03989],[95.0515,0.04007],[95.7398,0.04024],[96.4187,0.04041],
+      [97.0885,0.04057],[97.7493,0.04074],[98.4015,0.04089],[99.0448,0.04105],[99.6795,0.0412],
+      [100.3058,0.04135],[100.9238,0.0415],[101.5337,0.04164],[102.136,0.04179],[102.7312,0.04193],
+    ] };
+    const DAYS_PER_MONTH = 30.4375;
+    const PCT = [3, 15, 50, 85, 97];
+    const PCT_Z = [-1.880794, -1.036433, 0, 1.036433, 1.880794];
+
+    const lmsValue = ([L, M, S], z) => Math.abs(L) < 1e-9 ? M * Math.exp(S * z) : M * Math.pow(1 + L * S * z, 1 / L);
+    const lmsZ = ([L, M, S], v) => Math.abs(L) < 1e-9 ? Math.log(v / M) / S : (Math.pow(v / M, L) - 1) / (L * S);
+    // Verteilungsfunktion der Normalverteilung, Abramowitz & Stegun 7.1.26.
+    const phi = (z) => {
+      const x = Math.abs(z) / Math.SQRT2, t = 1 / (1 + 0.3275911 * x);
+      const erf = 1 - t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))) * Math.exp(-x * x);
+      return z < 0 ? (1 - erf) / 2 : (1 + erf) / 2;
+    };
+
+    // Ein Abschnitt ist eine durchgehende Kurve ab Monat `from`. Die Größe hat zwei.
+    const curves = (kind, sex) => kind === 'weight'
+      ? [{ from: 0, rows: WFA[sex] }]
+      : [LFA, HFA].map((t, i) => ({ from: i * 24, rows: t[sex].map(r => [1, ...r]) }));
+    // `mo` in Kalendermonaten wählt den Abschnitt, `whoMo` (Tage / 30.4375) die Stelle
+    // darin, denn die WHO rechnet in Tagen.
+    const lmsAt = (kind, sex, mo, whoMo = mo) => {
+      if (!(mo >= 0 && mo <= MAX_MO)) return null;
+      const segs = curves(kind, sex), seg = mo >= 24 && segs[1] || segs[0];
+      const x = Math.min(Math.max(whoMo - seg.from, 0), seg.rows.length - 1);
+      const i = Math.min(Math.floor(x), seg.rows.length - 2), f = x - i;
+      return seg.rows[i].map((v, k) => v + f * (seg.rows[i + 1][k] - v));
+    };
+    const percentile = (kind, sex, mo, value, whoMo) => {
+      const lms = value > 0 && lmsAt(kind, sex, mo, whoMo);
+      return lms ? 100 * phi(lmsZ(lms, value)) : null;
+    };
+    const percentileText = (p) => {
+      if (p === null) return '';
+      const r = Math.round(p);   // erst runden: 12,5 kg ist in der WHO-Tabelle P3, gerechnet 2,95
+      return r < 3 ? '<P3' : r > 97 ? '>P97' : `P${r}`;
+    };
+
+    // ---- Meilensteine -----------------------------------------------------
+    // s = frühestes übliches Alter, p = typisches Alter. Das Bandende wird aus den
+    // Quellen gerechnet, siehe bandEnd:
+    //   g    Grenzstein (90 bis 95 % der Kinder), Michaelis, Berger, Nennstiel-Ratzel,
+    //        Krägeloh-Mann 2013. Steht der Schritt dort nicht: infans 2003 (Laewen)
+    //        oder NZFH Modul 6, beide nach Michaelis.
+    //   cdc  Alter der CDC-Liste (mindestens 75 % der Kinder), Zubler et al. 2022.
+    //   who  95. Perzentil der WHO-Motorikstudie 2006. Dort sind s und p das
+    //        1. und das 50. Perzentil.
+    // from/to = Phase, die kommt und wieder geht (Fremdeln, Trennungsangst).
+    // Die Reihenfolge entspricht msNames in den Sprachtabellen.
+    const MS_DATA = [
+      {s:1,p:2,c:"grob",g:3,cdc:2},
+      {s:2,p:4,c:"grob",g:3,cdc:4},
+      {s:3,p:5,c:"grob",cdc:6},
+      {s:3.8,p:6,c:"grob",g:12,cdc:9,who:8.0},
+      {s:4.8,p:7.4,c:"grob",g:12,who:10.1},
+      {s:5.2,p:8.3,c:"grob",g:9,who:11.3},
+      {s:7,p:10,c:"grob",g:12,cdc:12},
+      {s:8,p:10,c:"grob",g:12,cdc:12,who:11.8},
+      {s:8.2,p:12,c:"grob",g:18,cdc:18,who:15.3},
+      {s:14,p:18,c:"grob",g:24,cdc:24},
+      {s:15,p:20,c:"grob",g:18,cdc:24},
+      {s:22,p:28,c:"grob",g:36,cdc:30},
+      {s:28,p:36,c:"grob",g:48},
+      {s:36,p:42,c:"grob",g:48},
+      {s:1,p:2,c:"fein",cdc:2},
+      {s:3,p:4,c:"fein",g:6,cdc:6},
+      {s:5,p:7,c:"fein",g:6,cdc:9},
+      {s:9,p:11,c:"fein",g:18,cdc:12},
+      {s:11,p:14,c:"fein",g:18,cdc:15},
+      {s:14,p:18,c:"fein",cdc:18},
+      {s:24,p:30,c:"fein",g:48,cdc:48},
+      {s:30,p:36,c:"fein",cdc:36},
+      {s:36,p:42,c:"fein",cdc:48},
+      {s:1,p:2,c:"spr",cdc:2},
+      {s:1.5,p:3,c:"spr",g:6,cdc:4},
+      {s:4,p:6,c:"spr",g:9,cdc:9},
+      {s:6,p:8,c:"spr",g:12,cdc:9},
+      {s:6,p:8,c:"spr",cdc:9},
+      {s:9,p:12,c:"spr",g:18,cdc:15},
+      {s:12,p:15,c:"spr",cdc:18},
+      {s:18,p:21,c:"spr",g:24,cdc:24},
+      {s:18,p:24,c:"spr",g:24,cdc:30,note:"words"},
+      {s:24,p:28,c:"spr",g:36,cdc:30},
+      {s:34,p:40,c:"spr",g:36,cdc:48},
+      {s:0,p:1,c:"kog",cdc:2},
+      {s:1,p:2,c:"kog",g:3,cdc:2},
+      {s:3,p:6,c:"kog",cdc:9},
+      {s:8,p:10,c:"kog",g:12,cdc:12},
+      {s:10,p:14,c:"kog",cdc:18},
+      {s:18,p:22,c:"kog",g:18,cdc:30},
+      {s:24,p:30,c:"kog",g:60,cdc:48},
+      {s:36,p:42,c:"kog",guess:48},
+      {s:1,p:2,c:"soz",g:3,cdc:2},
+      {s:3,p:5,c:"soz",g:6,cdc:6},
+      {from:6,to:36,c:"soz"},
+      {from:8,to:24,c:"soz"},
+      {s:9,p:12,c:"soz",g:12,cdc:15},
+      {s:10,p:12,c:"soz",g:12,cdc:15},
+      {s:18,p:22,c:"soz",g:18,cdc:30},
+      {s:28,p:34,c:"soz",g:36,cdc:36},
+      {s:30,p:38,c:"soz",g:36,cdc:48},
+    ];
+    // Der Grenzstein, außer eine andere Quelle liegt später: 75 % (CDC) oder 95 %
+    // (WHO) der Kinder können nicht nach den 90 bis 95 % des Grenzsteins kommen.
+    // Aufschlag auf das CDC-Alter: 20 %, aufgerundet auf ganze Monate. So weit liegen
+    // in der WHO-Motorikstudie das 75. und das 95. Perzentil auseinander (17 bis 22 %).
+    const bandEnd = (m) => {
+      if (m.to) return { e: m.to, by: 'phase' };
+      if (m.guess) return { e: m.guess, by: 'guess' };
+      const g = m.g || 0;
+      if (m.cdc > g) return { e: Math.ceil(m.cdc * 6 / 5), by: 'cdc' };
+      if (m.who > g) return { e: Math.ceil(m.who), by: 'who' };
+      return { e: g, by: 'grenzstein' };
+    };
+    const MILESTONES = MS_DATA.map((m, id) => ({ ...m, s: m.s ?? m.from, id, ...bandEnd(m) }));
+
+    return { MAX_MO, DAYS_PER_MONTH, parseISO, toISO, localISO, addMonths, monthsBetween, monthsText, ageText,
+             partsToISO, editPart, syncParts, PCT, PCT_Z, curves, lmsValue, lmsAt, percentile, percentileText,
+             MILESTONES };
+    })();
+  </script>
+
   <script id="app">
     const { useState, useMemo, useEffect } = React;
     const html = htm.bind(React.createElement);
@@ -91,16 +349,23 @@
     // mutable: the root component reassigns them from its state at the top of
     // its render, before any child renders. That keeps the live language switch
     // to a three-line change instead of threading a prop everywhere.
-    let lang = localStorage.getItem('lang') || 'de';
+    let lang = localStorage.getItem('lang') === 'en' ? 'en' : 'de';
     const STRINGS = {
       de: {
         title: 'Kinderentwicklungszeitstrahl (0 - 48\u00a0Monate)',
+        docTitle: 'Kinderentwicklungszeitstrahl: Meilensteine 0-4 Jahre',
         bday: 'Geburtsdatum', today: 'Heute',
         age: a => React.createElement(React.Fragment, null, 'Alter: ', a),
         boy: '♂\u00a0Junge', girl: '♀\u00a0Mädchen',
         genderLabel: 'Geschlecht',
         todayLineLabel: 'Heute-Linie',
         todayOutRange: 'liegt außerhalb von 0 bis 48 Monaten',
+        badDate: 'Dieses Datum gibt es nicht.',
+        fromDue: 'Das ist der errechnete Geburtstermin aus einem anderen Tool dieser Seite. Ist das Kind schon da, hier das echte Geburtsdatum eintragen.',
+        dayLabel: 'Tag', monthLabel: 'Monat', yearLabel: 'Jahr',
+        onlyRange: (a, b, unit) => `Bitte ${a} bis ${b} ${unit} eintragen.`,
+        lying: 'liegend', standing: 'stehend',
+        chartLabel: 'Meilensteine nach Alter. Mit den Pfeiltasten von Zeile zu Zeile.',
         weight: 'Gewicht', height: 'Größe',
         devAreas: 'Entwicklungsbereiche',
         allOn: 'Alle an', allOff: 'Alle aus',
@@ -108,12 +373,22 @@
         ageLabel: 'Alter', dateLabel: 'Datum', birthTick: 'Geb.', yearTick: 'J', dateLocale: 'de-DE',
         todayLabel: 'HEUTE',
         weightChart: 'Gewicht (kg)', heightChart: 'Größe\u00a0/ Länge (cm)',
-        sourceText: 'Wachstumskurven: WHO Child Growth Standards 2006 (P3/15/50/85/97). Meilensteine: CDC/AAP 2022, WHO-MGRS, Michaelis et al.',
+        sourceText: 'Wachstumskurven: WHO Child Growth Standards 2006 (P3/15/50/85/97). Grenzsteine: Michaelis, Berger, Nennstiel-Ratzel, Krägeloh-Mann 2013. Was dort fehlt, stammt aus den älteren Tabellen von infans (2003) und NZFH (Modul 6). Weitere Altersangaben: CDC-Liste (Zubler et al. 2022), WHO-Motorikstudie 2006. Fremdeln: kindergesundheit-info.de. Trennungsangst: MSD Manual.',
         notice: 'Diese Tools sind private Hobbyprojekte - nicht kommerziell, nicht ausgiebig getestet und ohne Gewähr. Nutzung gerne, auf eigene Verantwortung.',
         notesSummary: 'Hinweise',
-        tipStart: 'Beginn:', tipTyp: 'Typisch:', tipLimit: 'Grenzstein:',
-        tipFreq: pct => `Häufigkeit: ${pct}% der Kinder`,
-        bandText: 'Jedes Band steht für einen Meilenstein. Das Band beginnt beim frühesten üblichen Alter ("Beginn"). Die breiteste Stelle markiert das typische Alter. Das Band endet beim Grenzstein: Bis zu diesem Alter haben fast alle Kinder den Meilenstein erreicht. Die Höhe des Bands zeigt die Häufigkeit: einen festen Schätzwert je Meilenstein, wie viele Kinder ihn laut Quelle überhaupt zeigen. Manche Kinder lassen einen Schritt aus, etwa das Krabbeln. Die Häufigkeit hängt nicht vom Alter ab und ist nicht der Anteil beim Grenzstein. Mit der Maus über einem Band erscheinen die genauen Werte.',
+        tipStart: 'Beginn:', tipTyp: 'Typisch:', tipFrom: 'Phase von:',
+        tipEnd: { grenzstein: 'Grenzstein:', cdc: 'Ende (CDC-Alter + 20 %):', who: 'Ende (WHO, 95 % der Kinder):',
+                  guess: 'Ende (grobe Schätzung):', phase: 'Phase bis:' },
+        tipOpen: 'Das Band reicht über die Achse hinaus.',
+        tipNote: { words: 'Mit 24\u00a0Monaten: Weniger als 50\u00a0Wörter oder noch keine Zwei-Wort-Sätze sind ein Anlass, in der Praxis nachzufragen (NZFH).' },
+        notes: [
+          'Jedes Band steht für einen Meilenstein. Es beginnt beim frühesten üblichen Alter. An der breitesten Stelle liegt das typische Alter. Beide Angaben sind grobe Richtwerte. Nur beim freien Sitzen, Stehen mit Festhalten, Krabbeln und freien Gehen stammen sie aus Messungen der WHO. Beim Zeigen auf ein Band erscheinen die Werte. Ein Pfeil am rechten Rand heißt: Das Band reicht über 48\u00a0Monate hinaus.',
+          'Das Band endet beim Grenzstein. Bis zu diesem Alter können 90 bis 95\u00a0% der gesunden Kinder den Schritt. Fehlt ein Grenzstein, endet das Band beim Alter aus der amerikanischen CDC-Liste plus 20\u00a0%, aufgerundet auf ganze Monate. Das CDC-Alter bedeutet etwas anderes als ein Grenzstein: Mindestens 75\u00a0% der Kinder können den Schritt bis dahin, bis zu ein Viertel braucht länger. Der Aufschlag ist eine grobe Schätzung. Er entspricht dem Abstand zwischen 75\u00a0% und 95\u00a0% der Kinder in der WHO-Motorikstudie.',
+          'Nennt die CDC ein späteres Alter als der Grenzstein, gilt ebenfalls das CDC-Alter plus 20\u00a0%. Beim Krabbeln gilt das WHO-Alter für 95\u00a0% der Kinder, weil es nach dem Grenzstein liegt. Manche Kinder krabbeln nie. Für „Theory of Mind (Vorläufer)“ gibt es keine passende Altersangabe in diesen Quellen, das Band ist geschätzt.',
+          'Das Ende eines Bands ist keine Diagnose. Fehlt ein Schritt dann noch, ist das ein Anlass, in der Kinderarztpraxis nachzufragen. Bei Sorgen lohnt sich das auch früher. Bei Frühgeborenen zählt in den ersten zwei Jahren das korrigierte Alter: Dafür den errechneten Geburtstermin als Geburtsdatum eintragen.',
+          'Fremdeln und Trennungsangst sind Phasen. Ihr Balken zeigt, wann sie üblicherweise auftreten und wieder abklingen. Nicht jedes Kind fremdelt sichtbar.',
+          'Die WHO misst Kinder bis 24\u00a0Monate im Liegen, danach im Stehen. Im Stehen ist ein Kind etwa 0,7\u00a0cm kleiner. Deshalb hat die Größenkurve bei 24\u00a0Monaten eine Stufe.',
+        ],
         calTitle: 'Kalender öffnen',
         ddPlaceholder: 'TT', mmPlaceholder: 'MM', yyyyPlaceholder: 'JJJJ',
         cats: {
@@ -144,12 +419,19 @@
       },
       en: {
         title: 'Child Development Timeline (0 - 48\u00a0Months)',
+        docTitle: 'Child Development Timeline: Milestones 0-4 Years',
         bday: 'Birth Date', today: 'Today',
         age: a => React.createElement(React.Fragment, null, 'Age: ', a),
         boy: '♂\u00a0Boy', girl: '♀\u00a0Girl',
         genderLabel: 'Sex',
         todayLineLabel: 'Today line',
         todayOutRange: 'falls outside 0 to 48 months',
+        badDate: 'This date does not exist.',
+        fromDue: 'This is the estimated due date from another tool on this site. If the child is already born, enter the real birth date here.',
+        dayLabel: 'day', monthLabel: 'month', yearLabel: 'year',
+        onlyRange: (a, b, unit) => `Please enter ${a} to ${b} ${unit}.`,
+        lying: 'lying', standing: 'standing',
+        chartLabel: 'Milestones by age. Use the arrow keys to move between rows.',
         weight: 'Weight', height: 'Height',
         devAreas: 'Developmental Areas',
         allOn: 'All on', allOff: 'All off',
@@ -157,12 +439,22 @@
         ageLabel: 'Age', dateLabel: 'Date', birthTick: 'Birth', yearTick: 'y', dateLocale: 'en-GB',
         todayLabel: 'TODAY',
         weightChart: 'Weight (kg)', heightChart: 'Height\u00a0/ Length (cm)',
-        sourceText: 'Growth curves: WHO Child Growth Standards 2006 (P3/15/50/85/97). Milestones: CDC/AAP 2022, WHO-MGRS, Michaelis et al.',
+        sourceText: 'Growth curves: WHO Child Growth Standards 2006 (P3/15/50/85/97). Grenzsteine: Michaelis, Berger, Nennstiel-Ratzel, Krägeloh-Mann 2013. Steps missing there come from the older tables by infans (2003) and NZFH (module 6). Other ages: CDC checklist (Zubler et al. 2022), WHO motor development study 2006. Stranger anxiety: kindergesundheit-info.de. Separation anxiety: MSD Manual.',
         notice: 'These are personal hobby projects - non-commercial, not extensively tested, and provided without any warranty. Feel free to use them, at your own risk.',
         notesSummary: 'Notes',
-        tipStart: 'Start:', tipTyp: 'Typical:', tipLimit: 'Limit:',
-        tipFreq: pct => `Frequency: ${pct}% of children`,
-        bandText: 'Each band stands for one milestone. The band starts at the earliest usual age ("Start"). The widest point marks the typical age. The band ends at the limit: by this age nearly all children have reached the milestone. The band height shows the frequency: a fixed estimate per milestone of how many children show it at all, according to the source. Some children skip a step, such as crawling. The frequency does not depend on age and is not the share reached by the limit. Hovering over a band shows the exact values.',
+        tipStart: 'Start:', tipTyp: 'Typical:', tipFrom: 'Phase from:',
+        tipEnd: { grenzstein: 'Limit (Grenzstein):', cdc: 'End (CDC age + 20%):', who: 'End (WHO, 95% of children):',
+                  guess: 'End (rough estimate):', phase: 'Phase to:' },
+        tipOpen: 'The band runs past the end of the axis.',
+        tipNote: { words: 'At 24\u00a0months: fewer than 50\u00a0words or no two-word sentences yet are a reason to ask your paediatrician (NZFH).' },
+        notes: [
+          'Each band stands for one milestone. It starts at the earliest usual age. The widest point marks the typical age. Both are rough guides. Only for sitting, standing with support, crawling and walking do they come from WHO measurements. Pointing at a band shows its values. An arrow at the right edge means that the band runs past 48\u00a0months.',
+          'The band ends at the Grenzstein, a limit used by German paediatricians. By this age 90 to 95% of healthy children have mastered the step. If there is no Grenzstein, the band ends at the age in the US CDC checklist plus 20%, rounded up to whole months. The CDC age means something different: at least 75% of children have mastered the step by then, and up to a quarter need longer. The extra 20% is a rough estimate. It matches the gap between 75% and 95% of children in the WHO motor development study.',
+          'If the CDC gives a later age than the Grenzstein, the CDC age plus 20% applies as well. For crawling, the WHO age for 95% of children applies because it is later than the Grenzstein. Some children never crawl. These sources give no matching age for "Theory of Mind (precursor)", so that band is an estimate.',
+          'The end of a band is not a diagnosis. If a step is still missing by then, that is a reason to ask your paediatrician. If you are worried, ask earlier. For children born preterm, the corrected age counts during the first two years: enter the estimated due date as the birth date.',
+          'Stranger anxiety and separation anxiety are phases. Their bar shows when they usually appear and fade. Not every child is visibly shy of strangers.',
+          'The WHO measures children lying down up to 24\u00a0months and standing after that. A child measures about 0.7\u00a0cm less when standing. This is why the height curve has a step at 24\u00a0months.',
+        ],
         calTitle: 'Open calendar',
         ddPlaceholder: 'DD', mmPlaceholder: 'MM', yyyyPlaceholder: 'YYYY',
         cats: {
@@ -202,9 +494,6 @@
     const Footprints = ({style}) => html`<svg style=${style} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M4 16v-2.38C4 11.5 2.97 10.5 3 8c.03-2.72 1.49-6 4.5-6C9.37 2 10 3.8 10 5.5c0 3.11-2 5.66-2 8.68V16a2 2 0 1 1-4 0Z"/><path d="M20 20v-2.38c0-2.12 1.03-3.12 1-5.62-.03-2.72-1.49-6-4.5-6C14.63 6 14 7.8 14 9.5c0 3.11 2 5.66 2 8.68V20a2 2 0 1 0 4 0Z"/><path d="M16 17h4"/><path d="M4 13h4"/></svg>`;
     const Calendar = ({style}) => html`<svg style=${style} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>`;
 
-    const moToDate = (bd, mo) => new Date(bd.getTime() + mo * (365.25/12) * 86400000);
-    const dateToMo = (bd, d)  => (d - bd) / (365.25/12 * 86400000);
-
     // Geteilter Entbindungstermin (localStorage 'alber.duedate.v1'), bewusst pro
     // Tool kopiert statt als Shared-Modul; wortgleich in allen fünf Eltern-Tools.
     // Ignoriert wird ein Eintrag bei kaputtem JSON, v !== 1, due nicht
@@ -225,53 +514,9 @@
       } catch (e) { return null; }
     }
     // Locale and tick suffix come from `t` at call time, so both follow the live language switch.
-    const fmtDate  = (d) => d.toLocaleDateString(t.dateLocale,{day:"2-digit",month:"short",year:"2-digit"});
-    const tickLabel = (mo) => mo===0 ? t.birthTick : mo<12 ? `${mo}M` : `${mo/12}${t.yearTick}`;
-    const fmtAge   = (mo) => {
-      if (mo < 0) return "–";
-      const total = Math.round(mo), y = Math.floor(total/12), m = total%12;
-      if (lang === 'en') {
-        if (y===0) return `${m}\u00a0mo`; if (m===0) return `${y}\u00a0y`; return `${y}y\u00a0${m}mo`;
-      }
-      if (y===0) return `${m}\u00a0Mo`; if (m===0) return `${y}\u00a0J`; return `${y}J\u00a0${m}Mo`;
-    };
-
-    const WFA_M = [
-      [0,2.5,2.9,3.3,3.9,4.4],[1,3.4,3.9,4.5,5.1,5.7],[2,4.3,4.9,5.6,6.3,7.0],
-      [3,5.0,5.7,6.4,7.2,7.9],[4,5.6,6.3,7.0,7.9,8.7],[5,6.0,6.7,7.5,8.5,9.3],
-      [6,6.4,7.1,7.9,8.8,9.7],[7,6.7,7.4,8.3,9.3,10.2],[8,6.9,7.7,8.6,9.6,10.5],
-      [9,7.1,7.9,8.9,9.9,10.9],[10,7.4,8.2,9.2,10.2,11.2],[11,7.6,8.4,9.4,10.5,11.5],
-      [12,7.7,8.6,9.6,10.8,11.8],[15,8.2,9.1,10.2,11.5,12.6],[18,8.7,9.7,10.9,12.2,13.4],
-      [21,9.1,10.1,11.4,12.8,14.1],[24,9.4,10.5,11.9,13.4,14.8],[30,10.0,11.3,12.8,14.4,16.0],
-      [36,10.6,11.9,13.6,15.3,17.0],[42,11.1,12.5,14.3,16.2,18.0],[48,11.6,13.1,15.1,17.0,19.0],
-    ];
-    const WFA_F = [
-      [0,2.4,2.8,3.2,3.7,4.2],[1,3.2,3.6,4.2,4.8,5.4],[2,3.9,4.5,5.1,5.8,6.5],
-      [3,4.5,5.2,5.8,6.6,7.3],[4,5.0,5.7,6.4,7.3,8.1],[5,5.4,6.1,6.9,7.8,8.7],
-      [6,5.7,6.5,7.3,8.2,9.1],[7,6.0,6.8,7.6,8.6,9.5],[8,6.3,7.0,7.9,8.9,9.9],
-      [9,6.5,7.3,8.2,9.3,10.2],[10,6.7,7.5,8.5,9.6,10.6],[11,6.9,7.7,8.7,9.9,10.9],
-      [12,7.0,7.9,8.9,10.1,11.1],[15,7.5,8.5,9.6,10.8,11.9],[18,8.0,9.0,10.2,11.5,12.7],
-      [21,8.4,9.5,10.7,12.1,13.4],[24,8.7,9.9,11.2,12.7,14.1],[30,9.3,10.6,12.0,13.7,15.3],
-      [36,9.8,11.2,12.9,14.7,16.4],[42,10.3,11.8,13.6,15.5,17.4],[48,10.8,12.4,14.4,16.4,18.5],
-    ];
-    const HFA_M = [
-      [0,46.1,48.0,49.9,51.8,53.7],[1,50.8,52.8,54.7,56.7,58.6],[2,54.4,56.4,58.4,60.4,62.4],
-      [3,57.3,59.4,61.4,63.5,65.5],[4,59.7,61.8,63.9,66.0,68.0],[5,61.7,63.8,65.9,68.0,70.1],
-      [6,63.3,65.5,67.6,69.8,71.9],[7,64.8,67.0,69.2,71.3,73.5],[8,66.2,68.4,70.6,72.8,75.0],
-      [9,67.5,69.7,72.0,74.2,76.4],[10,68.7,71.0,73.3,75.6,77.9],[11,69.9,72.2,74.5,76.9,79.2],
-      [12,71.0,73.4,75.7,78.1,80.5],[15,74.0,76.4,79.1,81.7,84.2],[18,76.9,79.7,82.3,85.1,87.7],
-      [21,79.7,82.7,85.6,88.5,91.4],[24,82.3,85.5,87.8,91.2,94.1],[30,87.1,89.9,92.7,95.4,98.1],
-      [36,91.2,94.2,97.1,100.0,102.9],[42,94.2,97.5,100.7,103.9,107.0],[48,97.7,101.2,104.6,107.9,111.2],
-    ];
-    const HFA_F = [
-      [0,45.4,47.3,49.1,51.0,52.9],[1,49.8,51.7,53.7,55.6,57.6],[2,53.0,55.0,57.1,59.1,61.1],
-      [3,55.6,57.7,59.8,61.9,64.0],[4,57.8,59.9,62.1,64.3,66.4],[5,59.6,61.8,64.0,66.2,68.5],
-      [6,61.2,63.5,65.7,67.9,70.1],[7,62.7,65.0,67.3,69.6,71.9],[8,64.1,66.4,68.7,71.1,73.5],
-      [9,65.6,68.0,70.1,72.4,74.5],[10,66.8,69.2,71.5,73.9,76.4],[11,68.0,70.4,72.8,75.3,77.7],
-      [12,69.2,71.7,74.0,76.5,79.0],[15,72.4,74.9,77.5,80.2,82.7],[18,75.4,78.1,80.7,83.4,86.0],
-      [21,78.4,81.1,83.7,86.6,89.4],[24,80.7,83.6,86.4,89.4,92.2],[30,85.5,88.5,91.7,94.9,97.9],
-      [36,89.9,93.2,96.5,99.9,103.3],[42,93.5,97.0,100.5,103.9,107.5],[48,97.0,100.6,104.1,107.7,111.3],
-    ];
+    // Tageszahlen sind UTC, also auch in UTC beschriften. Ohne Geburtsdatum bleibt das Datum leer.
+    const fmtDate  = (day) => day === null ? '' : new Date(day * 86400000).toLocaleDateString(t.dateLocale,{day:"2-digit",month:"short",year:"2-digit",timeZone:"UTC"});
+    const tickLabel = (mo) => mo===0 ? t.birthTick : mo%12 ? `${mo}M` : `${mo/12}${t.yearTick}`;
 
     // Die Schlüssel sind sprachunabhängig (daran hängt auch der Aktiv-State der Filter),
     // nur die Beschriftungen kommen aus t und müssen beim Sprachwechsel neu gebaut werden.
@@ -296,63 +541,10 @@
       };
     };
     let CATS = buildCats();
-    const MS_DATA = [
-      {s:1,p:2,e:3,c:"grob",f:90},
-      {s:2,p:4,e:5,c:"grob",f:90},
-      {s:3,p:5,e:6,c:"grob",f:90},
-      {s:3.8,p:6,e:9.2,c:"grob",f:99},
-      {s:4.8,p:8,e:11.4,c:"grob",f:99},
-      {s:5.2,p:9,e:13.5,c:"grob",f:96},
-      {s:7,p:10,e:12,c:"grob",f:90},
-      {s:8,p:10,e:13,c:"grob",f:90},
-      {s:8.2,p:12,e:17.6,c:"grob",f:99},
-      {s:14,p:18,e:24,c:"grob",f:90},
-      {s:15,p:20,e:24,c:"grob",f:90},
-      {s:22,p:28,e:32,c:"grob",f:85},
-      {s:28,p:36,e:42,c:"grob",f:80},
-      {s:36,p:42,e:48,c:"grob",f:80},
-      {s:1,p:2,e:3,c:"fein",f:90},
-      {s:3,p:4,e:5,c:"fein",f:90},
-      {s:5,p:7,e:9,c:"fein",f:90},
-      {s:9,p:11,e:14,c:"fein",f:90},
-      {s:11,p:14,e:18,c:"fein",f:85},
-      {s:14,p:18,e:22,c:"fein",f:85},
-      {s:24,p:30,e:36,c:"fein",f:85},
-      {s:30,p:36,e:42,c:"fein",f:80},
-      {s:36,p:42,e:48,c:"fein",f:75},
-      {s:1,p:2,e:3,c:"spr",f:95},
-      {s:1.5,p:3,e:4,c:"spr",f:90},
-      {s:4,p:6,e:10,c:"spr",f:90},
-      {s:6,p:8,e:10,c:"spr",f:90},
-      {s:6,p:8,e:10,c:"spr",f:90},
-      {s:9,p:12,e:16,c:"spr",f:95},
-      {s:12,p:15,e:18,c:"spr",f:90},
-      {s:18,p:21,e:24,c:"spr",f:90},
-      {s:18,p:24,e:30,c:"spr",f:90},
-      {s:24,p:28,e:32,c:"spr",f:85},
-      {s:34,p:40,e:48,c:"spr",f:85},
-      {s:0,p:1,e:2,c:"kog",f:95},
-      {s:1,p:2,e:3,c:"kog",f:90},
-      {s:3,p:6,e:9,c:"kog",f:85},
-      {s:8,p:10,e:13,c:"kog",f:90},
-      {s:10,p:14,e:18,c:"kog",f:85},
-      {s:18,p:22,e:28,c:"kog",f:85},
-      {s:24,p:30,e:36,c:"kog",f:80},
-      {s:36,p:42,e:48,c:"kog",f:75},
-      {s:1,p:2,e:3,c:"soz",f:95},
-      {s:3,p:5,e:6,c:"soz",f:90},
-      {s:6,p:12,e:18,c:"soz",f:85},
-      {s:6,p:14,e:24,c:"soz",f:80},
-      {s:9,p:12,e:18,c:"soz",f:90},
-      {s:10,p:12,e:18,c:"soz",f:90},
-      {s:18,p:22,e:30,c:"soz",f:85},
-      {s:28,p:34,e:42,c:"soz",f:80},
-      {s:30,p:38,e:48,c:"soz",f:80},
-    ];
     // Names joined onto the data once per language, not per render, but it does
     // have to happen again when the language changes: this is the one derived
     // value that would otherwise keep the wording it was built with.
-    let MS = MS_DATA.map((m, i) => ({ ...m, n: t.msNames[i] }));
+    let MS = CDT.MILESTONES.map(m => ({ ...m, n: t.msNames[m.id] }));
     // Grau: die vier Lebensjahre bleiben als Baender unterscheidbar, aber ueber
     // abwechselnd aufgehellte Streifen statt ueber vier Farbtoene.
     const buildPhases = () => {
@@ -368,50 +560,55 @@
     };
     let PHASES = buildPhases();
 
-    function DateInput({ value, onChange }) {
+    // Die Felder zeigen, was getippt wurde; nach außen geht nur ein gültiges Datum
+    // oder ''. Ein Wert von außen (Kalender) ersetzt die Felder nur, wenn er von der
+    // eigenen Eingabe abweicht. Beim Verlassen werden Tag und Monat zweistellig.
+    function DateInput({ value, onChange, label }) {
       const hiddenRef = React.useRef(null);
-      const [parts, setParts] = React.useState(() => value ? value.split('-') : ['','','']);
+      const [parts, setParts] = React.useState(() => CDT.syncParts(['','',''], value));
       const [yyyy, mm, dd] = parts;
-      React.useEffect(() => { setParts(value ? value.split('-') : ['','','']); }, [value]);
-      const emit = ([y, m, d]) => {
-        if (y.length === 4 && m && d)
-          onChange({ target: { value: `${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}` } });
-        else
-          onChange({ target: { value: '' } });
-      };
+      React.useEffect(() => { setParts(p => CDT.syncParts(p, value)); }, [value]);
       const setP = (i, raw) => {
-        const v = raw.replace(/\D/g, '').slice(0, i === 0 ? 4 : 2);
-        const next = [yyyy, mm, dd]; next[i] = v;
-        setParts(next); emit(next);
+        const next = CDT.editPart(parts, i, raw);
+        setParts(next); onChange({ target: { value: CDT.partsToISO(next) } });
       };
-      const f = { border:'1px solid var(--tool-hairline)', borderRadius:6, padding:'1px 0', height:'28px',
+      const tidy = () => { const iso = CDT.partsToISO(parts); if (iso) setParts(iso.split('-')); };
+      const bad = yyyy.length === 4 && +mm > 0 && +dd > 0 && !CDT.partsToISO(parts);
+      const f = { border:`1px solid var(${bad ? '--tool-danger-border' : '--tool-hairline'})`, borderRadius:6, padding:'1px 0', height:'28px',
                   boxSizing:'border-box', textAlign:'center',
                   color:'var(--tool-emph)', background:'var(--tool-surface)', fontFamily:'inherit', fontSize:13 };
       return html`
         <div style=${{display:'flex', alignItems:'center', gap:3}}>
           <input type="text" inputMode="numeric" maxLength=${2} placeholder=${t.ddPlaceholder}
+                 aria-label=${`${label}: ${t.dayLabel}`} aria-invalid=${bad ? 'true' : undefined}
+                 onFocus=${e => e.target.select()} onBlur=${tidy}
                  value=${dd} style=${{...f, width:34}} onChange=${e => setP(2, e.target.value)} />
           <span style=${{color:'var(--tool-border)'}}>.</span>
           <input type="text" inputMode="numeric" maxLength=${2} placeholder=${t.mmPlaceholder}
+                 aria-label=${`${label}: ${t.monthLabel}`} aria-invalid=${bad ? 'true' : undefined}
+                 onFocus=${e => e.target.select()} onBlur=${tidy}
                  value=${mm} style=${{...f, width:34}} onChange=${e => setP(1, e.target.value)} />
           <span style=${{color:'var(--tool-border)'}}>.</span>
           <input type="text" inputMode="numeric" maxLength=${4} placeholder=${t.yyyyPlaceholder}
+                 aria-label=${`${label}: ${t.yearLabel}`} aria-invalid=${bad ? 'true' : undefined}
+                 onFocus=${e => e.target.select()} onBlur=${tidy}
                  value=${yyyy} style=${{...f, width:50}} onChange=${e => setP(0, e.target.value)} />
-          <button type="button" title=${t.calTitle}
+          <button type="button" title=${t.calTitle} aria-label=${`${label}: ${t.calTitle}`}
                   onClick=${() => hiddenRef.current?.showPicker()}
                   style=${{padding:'3px 7px', borderRadius:6, border:'1px solid var(--tool-hairline)',
                          background:'var(--tool-surface)', cursor:'pointer', fontSize:15, lineHeight:1}}>
             📅
           </button>
-          <input ref=${hiddenRef} type="date" value=${value} onChange=${onChange}
+          <input ref=${hiddenRef} type="date" tabIndex=${-1} aria-hidden="true" value=${value} onChange=${onChange}
                  style=${{position:'absolute', opacity:0, pointerEvents:'none', width:1, height:1}} />
+          ${bad && html`<span role="alert" style=${{fontSize:11, color:'var(--tool-label)', marginLeft:4}}>${t.badDate}</span>`}
         </div>
       `;
     }
 
     // Ein Eingabefeld der Bedienleiste: kleine Überschrift, darunter das Bedienelement.
     // Bewusst ein <div> und kein <label>, weil manche Felder selbst ein <label> enthalten.
-    function Field({ label, icon, children }) {
+    function Field({ label, icon, hint, children }) {
       return html`
         <div style=${{display:"flex",flexDirection:"column",gap:5,
           background:"var(--tool-subtle)",borderRadius:10,padding:"7px 11px 9px"}}>
@@ -419,8 +616,9 @@
             letterSpacing:".04em",textTransform:"uppercase",color:"var(--tool-faint)",whiteSpace:"nowrap"}}>
             ${icon}${label}
           </span>
-          <span style=${{display:"flex",alignItems:"center",gap:8,minHeight:30,
+          <span style=${{display:"flex",flexWrap:"wrap",alignItems:"center",gap:8,minHeight:30,
             fontSize:13,color:"var(--tool-note)"}}>${children}</span>
+          ${hint && html`<span role="status" style=${{fontSize:12,lineHeight:1.4,maxWidth:280,color:"var(--tool-text)"}}>${hint}</span>`}
         </div>
       `;
     }
@@ -431,26 +629,33 @@
       const [curLang, setLang] = useState(lang);
       lang = curLang;
       t = STRINGS[lang] || STRINGS.de;
-      MS = MS_DATA.map((m, i) => ({ ...m, n: t.msNames[i] }));
+      MS = CDT.MILESTONES.map(m => ({ ...m, n: t.msNames[m.id] }));
       CATS = buildCats();
       PHASES = buildPhases();
+      useEffect(() => { document.title = t.docTitle; document.documentElement.lang = lang; }, [curLang]);
       useEffect(() => {
         window.__setLang = setLang;
         return () => { delete window.__setLang; };
       }, []);
 
-      const [bdayStr,  setBdayStr]  = useState(() => {
+      const [start] = useState(() => {
         // Ein gespeicherter Termin überschreibt den Platzhalter-Default direkt,
         // auch ein zukünftiger ET: wer vor der Geburt hier landet, will den
         // Zeitstrahl seines Kindes sehen. Die Heute-Linie liegt dann außerhalb,
         // was der Hinweis neben ihrer Checkbox erklärt.
-        const h = readDueHandoff(false);
-        if (h) return h.born ?? h.due;
-        const d = new Date(); d.setMonth(d.getMonth() - 3); return d.toISOString().slice(0,10);
+        const h = readDueHandoff(false), now = CDT.localISO(new Date());
+        if (h && CDT.parseISO(h.born) !== null) return { bday: h.born, now, due: false };
+        if (h && CDT.parseISO(h.due) !== null) return { bday: h.due, now, due: true };
+        return { bday: CDT.toISO(CDT.addMonths(CDT.parseISO(now), -3)), now, due: false };
       });
-      const [todayStr, setTodayStr] = useState(new Date().toISOString().slice(0,10));
+      const [bdayStr,  setBdayStr]  = useState(start.bday);
+      const [todayStr, setTodayStr] = useState(start.now);
+      // Steht noch der übernommene errechnete Termin im Feld?
+      const isDue = start.due && bdayStr === start.bday;
       const [activeCats, setActiveCats] = useState(new Set(Object.keys(CATS)));
-      const [hover, setHover] = useState(null);
+      const [hover, setHover] = useState(null);      // id des Meilensteins
+      const rowFocus = React.useRef(0);              // die eine Zeile, die Tab erreicht
+      const chartRef = React.useRef(null);
       const [gender, setGender] = useState("m");
       const [curWeight, setCurWeight] = useState("");
       const [curHeight, setCurHeight] = useState("");
@@ -473,12 +678,11 @@
       // "hier stehst du", dieselbe Rolle wie die Auswahl anderswo.
       const todayCol = grey ? "var(--pico-primary)" : "#dc2626";
 
-      const bday  = useMemo(() => new Date(bdayStr  + "T12:00:00"), [bdayStr]);
-      const today = useMemo(() => new Date(todayStr + "T12:00:00"), [todayStr]);
-      const ageMo = useMemo(() => dateToMo(bday, today), [bday, today]);
+      const bday  = CDT.parseISO(bdayStr), today = CDT.parseISO(todayStr);
+      const ageMo = bday === null || today === null ? null : CDT.monthsBetween(bday, today);
+      const inRange = ageMo !== null && ageMo >= 0 && ageMo <= CDT.MAX_MO;
+      const dateAt = mo => bday === null ? null : CDT.addMonths(bday, mo);
 
-      const wfaD = gender === "m" ? WFA_M : WFA_F;
-      const hfaD = gender === "m" ? HFA_M : HFA_F;
       const gc   = grey ? "#ffffff" : gender === "m" ? "#3b82f6" : "#ec4899";
 
       const toggle = c => setActiveCats(p => { const n=new Set(p); n.has(c)?n.delete(c):n.add(c); return n; });
@@ -498,7 +702,7 @@
         return Math.max(96, Math.ceil(w) + 18);   // 10px Abstand zur Achse, 8px Luft
       }, [curLang]);
 
-      const W=1180, MR=34, MT=70, ROW_H=26, MAX_HALF=15, TMO=48;
+      const W=1180, MR=34, MT=70, ROW_H=26, BAND_H=13, TMO=CDT.MAX_MO;
       const pw = W - ML - MR;
       const sH = Math.max(visible.length * ROW_H, 60);
       const WCH=304, HCH=304, GAP1=32, GAP2=38;
@@ -507,42 +711,26 @@
       const totH = hCY + HCH + 50;
 
       const xOf = mo => ML + (mo / TMO) * pw;
-      const yW = v => wCY + WCH - (v / 21) * WCH;
-      const yH = v => hCY + HCH - (v / 114) * HCH;
-
-      const ap = (data, t, b, yf) => {
-        const fwd = data.map(d=>`${xOf(d[0])},${yf(d[t])}`).join(" L ");
-        const bwd = [...data].reverse().map(d=>`${xOf(d[0])},${yf(d[b])}`).join(" L ");
-        return `M ${fwd} L ${bwd} Z`;
+      // Achsen und erlaubte Eingaben gehören zusammen: was das Feld annimmt, passt ins Bild.
+      const G = {
+        weight: { min:1,  max:26,  top:26,  unit:"kg", cY:wCY, cH:WCH, ticks:[0,2,4,6,8,10,12,14,16,18,20,22,24,26], label:t.weightChart, val:curWeight },
+        height: { min:40, max:125, top:125, unit:"cm", cY:hCY, cH:HCH, ticks:[0,20,40,60,80,100,120], label:t.heightChart, val:curHeight },
       };
-      const lp = (data, pi, yf) => data.map((d,i)=>`${i?"L":"M"}${xOf(d[0])},${yf(d[pi])}`).join(" ");
+      const measured = k => { const v = parseFloat(G[k].val); return v >= G[k].min && v <= G[k].max ? v : null; };
+      const rangeHint = k => G[k].val !== "" && measured(k) === null ? t.onlyRange(G[k].min, G[k].max, G[k].unit) : null;
 
-      const calcPerc = (data, mo, val) => {
-        const v = parseFloat(val);
-        if (!v || mo < 0 || mo > 48) return null;
-        let idx = data.findIndex(d => d[0] >= mo);
-        if (idx < 0) idx = data.length - 1;
-        if (idx === 0) idx = 1;
-        const d1=data[idx-1], d2=data[idx];
-        const t = d2[0]===d1[0] ? 0 : (mo-d1[0])/(d2[0]-d1[0]);
-        const ip = i => d1[i] + t*(d2[i]-d1[i]);
-        const pts = [[3,ip(1)],[15,ip(2)],[50,ip(3)],[85,ip(4)],[97,ip(5)]];
-        if (v <= pts[0][1]) return "<P3";
-        if (v >= pts[4][1]) return ">P97";
-        for (let i=0; i<4; i++) {
-          if (v>=pts[i][1] && v<=pts[i+1][1]) {
-            const p = pts[i][0] + (v-pts[i][1])/(pts[i+1][1]-pts[i][1])*(pts[i+1][0]-pts[i][0]);
-            return `P${Math.round(p)}`;
-          }
-        }
-        return null;
-      };
-
-      const gchart = (data, cY, cH, yf, yticks, label, curVal) => {
-        const cv = parseFloat(curVal);
-        const perc = calcPerc(data, ageMo, curVal);
-        const PL = ["P3","P15","P50","P85","P97"];
-        const last = data[data.length-1];
+      const gchart = (kind) => {
+        const { cY, cH, top, ticks: yticks, label } = G[kind];
+        const yf = v => cY + cH - (v / top) * cH;
+        const cv = inRange ? measured(kind) : null;
+        const perc = cv && CDT.percentileText(CDT.percentile(kind, gender, ageMo, cv, (today - bday) / CDT.DAYS_PER_MONTH));
+        const PL = CDT.PCT.map(p => `P${p}`);
+        // Je Abschnitt fünf Linienzüge [x, y]; bei der Größe trennt 24 Monate liegend und stehend.
+        const segs = CDT.curves(kind, gender).map(({ from, rows }) =>
+          CDT.PCT_Z.map(z => rows.map((r, i) => `${xOf(from + i)},${yf(CDT.lmsValue(r, z)).toFixed(2)}`)));
+        const lp = i => segs.map(s => "M" + s[i].join(" L ")).join(" ");
+        const ap = (a, b) => segs.map(s => "M" + s[a].join(" L ") + " L " + [...s[b]].reverse().join(" L ") + " Z").join(" ");
+        const left = ageMo > 42;   // am rechten Rand steht die Beschriftung links vom Punkt
         return html`<${React.Fragment}>
           <rect x=${ML} y=${cY} width=${pw} height=${cH} fill="var(--tool-surface)" stroke="var(--tool-grid)"/>
           <text x=${ML-52} y=${cY + cH/2} textAnchor="middle" fill="var(--tool-note)" fontSize=${12} fontWeight=${700}
@@ -553,22 +741,26 @@
               <text x=${ML-6} y=${yf(v)+4} textAnchor="end" fill="var(--tool-faint)" fontSize=${10}>${v}</text>
             </g>
           `)}
-          <path d=${ap(data,1,5,yf)} fill=${gc} opacity=${0.07}/>
-          <path d=${ap(data,2,4,yf)} fill=${gc} opacity=${0.12}/>
-          <path d=${lp(data,1,yf)} fill="none" stroke=${gc} strokeWidth=${1}   strokeDasharray="4,2" opacity=${0.45}/>
-          <path d=${lp(data,2,yf)} fill="none" stroke=${gc} strokeWidth=${1.2} opacity=${0.6}/>
-          <path d=${lp(data,3,yf)} fill="none" stroke=${gc} strokeWidth=${2.5}/>
-          <path d=${lp(data,4,yf)} fill="none" stroke=${gc} strokeWidth=${1.2} opacity=${0.6}/>
-          <path d=${lp(data,5,yf)} fill="none" stroke=${gc} strokeWidth=${1}   strokeDasharray="4,2" opacity=${0.45}/>
-          ${[1,2,3,4,5].map((pi,i) => html`
-            <text key=${pi} x=${xOf(last[0])+5} y=${yf(last[pi])+4}
-              fill=${gc} fontSize=${9} fontWeight=${pi===3?700:400} opacity=${pi===3?1:0.7}>${PL[i]}</text>
+          <path d=${ap(0,4)} fill=${gc} opacity=${0.07}/>
+          <path d=${ap(1,3)} fill=${gc} opacity=${0.12}/>
+          <path d=${lp(0)} fill="none" stroke=${gc} strokeWidth=${1}   strokeDasharray="4,2" opacity=${0.45}/>
+          <path d=${lp(1)} fill="none" stroke=${gc} strokeWidth=${1.2} opacity=${0.6}/>
+          <path d=${lp(2)} fill="none" stroke=${gc} strokeWidth=${2.5}/>
+          <path d=${lp(3)} fill="none" stroke=${gc} strokeWidth=${1.2} opacity=${0.6}/>
+          <path d=${lp(4)} fill="none" stroke=${gc} strokeWidth=${1}   strokeDasharray="4,2" opacity=${0.45}/>
+          ${kind === "height" && html`<${React.Fragment}>
+            <text x=${xOf(24)-6} y=${cY+cH-8} textAnchor="end" fill="var(--tool-note)" fontSize=${10}>${t.lying}</text>
+            <text x=${xOf(24)+6} y=${cY+cH-8} fill="var(--tool-note)" fontSize=${10}>${t.standing}</text>
+          <//>`}
+          ${PL.map((name, i) => html`
+            <text key=${name} x=${xOf(CDT.MAX_MO)+5} y=${yf(CDT.lmsValue(CDT.lmsAt(kind, gender, CDT.MAX_MO), CDT.PCT_Z[i]))+4}
+              fill=${gc} fontSize=${9} fontWeight=${i===2?700:400} opacity=${i===2?1:0.7}>${name}</text>
           `)}
-          ${cv>0 && ageMo>=0 && ageMo<=48 && html`<${React.Fragment}>
+          ${cv && html`<${React.Fragment}>
             <line x1=${ML} y1=${yf(cv)} x2=${ML+pw} y2=${yf(cv)}
               stroke=${todayCol} strokeWidth=${1} strokeDasharray="3,3" opacity=${0.4}/>
             <circle cx=${xOf(ageMo)} cy=${yf(cv)} r=${6} fill=${todayCol} stroke="var(--tool-surface)" strokeWidth=${2.5}/>
-            <text x=${xOf(ageMo)+10} y=${yf(cv)-6} fill=${todayCol} fontSize=${11} fontWeight=${700}>
+            <text x=${xOf(ageMo)+(left?-10:10)} y=${yf(cv)-6} textAnchor=${left?"end":"start"} fill=${todayCol} fontSize=${11} fontWeight=${700}>
               ${cv}${perc ? ` · ${perc}` : ""}
             </text>
           <//>`}
@@ -576,9 +768,33 @@
       };
 
       const lens = (m, cy) => {
-        const sx=xOf(m.s), px=xOf(m.p), ex=xOf(m.e);
-        const h=(m.f/100)*MAX_HALF, c1=(sx+px)/2, c2=(px+ex)/2;
+        const sx=xOf(m.s), ex=xOf(m.e), h=BAND_H;
+        if (m.by === "phase") return `M${sx+h} ${cy-h} H${ex-h} A${h} ${h} 0 0 1 ${ex-h} ${cy+h} H${sx+h} A${h} ${h} 0 0 1 ${sx+h} ${cy-h} Z`;
+        const px=xOf(m.p), c1=(sx+px)/2, c2=(px+ex)/2;
         return `M${sx} ${cy} Q${c1} ${cy-h} ${px} ${cy-h} Q${c2} ${cy-h} ${ex} ${cy} Q${c2} ${cy+h} ${px} ${cy+h} Q${c1} ${cy+h} ${sx} ${cy} Z`;
+      };
+
+      // Alle Angaben zu einem Band, als Zeilen für das Kärtchen und als Vorlesetext.
+      const tipLines = m => {
+        const row = (name, mo) => {
+          const r = Math.round(mo), d = fmtDate(dateAt(r));
+          return `${name} ${CDT.monthsText(r, lang)}${d && ` · ${d}`}`;
+        };
+        return [
+          row(m.by === "phase" ? t.tipFrom : t.tipStart, m.s),
+          m.p && row(t.tipTyp, m.p),
+          row(t.tipEnd[m.by], m.e),
+          m.e > TMO && t.tipOpen,
+          m.note && t.tipNote[m.note],
+        ].filter(Boolean);
+      };
+      const onRowKey = e => {
+        if (e.key === "Escape") return setHover(null);
+        const next = e.key === "ArrowDown" ? "nextElementSibling" : e.key === "ArrowUp" ? "previousElementSibling" : null;
+        if (!next) return;
+        e.preventDefault();
+        const el = e.currentTarget[next];
+        if (el && el.classList.contains("cdt-row")) el.focus();
       };
 
       const ticks=[0,3,6,9,12,15,18,21,24,27,30,33,36,39,42,45,48];
@@ -599,11 +815,12 @@
 
               <div className="ctl-bar" style=${{display:"flex",flexWrap:"wrap",alignItems:"flex-start",
                 columnGap:12,rowGap:12}}>
-                <${Field} label=${t.bday} icon=${html`<${Calendar} style=${{width:12,height:12}}/>`}>
-                  <${DateInput} value=${bdayStr} onChange=${e=>setBdayStr(e.target.value)} />
+                <${Field} label=${t.bday} icon=${html`<${Calendar} style=${{width:12,height:12}}/>`}
+                    hint=${isDue ? t.fromDue : null}>
+                  <${DateInput} label=${t.bday} value=${bdayStr} onChange=${e=>setBdayStr(e.target.value)} />
                 <//>
                 <${Field} label=${t.today} icon=${html`<${Calendar} style=${{width:12,height:12}}/>`}>
-                  <${DateInput} value=${todayStr} onChange=${e=>setTodayStr(e.target.value)} />
+                  <${DateInput} label=${t.today} value=${todayStr} onChange=${e=>setTodayStr(e.target.value)} />
                   <label style=${{display:"flex",alignItems:"center",gap:5,
                     marginLeft:4,cursor:"pointer",whiteSpace:"nowrap"}}>
                     <input type="checkbox" checked=${showToday}
@@ -611,7 +828,7 @@
                       style=${{cursor:"pointer"}}/>
                     <span>${t.todayLineLabel}</span>
                   </label>
-                  ${showToday && !(ageMo>=0 && ageMo<=48) && html`
+                  ${showToday && ageMo !== null && !inRange && html`
                     <span style=${{fontSize:11,color:"var(--tool-faint)",whiteSpace:"nowrap"}}>
                       ${t.todayOutRange}
                     </span>`}
@@ -621,7 +838,7 @@
                   <div style=${{display:"flex",padding:3,background:"var(--tool-surface)",
                     border:"1px solid var(--tool-hairline)",borderRadius:8,gap:3}}>
                     ${[["m",t.boy,"#3b82f6"],["f",t.girl,"#ec4899"]].map(([g,lbl,col])=>html`
-                      <button key=${g} onClick=${()=>setGender(g)} style=${{
+                      <button key=${g} aria-pressed=${gender===g} onClick=${()=>setGender(g)} style=${{
                         padding:"4px 12px",borderRadius:6,fontSize:13,fontWeight:600,
                         cursor:"pointer",border:"none",transition:"all .15s",
                         background:gender===g?(grey?"var(--pico-primary)":col):"transparent",
@@ -630,14 +847,14 @@
                     `)}
                   </div>
                 <//>
-                <${Field} label=${t.weight}>
-                  <input type="number" value=${curWeight} onChange=${e=>setCurWeight(e.target.value)}
-                    placeholder="kg" min="2" max="25" step="0.1"
+                <${Field} label=${t.weight} hint=${rangeHint("weight")}>
+                  <input type="number" aria-label=${`${t.weight} (kg)`} value=${curWeight} onChange=${e=>setCurWeight(e.target.value)}
+                    placeholder="kg" min=${G.weight.min} max=${G.weight.max} step="0.1"
                     style=${{...inp,width:68,cursor:"text"}}/>
                 <//>
-                <${Field} label=${t.height}>
-                  <input type="number" value=${curHeight} onChange=${e=>setCurHeight(e.target.value)}
-                    placeholder="cm" min="44" max="120" step="0.5"
+                <${Field} label=${t.height} hint=${rangeHint("height")}>
+                  <input type="number" aria-label=${`${t.height} (cm)`} value=${curHeight} onChange=${e=>setCurHeight(e.target.value)}
+                    placeholder="cm" min=${G.height.min} max=${G.height.max} step="0.1"
                     style=${{...inp,width:68,cursor:"text"}}/>
                 <//>
               </div>
@@ -645,12 +862,12 @@
               <div style=${{display:"flex",flexWrap:"wrap",alignItems:"center",gap:12,marginTop:14,
                 paddingTop:12,borderTop:"1px solid var(--tool-hairline)"}}>
                 <span style=${{fontSize:13,color:"var(--tool-faint)"}}>
-                  ${t.age(html`<strong style=${{color:todayCol}}>${fmtAge(ageMo)}</strong>`)}
+                  ${t.age(html`<strong style=${{color:todayCol}}>${CDT.ageText(bday, today, lang)}</strong>`)}
                 </span>
               </div>
             </div>
 
-            <div style=${{background:"var(--tool-surface)",borderRadius:12,border:"1px solid var(--tool-hairline)",
+            <div className="cdt-filter" style=${{background:"var(--tool-surface)",borderRadius:12,border:"1px solid var(--tool-hairline)",
               padding:"14px 18px",marginBottom:12}}>
               <!-- Eine Reihe, solange es passt: Beschriftung, Pillen, Alle-an/aus. Wird es eng,
                   bricht die Reihe um und die Pillen rutschen unter die Beschriftung. -->
@@ -669,7 +886,7 @@
                   ${Object.entries(CATS).map(([k,cat])=>{
                     const on=activeCats.has(k), cnt=MS.filter(m=>m.c===k).length;
                     return html`
-                      <button key=${k} onClick=${()=>toggle(k)} style=${{
+                      <button key=${k} aria-pressed=${on} onClick=${()=>toggle(k)} style=${{
                         padding:"6px 12px",borderRadius:8,fontSize:13,fontWeight:500,cursor:"pointer",
                         display:"flex",alignItems:"center",gap:6,border:"1px solid",transition:"all .15s",
                         // Dunkel wie die Linsen: getönte Fläche statt Vollton, Rand und
@@ -689,9 +906,9 @@
               </div>
             </div>
 
-            <div style=${{background:"var(--tool-surface)",borderRadius:12,border:"1px solid var(--tool-hairline)",
+            <div className="cdt-chart" ref=${chartRef} style=${{background:"var(--tool-surface)",borderRadius:12,border:"1px solid var(--tool-hairline)",
               padding:16,overflowX:"auto",position:"relative"}}>
-              <svg width=${W} height=${totH} style=${{display:"block",minWidth:W}}>
+              <svg width=${W} height=${totH} viewBox=${`0 0 ${W} ${totH}`} role="group" aria-label=${t.chartLabel} style=${{display:"block",minWidth:W}}>
 
                 <!-- Die Farbflächen beginnen an der oberen Kante des Felds, nicht darüber:
                     die Achsenbeschriftung steht auf blankem Grund. -->
@@ -715,7 +932,7 @@
                         ${tickLabel(mo)}
                       </text>
                       <text x=${x} y=${MT-3} textAnchor="middle" fill="var(--tool-faint)" fontSize=${9}>
-                        ${fmtDate(moToDate(bday,mo))}
+                        ${fmtDate(dateAt(mo))}
                       </text>
                     </g>
                   `;
@@ -723,12 +940,16 @@
                 <text x=${ML-24} y=${MT-15} textAnchor="end" fill="var(--tool-note)" fontSize=${11} fontWeight=${600}>${t.ageLabel}</text>
                 <text x=${ML-24} y=${MT-3}  textAnchor="end" fill="var(--tool-faint)" fontSize=${9}>${t.dateLabel}</text>
 
+                <!-- Bänder, die nach 48 Monaten enden, werden an der Achse abgeschnitten. -->
+                <clipPath id="cdt-plot"><rect x=${ML} y=${MT-12} width=${pw} height=${sH+12}/></clipPath>
                 ${visible.map((m,i)=>{
                   const cy=MT+i*ROW_H+ROW_H/2, cat=CATS[m.c];
-                  const hov=hover?.type==="ms"&&hover.idx===i;
+                  const hov=hover===m.id;
                   return html`
-                    <g key=${m.n}
-                      onMouseEnter=${()=>setHover({type:"ms",idx:i,data:m})}
+                    <g key=${m.id} className="cdt-row" role="img" aria-label=${[m.n, ...tipLines(m)].join(". ")}
+                      tabIndex=${i===Math.min(rowFocus.current,visible.length-1)?0:-1} onKeyDown=${onRowKey}
+                      onFocus=${()=>{rowFocus.current=i;setHover(m.id);}} onBlur=${()=>setHover(null)}
+                      onMouseEnter=${()=>setHover(m.id)} onClick=${()=>setHover(m.id)}
                       onMouseLeave=${()=>setHover(null)} style=${{cursor:"pointer"}}>
                       <rect x=${ML} y=${cy-ROW_H/2} width=${pw} height=${ROW_H} fill=${hov?"var(--tool-subtle)":"transparent"}/>
                       <text x=${ML-10} y=${cy+4} textAnchor="end" fontSize=${11}
@@ -736,9 +957,11 @@
                       <!-- Hell: gefüllte Fläche wie gehabt, Kontur nur beim Hover.
                           Dunkel: zurückgenommene Füllung, dafür immer eine deckende Kante,
                           und der Hover verstärkt die Füllung statt der Kontur. -->
-                      <path d=${lens(m,cy)} fill=${cat.color}
+                      <path d=${lens(m,cy)} clipPath="url(#cdt-plot)" fill=${cat.color}
                         fillOpacity=${dark ? (hov?0.55:0.32) : (hov?0.90:0.60)}
                         stroke=${dark||hov ? cat.color : "none"} strokeWidth=${1.5}/>
+                      ${m.e>TMO && html`<path d=${`M${ML+pw+6} ${cy} h14 m-5 -4 l5 4 l-5 4`} fill="none"
+                        stroke=${cat.color} strokeWidth=${1.8} strokeLinecap="round" strokeLinejoin="round"/>`}
                     </g>
                   `;
                 })}
@@ -756,8 +979,8 @@
                     sonst überdeckt die Lücke unter dem Feld die untere Linie. -->
                 <line x1=${ML} y1=${MT-12} x2=${ML+pw} y2=${MT-12} stroke="var(--tool-grid)"/>
                 <line x1=${ML} y1=${MT+sH} x2=${ML+pw} y2=${MT+sH} stroke="var(--tool-grid)"/>
-                ${gchart(wfaD, wCY, WCH, yW, [0,2,4,6,8,10,12,14,16,18,20], t.weightChart, curWeight)}
-                ${gchart(hfaD, hCY, HCH, yH, [0,20,40,60,80,100], t.heightChart, curHeight)}
+                ${gchart("weight")}
+                ${gchart("height")}
 
                 ${ticks.map(mo=>{
                   const x=xOf(mo), major=mo%12===0;
@@ -768,7 +991,7 @@
                         ${tickLabel(mo)}
                       </text>
                       <text x=${x} y=${hCY+HCH+27} textAnchor="middle" fill="var(--tool-faint)" fontSize=${9}>
-                        ${fmtDate(moToDate(bday,mo))}
+                        ${fmtDate(dateAt(mo))}
                       </text>
                     </g>
                   `;
@@ -776,37 +999,39 @@
                 <text x=${ML-24} y=${hCY+HCH+15} textAnchor="end" fill="var(--tool-note)" fontSize=${11} fontWeight=${600}>${t.ageLabel}</text>
                 <text x=${ML-24} y=${hCY+HCH+27} textAnchor="end" fill="var(--tool-faint)" fontSize=${9}>${t.dateLabel}</text>
 
-                ${showToday && ageMo>=0 && ageMo<=48 && html`<${React.Fragment}>
+                ${showToday && inRange && html`<${React.Fragment}>
                   <!-- Grau statt Rot: die Linie markiert nur eine Stelle auf der Zeitachse.
                       Rot bleibt dem eingetragenen Messpunkt in den Wachstumskurven. -->
                   <line x1=${xOf(ageMo)} y1=${MT-50} x2=${xOf(ageMo)} y2=${hCY+HCH}
                     stroke="var(--tool-label)" strokeWidth=${2} strokeDasharray="5,3"/>
-                  <rect x=${xOf(ageMo)-38} y=${MT-67} width=${76} height=${17} rx=${4} fill="var(--tool-label)"/>
-                  <text x=${xOf(ageMo)} y=${MT-54} textAnchor="middle"
-                    fill="var(--tool-surface)" fontSize=${10} fontWeight=${700}>${t.todayLabel} · ${fmtAge(ageMo)}</text>
+                  <rect x=${Math.min(xOf(ageMo), W-50)-48} y=${MT-67} width=${96} height=${17} rx=${4} fill="var(--tool-label)"/>
+                  <text x=${Math.min(xOf(ageMo), W-50)} y=${MT-54} textAnchor="middle"
+                    fill="var(--tool-surface)" fontSize=${10} fontWeight=${700}>${t.todayLabel} · ${CDT.ageText(bday, today, lang)}</text>
                 <//>`}
               </svg>
 
-              ${hover?.type==="ms" && (()=>{
-                const m=hover.data, cat=CATS[m.c];
-                return html`<div style=${{
+              ${hover !== null && (()=>{
+                const idx=visible.findIndex(v=>v.id===hover), m=visible[idx];
+                if (!m) return null;
+                // Im sichtbaren Ausschnitt halten, wenn das Diagramm auf dem Handy seitlich gescrollt ist.
+                const box=chartRef.current, x0=box?box.scrollLeft:0, x1=x0+(box?box.clientWidth:W);
+                const left=16+xOf(m.p ?? m.s)+16;
+                return html`<div className="cdt-tip" style=${{
                   // --tool-emph ist im Dunkelmodus hell, das Kärtchen also ein helles Feld auf
-                  // dunklem Grund. Weißer Text darauf war unlesbar; --tool-ink ist genau dafür
-                  // da (dunkle Schrift auf hellen Chips und umgekehrt).
+                  // dunklem Grund. Text darauf immer in --tool-ink; die Bereichsfarbe trägt nur
+                  // der Punkt, als Schrift war sie im grauen Skin weiß auf weiß.
                   position:"absolute",pointerEvents:"none",background:"var(--tool-emph)",color:"var(--tool-ink)",
                   borderRadius:10,boxShadow:"var(--tool-panel-shadow)",padding:"10px 14px",
-                  zIndex:10,width:228,
-                  left:Math.min(16+xOf(m.p)+16, 16+W-240),
-                  top:Math.max(16+MT+hover.idx*ROW_H-62, 8),
+                  zIndex:10,width:264,boxSizing:"border-box",
+                  left:Math.max(x0+8, Math.min(left, x1-272)),
+                  top:Math.max(16+MT+idx*ROW_H-(idx>4?112:-ROW_H-4), 8),
                 }}>
-                  <div style=${{fontWeight:700,fontSize:13,color:cat.color,marginBottom:6}}>${m.n}</div>
-                  <div style=${{fontSize:11,color:"var(--tool-faint)",lineHeight:1.8}}>
-                    <div>${t.tipStart} ${fmtAge(m.s)} · ${fmtDate(moToDate(bday,m.s))}</div>
-                    <div>${t.tipTyp} ${fmtAge(m.p)} · ${fmtDate(moToDate(bday,m.p))}</div>
-                    <div>${t.tipLimit} ${fmtAge(m.e)} · ${fmtDate(moToDate(bday,m.e))}</div>
-                    <div style=${{marginTop:6,paddingTop:6,borderTop:"1px solid var(--tool-note)",color:"var(--tool-ink)"}}>
-                      ${t.tipFreq(m.f)}
-                    </div>
+                  <div style=${{fontWeight:700,fontSize:13,marginBottom:4}}>
+                    ${!grey && html`<span style=${{display:"inline-block",width:9,height:9,borderRadius:"50%",background:CATS[m.c].color,marginRight:7}}></span>`}
+                    ${m.n}
+                  </div>
+                  <div style=${{fontSize:11,lineHeight:1.7}}>
+                    ${tipLines(m).map(line => html`<div key=${line}>${line}</div>`)}
                   </div>
                 </div>`;
               })()}
@@ -815,7 +1040,7 @@
             <details className="fold" style=${{marginTop:14}}>
               <summary>${t.notesSummary}</summary>
               <div className="fold-body">
-                <p style=${{margin:"0 0 8px",lineHeight:1.5,maxWidth:680}}>${t.bandText}</p>
+                ${t.notes.map(p => html`<p key=${p.slice(0,20)} style=${{margin:"0 0 8px",lineHeight:1.5,maxWidth:680}}>${p}</p>`)}
                 <p style=${{margin:0,lineHeight:1.5,maxWidth:680}}>
                   ${t.sourceText}
                   <span style=${{display:"block",marginTop:6,color:"var(--tool-note)"}}>${t.notice}</span>
