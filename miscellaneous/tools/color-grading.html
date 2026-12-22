@@ -306,8 +306,22 @@
     /* ---------- metadata --------------------------------------------------- */
 
     /* Reads the header only. Throws on anything this decoder cannot handle,
-       rather than returning a half-decoded image. */
+       rather than returning a half-decoded image. An error with .incomplete
+       set means a damaged file, not an unknown format. */
+    function incomplete(msg) {
+      var e = new Error(msg);
+      e.incomplete = true;
+      return e;
+    }
     function parseARW(bytes) {
+      try { return parseHeader(bytes); }
+      catch (e) {
+        /* the DataView was asked for something behind the end of the file */
+        if (e instanceof RangeError) throw incomplete('The header points past the end of the file.');
+        throw e;
+      }
+    }
+    function parseHeader(bytes) {
       var buf = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       if (buf.getUint16(0, true) !== 0x4949 || buf.getUint16(2, true) !== 42)
         throw new Error('not a little-endian TIFF (ARW files always are)');
@@ -335,6 +349,12 @@
         throw new Error('unsupported compression ' + compression + ' (need 32767, Sony ARW2)');
       if (bps !== 12)
         throw new Error('unsupported BitsPerSample ' + bps + ' (need 12)');
+
+      /* An interrupted copy keeps a valid header. The missing rows would decode
+         as black, so it is refused. */
+      if (stripOffset + stripBytes > buf.byteLength)
+        throw incomplete('Only ' + Math.max(0, Math.floor((buf.byteLength - stripOffset) / stripBytes * 100)) +
+          '% of the sensor data is there.');
 
       /* The ARW2 packing is exactly one byte per pixel: 16 bytes carry 16
          pixels. If that does not hold, the file is some other Sony variant. */
@@ -742,7 +762,7 @@
       for (i = 0; i < d.length; i += 3) {
         var r = d[i] * ref[0], g = d[i+1] * ref[1], b = d[i+2] * ref[2];
         if (r <= 0 || g <= 0 || b <= 0) continue;
-        if (d[i] >= 0.99 || d[i+1] >= 0.99 || d[i+2] >= 0.99) continue;
+        if (d[i] >= SAT_HI || d[i+1] >= SAT_HI || d[i+2] >= SAT_HI) continue;   /* full, so no color */
         if (d[i+1] < thresh) continue;
         var mx = Math.max(r, g, b), mn = Math.min(r, g, b);
         if ((mx - mn) / mx > tol) continue;
@@ -934,6 +954,24 @@
       };
     }
 
+    /* Mean camera RGB of the 5x5 pixels around a spot, because a single
+       photosite is noise. clipped says that a pixel in there is full in some
+       channel: its color is lost, so it cannot serve as a neutral. */
+    function patchAt(img, x, y) {
+      var s = [0, 0, 0], n = 0, clipped = false;
+      for (var yy = Math.max(0, y - 2); yy <= Math.min(img.height - 1, y + 2); yy++) {
+        for (var xx = Math.max(0, x - 2); xx <= Math.min(img.width - 1, x + 2); xx++) {
+          var i = (yy * img.width + xx) * 3;
+          for (var c = 0; c < 3; c++) {
+            s[c] += img.data[i + c];
+            if (img.data[i + c] >= SAT_HI) clipped = true;
+          }
+          n++;
+        }
+      }
+      return n ? { rgb: [s[0] / n, s[1] / n, s[2] / n], clipped: clipped } : null;
+    }
+
     /* White balance from one spot the user clicked: whatever makes that spot
        neutral. The pipette states an assumption ("this was grey") instead of
        hiding one, so it is the honest override when the camera's balance is
@@ -978,14 +1016,54 @@
       return [mul[0] / k, mul[1] / k, mul[2] / k];
     }
 
+    /* Where a photosite counts as full, as a share of the white level. The
+       white level is the top of the linearisation curve, and the sensor stops
+       somewhat below it: in the frame noted at whiteLevel the brightest samples
+       lie between 0.95 and 0.96. So a photosite starts to count as full at 0.90
+       and does so completely at 0.94. */
+    var SAT_LO = 0.90, SAT_HI = 0.94;
+
+    function smooth(a, b, x) {
+      var t = (x - a) / (b - a);
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      return t * t * (3 - 2 * t);
+    }
+
     /* Applies white balance then the camera matrix, in place. Values may exceed
        1: highlights above the neutral point are real headroom, and clamping
-       here would throw away the main reason to read raw at all. */
+       here would throw away the main reason to read raw at all.
+
+       A channel that is full is a different matter. It no longer measures the
+       light, it only says "at least this much", and after the white balance the
+       three channels stop at three different heights: a blown white came out
+       magenta. So a full channel is raised to the brightest of the three.
+
+       n is that brightest channel, m the sensor level it is measured against.
+       A gray object of brightness n would show n / mul in each channel, or m
+       where the channel is full. fit is how close the weakest channel comes to
+       that: 1 for a blown gray or white, small for a colored light such as a
+       sunset, which keeps its color until it is nearly white itself. Each
+       channel is then raised by the part of n that lies above its own ceiling,
+       weighted by fit. Every factor is continuous, so a color turns white
+       gradually. A pixel without a full channel is never touched. */
     function applyColor(img, mul, rgbCam) {
       var d = img.data;
       var m0 = rgbCam[0], m1 = rgbCam[1], m2 = rgbCam[2];
       for (var i = 0; i < d.length; i += 3) {
-        var r = d[i] * mul[0], g = d[i+1] * mul[1], b = d[i+2] * mul[2];
+        var cr = d[i], cg = d[i+1], cb = d[i+2];
+        var r = cr * mul[0], g = cg * mul[1], b = cb * mul[2];
+        var m = cr > cg ? (cr > cb ? cr : cb) : (cg > cb ? cg : cb);
+        if (m > SAT_LO) {
+          var n = r > g ? (r > b ? r : b) : (g > b ? g : b);
+          var fit = Math.min(cr / Math.min(m, n / mul[0]),
+            cg / Math.min(m, n / mul[1]), cb / Math.min(m, n / mul[2]));
+          var t = smooth(0.5, 0.95, fit) * smooth(SAT_LO, SAT_HI, m);
+          if (t > 0) {
+            r += t * Math.max(0, n - mul[0] * m);
+            g += t * Math.max(0, n - mul[1] * m);
+            b += t * Math.max(0, n - mul[2] * m);
+          }
+        }
         d[i]   = m0[0]*r + m0[1]*g + m0[2]*b;
         d[i+1] = m1[0]*r + m1[1]*g + m1[2]*b;
         d[i+2] = m2[0]*r + m2[1]*g + m2[2]*b;
@@ -1112,6 +1190,9 @@
       var gain = Math.pow(2, o.exposure || 0);
       var d = img.data, n = img.width * img.height;
       var stride = Math.max(1, Math.round(o.stride || 1));
+      /* a stride that divides the width would read the same columns in every row */
+      var gcd = function (a, b) { return b ? gcd(b, a % b) : a; };
+      while (gcd(stride, img.width) > 1) stride++;
       var hi = 0, lo = 0, seen = 0;
       for (var p = 0; p < n; p += stride) {
         var s = p * 3, isHi = 0, isLo = 1;
@@ -1148,7 +1229,7 @@
       tag2010WhiteBalance: tag2010WhiteBalance, DECIPHER: DECIPHER,
       decodeARW2: decodeARW2, demosaic: demosaic, previewFromRaw: previewFromRaw,
       camToSrgbMatrix: camToSrgbMatrix, estimateWhiteBalance: estimateWhiteBalance,
-      whiteBalanceFromPatch: whiteBalanceFromPatch,
+      whiteBalanceFromPatch: whiteBalanceFromPatch, patchAt: patchAt,
       normaliseGain: normaliseGain,
       kelvinToXy: kelvinToXy, whiteBalanceFromKelvin: whiteBalanceFromKelvin,
       kelvinFromWhiteBalance: kelvinFromWhiteBalance,
@@ -1731,6 +1812,7 @@
           }
           if (fl !== 1) L = clamp01(L * fl);
         }
+        if (C.tap) { C.tap[0] = L; C.tap[1] = A; C.tap[2] = Bb; }
         if (C.hueT) {
           /* Replacements, after the corrections above. Every rule is weighed
              against the same entering hue; see the comment at
@@ -1767,6 +1849,7 @@
             if (lumPull !== 0) L = clamp01(L + lumPull / (wsum > 1 ? wsum : 1) * blend);
           }
         }
+        if (C.tap) { C.tap[3] = L; C.tap[4] = A; C.tap[5] = Bb; }
         if (T) {
           /* both modes first compute a full-pull candidate (cl, ca, cb), then
              the component mask decides which of lightness / chroma / hue may
@@ -1781,6 +1864,11 @@
             var dsp = applyPipeline._dsp;
             sampleField(T.f, L, A, Bb, dsp);
             cl = L + dsp[0]; ca = A + dsp[1]; cb = Bb + dsp[2];
+            f = T.s;
+          } else if (T.mode === 'recolor') {
+            var rec = applyPipeline._dsp;
+            sampleRecolor(T.f, L, A, Bb, rec);
+            cl = rec[0]; ca = rec[1]; cb = rec[2];
             f = T.s;
           } else {
             var k = T.n, best = Infinity, sw = 0, ml = 0, ma = 0, mb = 0;
@@ -1818,6 +1906,32 @@
     }
     applyPipeline._lab = [0, 0, 0];
     applyPipeline._dsp = [0, 0, 0];
+
+    /* The hue an input color has inside the grade, where the hue target rules
+       see it: { src } is what a rule compares its "From" hue with, { dst } is
+       the same color after the rules. Everything before the rules can turn a
+       hue, so the pipette has to ask here and not at the original pixel. */
+    function ruleHues(r, g, b, C) {
+      var tap = [0, 0, 0, 0, 0, 0];
+      applyPipeline(r, g, b, Object.assign({}, C, { needsLab: true, tap: tap }), null, null);
+      var at = function (i) {
+        var hue = Math.atan2(tap[i + 2], tap[i + 1]) * 180 / Math.PI;
+        return { hue: (hue + 360) % 360, chroma: Math.hypot(tap[i + 1], tap[i + 2]) };
+      };
+      return { src: at(0), dst: at(3) };
+    }
+    /* What a pipette click stores in a rule, or null when the color is too gray
+       there to have a hue. A From color paler than the rule's saturation floor
+       would be skipped by its own rule, so the floor moves below it. */
+    var PICK_GREY = 0.012;
+    function pickRulePatch(r, g, b, C, field, rule) {
+      var p = ruleHues(r, g, b, C)[field];
+      if (p.chroma < PICK_GREY) return null;
+      if (field === 'dst') return { dst: p.hue };
+      var patch = { src: p.hue };
+      if (rule.minC * 2 > p.chroma) patch.minC = Math.floor(p.chroma / 2 / 0.005) * 0.005;
+      return patch;
+    }
 
     /* ---------- lattice ---------------------------------------------------- */
     function buildLattice(C, T, size) {
@@ -1869,11 +1983,23 @@
     }
 
     /* ---------- sampling and statistics ------------------------------------ */
+    /* A stride over the pixel index that shares no factor with the width. With a
+       common factor every row would be read at the same few columns. */
+    function evenStride(stride, width) {
+      var s = Math.max(1, stride | 0);
+      for (;;) {
+        var a = s, b = width;
+        while (b) { var t = a % b; a = b; b = t; }
+        if (a <= 1) return s;
+        s++;
+      }
+    }
+
     /* img: {data: RGBA, width, height}. Strided OKLab sample of at most maxN
        opaque pixels, for image statistics, delta-E and nothing else. */
     function labSample(img, maxN) {
       var px = img.width * img.height;
-      var stride = Math.max(1, Math.ceil(px / maxN));
+      var stride = evenStride(Math.ceil(px / maxN), img.width);
       var out = new Float32Array(Math.ceil(px / stride) * 3);
       var n = 0, d = img.data;
       for (var p = 0; p < px; p += stride) {
@@ -1955,7 +2081,7 @@
       }
       if (mode === 'transport' || mode === 'recolor') {
         if (!field || !field.field || field.mode !== mode) return null;
-        return { mode: 'field', s: s, f: field.field, mask: m };
+        return { mode: mode === 'recolor' ? 'recolor' : 'field', s: s, f: field.field, mask: m };
       }
       if (mode === 'global') {
         if (!stats) return null;
@@ -1980,12 +2106,15 @@
     }
 
     /* ---------- displacement-field transfer modes -------------------------- */
-    /* Transport and Recolor are too expensive to fit per pixel, so both bake
-       their mapping once into a displacement field over OKLab (a FIELD_N^3
-       grid, L in [0,1], a/b in [-FIELD_R, FIELD_R]) in makeTransferField, one
-       fit per image + palette + mode. applyPipeline only reads that field back
-       trilinearly, which keeps the pipeline a pure color-to-color function:
-       preview lattice, per-pixel export and the .cube sample the same field. */
+    /* Transport and Recolor are too expensive to fit per pixel, so both fit
+       once in makeTransferField, per image + palette + mode, and applyPipeline
+       only evaluates the result. That keeps the pipeline a pure color-to-color
+       function: preview lattice, per-pixel export and the .cube agree.
+
+       Transport bakes its mapping into a displacement field over OKLab (a
+       FIELD_N^3 grid, L in [0,1], a/b in [-FIELD_R, FIELD_R]). Recolor keeps
+       its handful of main colors and evaluates them directly: on a grid this
+       coarse a main color would miss its palette color. */
     var FIELD_N = 17, FIELD_R = 0.32;
 
     /* Seeded PRNG (mulberry32); Math.random would break the determinism the
@@ -2026,6 +2155,20 @@
       }
     }
 
+    /* At most maxN points of a sample, one from a random place in every stride.
+       A fixed stride would land on the same image columns in every row. */
+    function subsample(sample, maxN, rnd) {
+      var total = sample.length / 3 | 0;
+      var stride = Math.max(1, Math.ceil(total / maxN));
+      var n = Math.ceil(total / stride), out = new Float64Array(n * 3);
+      for (var i = 0; i < n; i++) {
+        var p = i * stride;
+        if (stride > 1) p += rnd() * Math.min(stride, total - p) | 0;
+        out[i * 3] = sample[p * 3]; out[i * 3 + 1] = sample[p * 3 + 1]; out[i * 3 + 2] = sample[p * 3 + 2];
+      }
+      return out;
+    }
+
     /* Sliced optimal transport: the image's color distribution moves onto the
        share-weighted palette distribution with minimal total motion. The
        palette is discrete, so it is spread into a Gaussian cloud per color
@@ -2034,16 +2177,7 @@
        cheap solver, no library needed. */
     var OT_MAX = 6000, OT_ITER = 64, OT_STEP = 0.35, OT_SIGMA = 0.04;
     function fitTransport(sample, palette, rnd) {
-      var total = sample.length / 3 | 0;
-      var stride = Math.max(1, Math.ceil(total / OT_MAX));
-      var n = 0, p, i;
-      for (p = 0; p < total; p += stride) n++;
-      var src = new Float64Array(n * 3);
-      i = 0;
-      for (p = 0; p < total; p += stride) {
-        src[i * 3] = sample[p * 3]; src[i * 3 + 1] = sample[p * 3 + 1]; src[i * 3 + 2] = sample[p * 3 + 2];
-        i++;
-      }
+      var src = subsample(sample, OT_MAX, rnd), n = src.length / 3, i;
       var pts = src.slice();
       var tgt = new Float64Array(n * 3);
       var t = 0, j, q;
@@ -2143,179 +2277,200 @@
     /* Small seeded k-means (k-means++ init, Lloyd) over an OKLab sample. The
        extractor has its own; this copy stays here on purpose, the colorcore
        block is off limits (drift guard). */
-    function kmeansLab(sample, k, rnd) {
-      var total = sample.length / 3 | 0;
-      var stride = Math.max(1, Math.ceil(total / OT_MAX));
-      var n = 0, p, i, j, c;
-      for (p = 0; p < total; p += stride) n++;
-      var pts = new Float64Array(n * 3);
-      i = 0;
-      for (p = 0; p < total; p += stride) {
-        pts[i * 3] = sample[p * 3]; pts[i * 3 + 1] = sample[p * 3 + 1]; pts[i * 3 + 2] = sample[p * 3 + 2];
-        i++;
-      }
-      if (k > n) k = Math.max(1, n);
+    function kmeansLab(pts, k, rnd) {
+      var n = pts.length / 3, i, c;
+      if (k > n) k = n;
       var cent = new Float64Array(k * 3);
-      var first = (rnd() * n) | 0;
-      cent[0] = pts[first * 3]; cent[1] = pts[first * 3 + 1]; cent[2] = pts[first * 3 + 2];
-      var d2 = new Float64Array(n);
-      for (j = 1; j < k; j++) {
+      var d2 = new Float64Array(n).fill(Infinity);
+      var pick = (rnd() * n) | 0, found = 0;
+      while (found < k) {
+        cent[found * 3] = pts[pick * 3]; cent[found * 3 + 1] = pts[pick * 3 + 1]; cent[found * 3 + 2] = pts[pick * 3 + 2];
+        found++;
         var sum = 0;
         for (i = 0; i < n; i++) {
-          var best = Infinity;
-          for (c = 0; c < j; c++) {
-            var dl = pts[i * 3] - cent[c * 3], da = pts[i * 3 + 1] - cent[c * 3 + 1], db = pts[i * 3 + 2] - cent[c * 3 + 2];
-            var dd = dl * dl + da * da + db * db;
-            if (dd < best) best = dd;
-          }
-          d2[i] = best; sum += best;
+          var dd = labD2(pts, i, cent, found - 1);
+          if (dd < d2[i]) d2[i] = dd;
+          sum += d2[i];
         }
-        var r = rnd() * sum, acc = 0, pick = n - 1;
+        if (sum < 1e-9) break;   /* every point already sits on a center */
+        var r = rnd() * sum, acc = 0;
+        pick = n - 1;
         for (i = 0; i < n; i++) { acc += d2[i]; if (acc >= r) { pick = i; break; } }
-        cent[j * 3] = pts[pick * 3]; cent[j * 3 + 1] = pts[pick * 3 + 1]; cent[j * 3 + 2] = pts[pick * 3 + 2];
       }
-      var assign = new Int32Array(n);
-      var sums = new Float64Array(k * 3), counts = new Float64Array(k);
-      for (var it = 0; it < 24; it++) {
+      var km = [];
+      for (c = 0; c < found; c++) km.push({ lab: [cent[c * 3], cent[c * 3 + 1], cent[c * 3 + 2]], share: 1 / found });
+      return lloyd(pts, km, 16);
+    }
+    function labD2(p, i, q, j) {
+      var dl = p[i * 3] - q[j * 3], da = p[i * 3 + 1] - q[j * 3 + 1], db = p[i * 3 + 2] - q[j * 3 + 2];
+      return dl * dl + da * da + db * db;
+    }
+    /* Lloyd iterations on a list of {lab, share}; empty clusters are dropped. */
+    function lloyd(pts, list, iterations) {
+      var n = pts.length / 3, k = list.length, i, c;
+      var cent = new Float64Array(k * 3), sums = new Float64Array(k * 3), counts = new Float64Array(k);
+      list.forEach(function (e, j) { cent.set(e.lab, j * 3); });
+      for (var it = 0; it < iterations; it++) {
         sums.fill(0); counts.fill(0);
         for (i = 0; i < n; i++) {
           var bd = Infinity, bc = 0;
           for (c = 0; c < k; c++) {
-            var el = pts[i * 3] - cent[c * 3], ea = pts[i * 3 + 1] - cent[c * 3 + 1], eb = pts[i * 3 + 2] - cent[c * 3 + 2];
-            var e2 = el * el + ea * ea + eb * eb;
+            var e2 = labD2(pts, i, cent, c);
             if (e2 < bd) { bd = e2; bc = c; }
           }
-          assign[i] = bc; counts[bc]++;
+          counts[bc]++;
           sums[bc * 3] += pts[i * 3]; sums[bc * 3 + 1] += pts[i * 3 + 1]; sums[bc * 3 + 2] += pts[i * 3 + 2];
         }
         var moved = 0;
-        for (c = 0; c < k; c++) {
-          if (!counts[c]) continue;  /* empty cluster keeps its centroid */
-          for (var ch = 0; ch < 3; ch++) {
-            var nv = sums[c * 3 + ch] / counts[c];
-            moved += Math.abs(nv - cent[c * 3 + ch]);
-            cent[c * 3 + ch] = nv;
-          }
+        for (c = 0; c < k * 3; c++) {
+          var m = counts[c / 3 | 0];
+          if (!m) continue;
+          moved += Math.abs(sums[c] / m - cent[c]);
+          cent[c] = sums[c] / m;
         }
-        if (moved < 1e-6) break;
+        if (moved < 1e-4) break;
       }
-      var share = new Float64Array(k);
-      for (c = 0; c < k; c++) share[c] = counts[c] / n;
-      return { k: k, cent: cent, share: share };
+      var out = [];
+      for (c = 0; c < k; c++) {
+        if (counts[c]) out.push({ lab: [cent[c * 3], cent[c * 3 + 1], cent[c * 3 + 2]], share: counts[c] / n });
+      }
+      return out;
     }
 
-    /* Bipartite matching image clusters -> palette colors: OKLab distance with
-       share similarity as tiebreaker; exact over all permutations up to k = 7,
-       greedy above. */
-    function matchClusters(km, palette) {
-      var k = km.k, m = palette.length;
-      var cost = new Float64Array(k * m);
-      for (var i = 0; i < k; i++) {
-        for (var j = 0; j < m; j++) {
-          var dl = km.cent[i * 3] - palette[j].lab[0];
-          var da = km.cent[i * 3 + 1] - palette[j].lab[1];
-          var db = km.cent[i * 3 + 2] - palette[j].lab[2];
-          cost[i * m + j] = Math.sqrt(dl * dl + da * da + db * db) +
-            0.05 * Math.abs(km.share[i] - palette[j].share);
-        }
-      }
-      var assign = new Int32Array(k).fill(-1);
-      if (k === m && k <= 7) {
-        var perm = new Int32Array(k), used = new Uint8Array(k), bestCost = Infinity;
-        (function search(row, acc) {
-          if (acc >= bestCost) return;
-          if (row === k) { bestCost = acc; assign.set(perm); return; }
-          for (var j2 = 0; j2 < k; j2++) {
-            if (used[j2]) continue;
-            used[j2] = 1; perm[row] = j2;
-            search(row + 1, acc + cost[row * k + j2]);
-            used[j2] = 0;
+    /* The main colors of the image, at most k of them. The search starts with
+       twice as many clusters and joins the cheapest pairs, so a noisy area does
+       not use up two of them while two real colors share one. What is left
+       closer than RC_MERGE counts as one color: sent to two palette colors, one
+       area would break up. An image with few colors yields fewer than k. */
+    var RC_MERGE = 0.04, RC_MIN_SHARE = 0.005;
+    function joinClusters(list, k, minD) {
+      list = list.slice();
+      while (list.length > 1) {
+        var bi = 0, bj = 1, bestCost = Infinity, closest = Infinity, ci = 0, cj = 1;
+        for (var i = 0; i < list.length; i++) {
+          for (var j = i + 1; j < list.length; j++) {
+            var d2 = labD2(list[i].lab, 0, list[j].lab, 0);
+            var cost = d2 * list[i].share * list[j].share / (list[i].share + list[j].share);
+            if (cost < bestCost) { bestCost = cost; bi = i; bj = j; }
+            if (d2 < closest) { closest = d2; ci = i; cj = j; }
           }
-        })(0, 0);
-      } else {
-        var pairs = [];
-        for (i = 0; i < k; i++) for (var j3 = 0; j3 < m; j3++) pairs.push([cost[i * m + j3], i, j3]);
-        pairs.sort(function (a, b) { return a[0] - b[0]; });
-        var usedP = new Uint8Array(m);
-        for (var q = 0; q < pairs.length; q++) {
-          var pi = pairs[q][1], pj = pairs[q][2];
-          if (assign[pi] >= 0 || usedP[pj]) continue;
-          assign[pi] = pj; usedP[pj] = 1;
         }
+        if (closest < minD * minD) { bi = ci; bj = cj; }
+        else if (list.length <= k) break;
+        var a = list[bi], b = list[bj], w = a.share + b.share;
+        list[bi] = { share: w, lab: a.lab.map(function (v, c) { return (v * a.share + b.lab[c] * b.share) / w; }) };
+        list.splice(bj, 1);
       }
+      return list;
+    }
+    function mainColors(sample, k, rnd) {
+      var pts = subsample(sample, OT_MAX, rnd);
+      var list = joinClusters(kmeansLab(pts, Math.max(4, 2 * k), rnd), k, RC_MERGE);
+      list = joinClusters(lloyd(pts, list, 24), k, RC_MERGE);
+      var big = list.filter(function (e) { return e.share >= RC_MIN_SHARE; });
+      return big.length ? big : list;
+    }
+
+    /* Matching image colors -> palette colors, one to one, exact for any size
+       (Hungarian method). The cost is the squared OKLab distance with share
+       similarity as tiebreaker. Squared on purpose: on the lightness axis the
+       cheapest squared assignment is the one that keeps the order. Never more
+       image colors than palette colors, see mainColors. */
+    function matchClusters(list, palette) {
+      var n = list.length, m = palette.length, INF = Infinity, i, j;
+      var u = new Float64Array(n + 1), v = new Float64Array(m + 1);
+      var p = new Int32Array(m + 1), way = new Int32Array(m + 1);
+      for (i = 1; i <= n; i++) {
+        p[0] = i;
+        var j0 = 0, minv = new Float64Array(m + 1).fill(INF), used = new Uint8Array(m + 1);
+        do {
+          used[j0] = 1;
+          var i0 = p[j0], delta = INF, j1 = 0;
+          for (j = 1; j <= m; j++) {
+            if (used[j]) continue;
+            var cur = labD2(list[i0 - 1].lab, 0, palette[j - 1].lab, 0) +
+              0.01 * Math.abs(list[i0 - 1].share - palette[j - 1].share) - u[i0] - v[j];
+            if (cur < minv[j]) { minv[j] = cur; way[j] = j0; }
+            if (minv[j] < delta) { delta = minv[j]; j1 = j; }
+          }
+          for (j = 0; j <= m; j++) {
+            if (used[j]) { u[p[j]] += delta; v[j] -= delta; } else minv[j] -= delta;
+          }
+          j0 = j1;
+        } while (p[j0] !== 0);
+        do { var j2 = way[j0]; p[j0] = p[j2]; j0 = j2; } while (j0);
+      }
+      var assign = new Int32Array(n);
+      for (j = 1; j <= m; j++) if (p[j]) assign[p[j] - 1] = j - 1;
       return assign;
     }
 
     /* Chang et al. 2015 in miniature: the image's own main colors map onto the
-       palette, lightness through a monotone spline (rank to rank, so the tonal
-       order survives; the paper's key constraint), a/b through a Gaussian-
-       weighted warp of the cluster displacements. Baked straight onto the
-       field grid; the map is smooth by construction, no splat needed. */
-    function bakeRecolor(km, palette, assign) {
-      var k = km.k, i, j;
-      var xs = [], ys = [];
-      for (i = 0; i < k; i++) {
-        if (assign[i] < 0) continue;
-        xs.push(km.cent[i * 3]);
-        ys.push(palette[assign[i]].lab[0]);
-      }
-      xs.sort(function (a, b) { return a - b; });
-      ys.sort(function (a, b) { return a - b; });
-      var ptsL = [];
-      for (i = 0; i < xs.length; i++) {
-        if (ptsL.length && xs[i] - ptsL[ptsL.length - 1].x < 0.02) {
-          ptsL[ptsL.length - 1].y = (ptsL[ptsL.length - 1].y + ys[i]) / 2;
-        } else {
-          ptsL.push({ x: xs[i], y: ys[i] });
+       palette and pull the colors around them along.
+
+       Lightness goes through a monotone curve first, so the tonal order
+       survives wherever the assignment keeps it. The curve passes through every
+       main color it can. Where the assignment reverses the order, or two areas
+       of similar lightness need very different targets, neighbors are pooled
+       into one curve point and the rest is left to the second step.
+
+       The second step moves each color by a weighted mean of the shifts its
+       main colors still need. The weight is the inverse squared distance
+       (Shepard interpolation): it grows without bound close to a main color, so
+       every main color lands exactly on its palette color. The weights are
+       positive and add up to one, so no shift exceeds the largest of those and
+       nothing overshoots. Higher powers hit just as well, but turn gradients
+       into bands. */
+    var RC_LN = 256;
+    function fitRecolor(list, palette, assign) {
+      var pairs = list.map(function (e, i) { return { p: e.lab, q: palette[assign[i]].lab }; });
+      pairs.sort(function (a, b) { return a.p[0] - b.p[0]; });
+      var blocks = [];
+      pairs.forEach(function (e) {
+        var b = { x: e.p[0], y: e.q[0], n: 1, lo: e, hi: e };
+        while (blocks.length) {
+          var a = blocks[blocks.length - 1];
+          var dx = b.lo.p[0] - a.hi.p[0], dy = b.y - a.y;
+          var apart = Math.sqrt(labD2(a.hi.p, 0, b.lo.p, 0));
+          if (dy >= 0 && !(dy > 2 * dx && apart > 2 * dx) && b.x - a.x > 1e-3) break;
+          blocks.pop();
+          b = { x: (a.x * a.n + b.x * b.n) / (a.n + b.n), y: (a.y * a.n + b.y * b.n) / (a.n + b.n),
+            n: a.n + b.n, lo: a.lo, hi: b.hi };
         }
+        blocks.push(b);
+      });
+      var pts = blocks.map(function (b) { return { x: b.x, y: b.y }; });
+      var f = pts[0], l = pts[pts.length - 1];
+      /* black stays black and white stays white, unless that takes a cliff */
+      if (l.x < 0.98) pts.push({ x: 1, y: Math.min(1, l.y + 3 * (1 - l.x)) });
+      if (f.x > 0.02) pts.unshift({ x: 0, y: Math.max(0, f.y - 3 * f.x) });
+      var spline = pts.length > 1 ? monotoneSpline(pts) : function () { return pts[0].y; };
+      var lmap = new Float64Array(RC_LN + 1);
+      for (var i = 0; i <= RC_LN; i++) lmap[i] = clamp01(spline(i / RC_LN));
+      var n = list.length, src = new Float64Array(n * 3), shift = new Float64Array(n * 3);
+      list.forEach(function (e, k) {
+        var q = palette[assign[k]].lab;
+        src.set(e.lab, k * 3);
+        shift[k * 3] = q[0] - recolorL(lmap, e.lab[0]);
+        shift[k * 3 + 1] = q[1] - e.lab[1];
+        shift[k * 3 + 2] = q[2] - e.lab[2];
+      });
+      return { n: n, src: src, shift: shift, lmap: lmap };
+    }
+    function recolorL(lmap, L) {
+      var x = clamp01(L) * RC_LN, i = Math.min(RC_LN - 1, x | 0);
+      return lmap[i] + (lmap[i + 1] - lmap[i]) * (x - i);
+    }
+    function sampleRecolor(F, L, a, b, out) {
+      var sw = 0, wl = 0, wa = 0, wb = 0, src = F.src, sh = F.shift;
+      for (var i = 0, k = F.n * 3; i < k; i += 3) {
+        var dl = L - src[i], da = a - src[i + 1], db = b - src[i + 2];
+        var w = 1 / (dl * dl + da * da + db * db + 1e-9);
+        sw += w; wl += w * sh[i]; wa += w * sh[i + 1]; wb += w * sh[i + 2];
       }
-      if (!ptsL.length) ptsL.push({ x: 0.5, y: 0.5 });
-      if (ptsL[0].x > 0.02) ptsL.unshift({ x: 0, y: 0 });
-      if (ptsL[ptsL.length - 1].x < 0.98) ptsL.push({ x: 1, y: 1 });
-      var Lmap = monotoneSpline(ptsL);
-      var sum = 0, cnt = 0;
-      for (i = 0; i < k; i++) {
-        for (j = i + 1; j < k; j++) {
-          var dl = km.cent[i * 3] - km.cent[j * 3];
-          var da = km.cent[i * 3 + 1] - km.cent[j * 3 + 1];
-          var db = km.cent[i * 3 + 2] - km.cent[j * 3 + 2];
-          sum += Math.sqrt(dl * dl + da * da + db * db); cnt++;
-        }
-      }
-      var sig = Math.max(0.05, cnt ? 0.5 * sum / cnt : 0.15);
-      var inv2 = 1 / (2 * sig * sig);
-      var N = FIELD_N, n1 = N - 1;
-      var F = new Float32Array(N * N * N * 3);
-      var m3 = 0;
-      for (var z = 0; z < N; z++) {
-        var b = z / n1 * 2 * FIELD_R - FIELD_R;
-        for (var y = 0; y < N; y++) {
-          var a = y / n1 * 2 * FIELD_R - FIELD_R;
-          for (var x = 0; x < N; x++) {
-            var L = x / n1;
-            var sw = 0, wa = 0, wb = 0, bestD = Infinity, bestI = -1;
-            for (i = 0; i < k; i++) {
-              if (assign[i] < 0) continue;
-              var el = L - km.cent[i * 3], ea = a - km.cent[i * 3 + 1], eb = b - km.cent[i * 3 + 2];
-              var d2 = el * el + ea * ea + eb * eb;
-              if (d2 < bestD) { bestD = d2; bestI = i; }
-              var w = Math.exp(-d2 * inv2);
-              sw += w;
-              wa += w * (palette[assign[i]].lab[1] - km.cent[i * 3 + 1]);
-              wb += w * (palette[assign[i]].lab[2] - km.cent[i * 3 + 2]);
-            }
-            if (sw > 1e-12) { wa /= sw; wb /= sw; }
-            else if (bestI >= 0) {
-              wa = palette[assign[bestI]].lab[1] - km.cent[bestI * 3 + 1];
-              wb = palette[assign[bestI]].lab[2] - km.cent[bestI * 3 + 2];
-            }
-            F[m3++] = Lmap(L) - L;
-            F[m3++] = wa;
-            F[m3++] = wb;
-          }
-        }
-      }
-      return F;
+      out[0] = recolorL(F.lmap, L) + wl / sw;
+      out[1] = a + wa / sw;
+      out[2] = b + wb / sw;
     }
 
     /* The expensive fit, separated from makeTransferCtx so the app can cache
@@ -2327,9 +2482,11 @@
         return { mode: mode, field: splatField(fitTransport(sample, palette, rnd)) };
       }
       if (mode === 'recolor') {
-        var km = kmeansLab(sample, palette.length, rnd);
-        var assign = matchClusters(km, palette);
-        return { mode: mode, field: bakeRecolor(km, palette, assign), centroids: km.cent, assign: assign, k: km.k };
+        var list = mainColors(sample, palette.length, rnd);
+        var assign = matchClusters(list, palette);
+        var cent = new Float64Array(list.length * 3);
+        list.forEach(function (e, i) { cent.set(e.lab, i * 3); });
+        return { mode: mode, field: fitRecolor(list, palette, assign), centroids: cent, assign: assign, k: list.length };
       }
       return null;
     }
@@ -2392,7 +2549,7 @@
     function waveformLuma(data, w, h, cols, rows, stride) {
       var bins = new Uint32Array(cols * rows);
       var lab = [0, 0, 0];
-      var step = Math.max(1, stride | 0);
+      var step = evenStride(stride, w);
       var px = w * h;
       for (var p = 0; p < px; p += step) {
         var i = p * 4;
@@ -2492,12 +2649,12 @@
       HUE_MAX_RULES: HUE_MAX_RULES, DEFAULT_HUE_RULE: DEFAULT_HUE_RULE,
       HUE_REF_C: HUE_REF_C, HUE_REF_L: HUE_REF_L, HUE_SOFT_MIN: HUE_SOFT_MIN,
       hueDelta: hueDelta, compileHueTargets: compileHueTargets,
-      hueOfRgb: hueOfRgb, hueSwatch: hueSwatch,
+      ruleHues: ruleHues, pickRulePatch: pickRulePatch, hueOfRgb: hueOfRgb, hueSwatch: hueSwatch,
       compileParams: compileParams, applyPipeline: applyPipeline,
       buildLattice: buildLattice, applyLattice: applyLattice,
-      labSample: labSample, imageStats: imageStats, paletteStats: paletteStats,
+      evenStride: evenStride, labSample: labSample, imageStats: imageStats, paletteStats: paletteStats,
       paletteLabArray: paletteLabArray, makeTransferCtx: makeTransferCtx,
-      makeTransferField: makeTransferField, sampleField: sampleField,
+      makeTransferField: makeTransferField, sampleField: sampleField, sampleRecolor: sampleRecolor,
       FIELD_N: FIELD_N, FIELD_R: FIELD_R,
       parsePalette: parsePalette,
       histogramRgb: histogramRgb, waveformLuma: waveformLuma, vectorscopeAb: vectorscopeAb,
@@ -2539,7 +2696,7 @@
       global: 'Shifts the overall color statistics toward the palette. The gentlest mode.',
       cluster: 'Pulls each pixel toward its nearest palette colors.',
       transport: 'Moves the whole color distribution onto the palette with the least total motion. The relative amounts carry over.',
-      recolor: "Maps the image's own main colors onto the palette and bends the colors in between along with them."
+      recolor: "Moves each main color of the image onto one palette color. The colors in between follow. Set the strength to 100% to hit the palette."
     };
     const WAVE_COLS = 256, WAVE_ROWS = 128, VEC_SIZE = 192;
     const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -2569,7 +2726,14 @@
     const CH_COLORS = { l: null, r: '#d96262', g: '#55a05e', b: '#5f83d9' };
 
     const toBlobAsync = (cv, type, quality) =>
-      new Promise((res) => cv.toBlob(res, type, quality));
+      new Promise((res, rej) => cv.toBlob(
+        (b) => (b ? res(b) : rej(new Error('the browser could not encode an image of this size'))), type, quality));
+
+    /* Focus on a text field or a select: a letter typed there belongs to it. A
+       slider or a checkbox has no use for letters or a pasted image, and keeps
+       the focus long after it was moved. */
+    const isTyping = (el) => !!(el && el.closest &&
+      el.closest('textarea, select, input:not([type=range]):not([type=checkbox])'));
 
     /* Vectorscope bins colored by their own hue: computed once, theme-free. */
     let VEC_TINT = null;
@@ -2964,7 +3128,7 @@
        only quantity is an angle and there is no "no change" center to protect.
        The wedge the rule covers is drawn on the ring, so the width and softness
        sliders have a visible meaning. */
-    function HueRing({ hue, width, soft, onHue, size, ariaLabel }) {
+    function HueRing({ hue, width, soft, onHue, size, tick, ariaLabel }) {
       const ref = useRef(null);
       const SIZE = size || 88, R = (size || 88) / 2 - 7;
       useEffect(() => {
@@ -3014,7 +3178,7 @@
         ctx.lineWidth = 2;
         ctx.strokeStyle = '#fff';
         ctx.stroke();
-      }, [hue, width, soft, SIZE, R]);
+      }, [hue, width, soft, SIZE, R, tick]);
 
       const pick = (e) => {
         const cv = ref.current;
@@ -3107,6 +3271,8 @@
       const prevImgRef = useRef(null);
       const binsRef = useRef(null);
       const comparingRef = useRef(false);
+      const loadSeq = useRef(0);                      // counts loadBlob calls, the newest one wins
+      const rawSeq = useRef(0);                       // the same for loadRaw
 
       const compiled = useMemo(() => GC.compileParams(P), [P]);
       /* keyed on the lab sample, not on the image object: rescaling the preview
@@ -3163,6 +3329,8 @@
             if (!hc) { hc = halfCvRef.current = document.createElement('canvas'); }
             if (hc.width !== out.width || hc.height !== out.height) { hc.width = out.width; hc.height = out.height; }
             hc.getContext('2d').putImageData(out, 0, 0);
+            /* drawImage blends, so a transparent image would pile up on itself */
+            ctx.clearRect(0, 0, img.w, img.h);
             ctx.drawImage(hc, 0, 0, img.w, img.h);
           } else {
             ctx.putImageData(out, 0, 0);
@@ -3182,7 +3350,9 @@
          change. IDLE_MS after the last change the whole thing is rendered once,
          exactly, at full preview resolution, and the scopes catch up with it.
          A newly loaded or rescaled image skips the fast pass, otherwise it would
-         land on screen soft and only sharpen a moment later. */
+         land on screen soft and only sharpen a moment later. pal is listed on its
+         own because the scopes and the distance show it even while tctx is null
+         (strength 0, or all three components off). */
       useEffect(() => {
         if (!img) return;
         const fresh = prevImgRef.current !== img;
@@ -3192,11 +3362,11 @@
         if (!fastRef.current) return;
         const id = setTimeout(() => { fastRef.current = false; schedule(); }, IDLE_MS);
         return () => clearTimeout(id);
-      }, [img, compiled, tctx, schedule]);
+      }, [img, compiled, tctx, pal, schedule]);
 
       function updateScopes(out, pal) {
         const px = out.width * out.height;
-        const stride = Math.max(1, Math.ceil(px / SCOPE_MAX));
+        const stride = GC.evenStride(Math.ceil(px / SCOPE_MAX), out.width);
         const bins = {
           hist: GC.histogramRgb(out.data, stride),
           wave: GC.waveformLuma(out.data, out.width, out.height, WAVE_COLS, WAVE_ROWS, stride),
@@ -3352,21 +3522,44 @@
         }
         return { srcData, srcHalf };
       }
+      /* Resolves to true once the image is in. A newer call replaces an older
+         one that is still decoding, otherwise the slower file would win. */
       async function loadBlob(blob, name) {
+        const seq = ++loadSeq.current;
         setLoadErr(null);
         let bm;
         try { bm = await createImageBitmap(blob); }
-        catch (e) { setLoadErr('Could not decode that file.'); return; }
+        catch (e) { if (seq === loadSeq.current) setLoadErr('Could not decode that file.'); return false; }
+        if (seq !== loadSeq.current) { bm.close(); return false; }
         const full = document.createElement('canvas');
         full.width = bm.width; full.height = bm.height;
+        if (!canDraw(full)) {
+          setLoadErr('This image is too large for the browser: ' + bm.width + '×' + bm.height +
+            ' pixels. Scale it down first, then load it again.');
+          bm.close(); full.width = full.height = 0;
+          return false;
+        }
         full.getContext('2d').drawImage(bm, 0, 0);
         bm.close();
         const { w, h, scale } = previewSize(full.width, full.height);
         const { srcData, srcHalf } = derivePreview(full, w, h);
         const sampleLab = GC.labSample(srcData, DELTA_MAX);
         setDeltaNow(null);
+        setPicking(null); setPickErr(null);
         gradedRef.current = null;
         setImg({ name: name || 'image', full, srcData, srcHalf, sampleLab, w, h, fw: full.width, fh: full.height, scale });
+        return true;
+      }
+      /* Above its size limit a canvas takes every call and stays empty, without
+         an error. The limit differs between browsers, so one pixel is tried. */
+      function canDraw(cv) {
+        try {
+          const ctx = cv.getContext('2d');
+          ctx.fillRect(0, 0, 1, 1);
+          const ok = ctx.getImageData(0, 0, 1, 1).data[3] === 255;
+          ctx.clearRect(0, 0, 1, 1);
+          return ok;
+        } catch (e) { return false; }
       }
       /* image handed over by image-editor */
       useEffect(() => {
@@ -3411,12 +3604,13 @@
       }, [img]);
       useEffect(() => {
         const onPaste = (e) => {
-          if (e.target && e.target.closest && e.target.closest('input, textarea, select')) return;
+          if (isTyping(e.target) && e.target.tagName !== 'SELECT') return;
           const items = e.clipboardData && e.clipboardData.items;
           if (!items) return;
           for (const it of items) {
             if (it.type && it.type.startsWith('image/')) {
               e.preventDefault();
+              setTab('grade');
               loadBlob(it.getAsFile(), 'pasted image');
               return;
             }
@@ -3425,16 +3619,34 @@
         window.addEventListener('paste', onPaste);
         return () => window.removeEventListener('paste', onPaste);
       }, []);
-      const onDrop = (e) => {
-        e.preventDefault(); setOver(false);
-        const f = e.dataTransfer.files && e.dataTransfer.files[0];
-        if (!f) return;
+      /* One way in for every drop, on a drop zone or anywhere else on the page.
+         The other tab opens if the file belongs there. */
+      function openFile(f) {
         /* A raw dropped here is not a mistake worth punishing: createImageBitmap
            would simply fail on it and say nothing useful, so it goes to the tab
            that can actually read it. */
-        if (isRawFile(f)) { setTab('raw'); loadRaw(f); return; }
+        const picture = /^image\/(png|jpe?g|webp|gif|bmp|avif)$/.test(f.type);
+        if (isRawFile(f) || (tab === 'raw' && !picture)) { setTab('raw'); loadRaw(f); return; }
+        setTab('grade');
         loadBlob(f, f.name);
-      };
+      }
+      /* The drop zones exist only while a tab is empty. Without these listeners
+         a file dropped on a loaded picture would be opened by the browser
+         itself, in a new tab or in place of this page. */
+      useEffect(() => {
+        const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+        const over = (e) => { if (hasFiles(e)) e.preventDefault(); };
+        const drop = (e) => {
+          setOver(false); setRawOver(false);
+          if (!hasFiles(e)) return;
+          e.preventDefault();
+          const f = e.dataTransfer.files[0];
+          if (f) openFile(f);
+        };
+        window.addEventListener('dragover', over);
+        window.addEventListener('drop', drop);
+        return () => { window.removeEventListener('dragover', over); window.removeEventListener('drop', drop); };
+      });
 
       /* ---------- raw intake ---------- */
       /* Decoding is split into steps with a yield between them, for one reason:
@@ -3447,17 +3659,23 @@
       const yieldUI = () => new Promise((r) => setTimeout(r, 0));
 
       async function loadRaw(file) {
-        setRawErr(null); setClip(null);
+        const seq = ++rawSeq.current, stale = () => seq !== rawSeq.current;
+        setRawErr(null);
         setRawBusy({ label: 'Reading the file', pct: 5 });
         let bytes;
         try { bytes = new Uint8Array(await file.arrayBuffer()); }
-        catch (e) { setRawBusy(null); setRawErr('Could not read that file.'); return; }
+        catch (e) { if (!stale()) { setRawBusy(null); setRawErr('Could not read that file.'); } return; }
         await yieldUI();
+        if (stale()) return;
 
         let meta;
         try { meta = AC.parseARW(bytes); }
         catch (e) {
           setRawBusy(null);
+          if (e.incomplete) {
+            setRawErr('This file is damaged or incomplete. ' + e.message + ' Copy it from the camera again.');
+            return;
+          }
           /* The decoder refuses rather than guessing, so say what it found and
              what it needs. A decoder that silently produced nonsense for a file
              it does not understand would be worse than one that declines. */
@@ -3470,6 +3688,7 @@
 
         setRawBusy({ label: 'Decoding the sensor data', pct: 20 });
         await yieldUI();
+        if (stale()) return;
         let plane;
         try { plane = AC.decodeARW2(bytes, meta); }
         catch (e) { setRawBusy(null); setRawErr('Decoding failed: ' + e.message); return; }
@@ -3477,6 +3696,7 @@
 
         setRawBusy({ label: 'Building the preview', pct: 70 });
         await yieldUI();
+        if (stale()) return;
         /* step is chosen so the preview lands under the pixel cap; step 1 is
            already half resolution, because one output pixel covers one 2x2
            Bayer block. */
@@ -3486,6 +3706,7 @@
 
         setRawBusy({ label: 'Estimating white balance', pct: 88 });
         await yieldUI();
+        if (stale()) return;
         /* The estimate runs on the preview, not the full frame: it is a
            starting position for a control, and a twentieth of the pixels
            settles it to more precision than the control has anyway. The
@@ -3496,6 +3717,7 @@
         const shot = meta.asShot ? meta.asShot.mul : null;
         const oriented = meta.orientation >= 5;
         rawRef.current = { plane, prev, meta, step };
+        setWbPick(false);
         setWb(shot || est.mul); setWbAuto(est.mul); setWbShot(shot);
         setRaw({
           name: file.name || 'raw', meta, step,
@@ -3586,17 +3808,12 @@
           default: break;
         }
         if (sx < 0 || sy < 0 || sx >= prev.width || sy >= prev.height) return;
-        /* a 5x5 average, because a single photosite is noise */
-        let sr = 0, sg = 0, sb = 0, n = 0;
-        for (let dy = -2; dy <= 2; dy++) {
-          for (let dx = -2; dx <= 2; dx++) {
-            const x = sx + dx, y = sy + dy;
-            if (x < 0 || y < 0 || x >= prev.width || y >= prev.height) continue;
-            const i = (y * prev.width + x) * 3;
-            sr += prev.data[i]; sg += prev.data[i+1]; sb += prev.data[i+2]; n++;
-          }
+        const patch = AC.patchAt(prev, sx, sy);
+        if (patch && patch.clipped) {
+          setRawErr('That spot is overexposed, so its color is lost. Pick a darker gray or white.');
+          return;
         }
-        const mul = n ? AC.whiteBalanceFromPatch(sr / n, sg / n, sb / n) : null;
+        const mul = patch ? AC.whiteBalanceFromPatch(patch.rgb[0], patch.rgb[1], patch.rgb[2]) : null;
         if (!mul) { setRawErr('That spot is too dark to balance on. Pick something lighter.'); return; }
         setRawErr(null);
         setWb(mul);
@@ -3632,22 +3849,18 @@
         await yieldUI();
         /* loadBlob takes a decodable blob, so the canvas goes across as PNG:
            lossless, and the grading tab is 8 bit at its input either way. */
-        const blob = await toBlobAsync(cv, 'image/png');
         const base = String(raw.name).replace(/\.[^.]+$/, '');
+        let blob;
+        try { blob = await toBlobAsync(cv, 'image/png'); }
+        catch (e) { setRawBusy(null); setRawErr('The handover failed: ' + e.message + '.'); return; }
         await loadBlob(blob, base + '.png');
         setRawBusy(null);
         setTab('grade');
       }
 
-      /* Dropping a raw anywhere useful should work, so the grading tab's own
-         drop zone recognises an ARW and sends it here instead of failing to
-         decode it. */
+      /* Dropping a raw anywhere should work, so openFile recognises an ARW and
+         sends it here instead of failing to decode it. */
       function isRawFile(f) { return !!f && /\.(arw|sr2|srf)$/i.test(f.name || ''); }
-      const onRawDrop = (e) => {
-        e.preventDefault(); setRawOver(false);
-        const f = e.dataTransfer.files && e.dataTransfer.files[0];
-        if (f) loadRaw(f);
-      };
 
       /* ---------- compare ---------- */
       const compareDown = () => {
@@ -3665,23 +3878,29 @@
       useEffect(() => {
         const dn = (e) => {
           if (e.key !== 'c' && e.key !== 'C') return;
-          if (e.target && e.target.closest && e.target.closest('input, textarea, select')) return;
+          if (e.ctrlKey || e.metaKey || e.altKey || isTyping(e.target)) return;
           compareDown();
         };
         const up = (e) => { if (e.key === 'c' || e.key === 'C') compareUp(); };
         window.addEventListener('keydown', dn);
         window.addEventListener('keyup', up);
-        return () => { window.removeEventListener('keydown', dn); window.removeEventListener('keyup', up); };
+        /* the keyup goes elsewhere once the window has lost the focus */
+        window.addEventListener('blur', compareUp);
+        return () => {
+          window.removeEventListener('keydown', dn); window.removeEventListener('keyup', up);
+          window.removeEventListener('blur', compareUp);
+        };
       });
 
       /* ---------- parameter helpers ---------- */
       const edit = (mut) => { setPreset(null); setP((p) => { const q = GC.cloneParams(p); mut(q); return q; }); };
       const setKey = (k) => (v) => edit((q) => { q[k] = v; });
       const resetKey = (k) => () => edit((q) => { q[k] = GC.DEFAULT_PARAMS[k]; });
-      const applyPreset = (name) => { setPreset(name); setP(GC.presetParams(name)); };
+      const applyPreset = (name) => { setPicking(null); setPickErr(null); setPreset(name); setP(GC.presetParams(name)); };
 
       /* ---------- hue targets ---------- */
       const editRule = (i, patch) => edit((q) => {
+        if (!q.hueTargets[i]) return;
         q.hueTargets[i] = Object.assign({}, q.hueTargets[i], patch);
       });
       const addRule = () => edit((q) => {
@@ -3689,14 +3908,18 @@
         q.hueTargets = q.hueTargets.concat([Object.assign({}, GC.DEFAULT_HUE_RULE)]);
       });
       const removeRule = (i) => {
-        setPicking((s) => (s && s.rule === i ? null : s));
+        /* an armed pipette follows its rule, or is put away with it */
+        setPicking((s) => (!s || s.rule < i ? s : s.rule === i ? null : { rule: s.rule - 1, field: s.field }));
+        setPickErr(null);
         edit((q) => { q.hueTargets = q.hueTargets.filter((_, j) => j !== i); });
       };
 
       /* The eyedropper reads the ORIGINAL pixel, not the graded one: the rules
          run late in the pipeline, but a user pointing at the sky means "that
-         blue in my picture". Reading the graded canvas instead would make the
-         picked hue drift every time an earlier slider moves.
+         blue in my picture". The rules see that blue after everything before
+         them has moved it, so pickRulePatch sends the pixel through the same
+         steps and stores the hue it has there. That is right at the moment of
+         picking; the note under the rules says that later changes shift it.
 
          The canvas is object-fit: contain inside a max-height box, so on a tall
          image the element is wider than the picture and a naive
@@ -3720,15 +3943,16 @@
             sr += d[o]; sg += d[o + 1]; sb += d[o + 2]; n++;
           }
         }
-        const info = GC.hueOfRgb(sr / n / 255, sg / n / 255, sb / n / 255);
         const { rule, field } = picking;
         setPicking(null);
-        if (info.chroma < 0.012) {
-          setPickErr('That spot is too close to gray to read a hue from. Pick a more colorful spot.');
+        if (!P.hueTargets[rule]) return;
+        const patch = GC.pickRulePatch(sr / n / 255, sg / n / 255, sb / n / 255, compiled, field, P.hueTargets[rule]);
+        if (!patch) {
+          setPickErr('That spot is too close to gray to read a hue from, in the picture or after the grade. Pick a more colorful spot.');
           return;
         }
         setPickErr(null);
-        editRule(rule, field === 'src' ? { src: info.hue } : { dst: info.hue });
+        editRule(rule, patch);
       }
 
       /* ---------- palette ---------- */
@@ -3779,7 +4003,8 @@
         if (!img || exporting) return;
         setExporting('img');
         try {
-          const cv = await renderFull();
+          let cv = await renderFull();
+          if (expFmt === 'jpg') cv = onWhite(cv);
           const type = expFmt === 'png' ? 'image/png' : 'image/jpeg';
           const blob = await toBlobAsync(cv, type, expFmt === 'png' ? undefined : quality);
           const a = document.createElement('a');
@@ -3787,7 +4012,17 @@
           a.download = baseName() + '-graded.' + (expFmt === 'png' ? 'png' : 'jpg');
           a.click();
           setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+        } catch (e) {
+          setLoadErr('Export failed: ' + (e.message || e) + '.');
         } finally { setExporting(null); }
+      }
+      /* JPEG has no transparency, and the encoder would fill it with black. */
+      function onWhite(cv) {
+        const ctx = cv.getContext('2d');
+        ctx.globalCompositeOperation = 'destination-over';
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, cv.width, cv.height);
+        return cv;
       }
       async function copyImage() {
         if (!img || exporting) return;
@@ -3817,6 +4052,9 @@
           const cv = await renderFull();
           const blob = await toBlobAsync(cv, 'image/png');
           try { await window.AlberHandoff.put('image', blob, baseName() + '-graded.png'); } catch (e2) { /* ignore */ }
+        } catch (e3) {
+          setLoadErr('Export failed: ' + (e3.message || e3) + '.');
+          return;
         } finally {
           setExporting(null);
         }
@@ -3949,8 +4187,7 @@
             ${!raw && html`<div className=${'cg-drop' + (rawOver ? ' over' : '')}
               onClick=${() => rawFileRef.current.click()}
               onDragOver=${(e) => { e.preventDefault(); setRawOver(true); }}
-              onDragLeave=${() => setRawOver(false)}
-              onDrop=${onRawDrop}>
+              onDragLeave=${() => setRawOver(false)}>
               <strong>Drop a Sony .ARW here<//>
               <span>or click to browse<//>
               <span className="cg-drop-hint">Built for the <strong>Sony Alpha 5100<//> and the bodies with the same
@@ -3996,13 +4233,16 @@
                 <p><b>White balance.<//> On load, the tab uses the camera's own white balance from
                   the file. "Estimate" takes it from the image instead, assuming the brightest
                   near-neutral areas were neutral. "Pick a neutral" lets you click a gray spot in
-                  the picture.</p>
+                  the picture. The spot must not be overexposed.</p>
                 <p><b>Curve.<//> "Neutral" applies the plain sRGB curve and cuts everything above
                   white. It looks flat on purpose: the grading tab then has the full range to work
                   with. "Film" adds mild contrast around middle gray and rolls the highlights off.
-                  The clipping readout above the picture shows what the current settings discard.</p>
+                  The clipping readout below the picture shows what the current settings discard.</p>
                 <p><b>What you gain.<//> Shadows and highlights, not midtones. The grading tab works
                   in 8 bits, so set the exposure here, before the handover.</p>
+                <p><b>Blown highlights.<//> Where the sensor was full, the true color is lost. The
+                  tab turns such areas white or neutral gray. A clearly colored light keeps its
+                  color.</p>
                 <p><b>Limits.<//> The decoder reads compressed ARW 2.3 only and declines other
                   files. It uses one color matrix, the one dcraw gives the A3000, A5000, A5100,
                   A6000 and QX1. Other bodies in that format decode with slightly wrong colors.
@@ -4133,8 +4373,7 @@
             ${!img && html`<div className=${'cg-drop' + (over ? ' over' : '')}
               onClick=${() => fileRef.current.click()}
               onDragOver=${(e) => { e.preventDefault(); setOver(true); }}
-              onDragLeave=${() => setOver(false)}
-              onDrop=${onDrop}>
+              onDragLeave=${() => setOver(false)}>
               <strong>Drop an image here<//>
               <span>or click to browse, or paste with Ctrl+V<//>
               <span className="cg-drop-hint">PNG, JPEG or WebP. A Sony .ARW goes to the RAW Intake tab. The picture never leaves your machine.<//>
@@ -4182,9 +4421,11 @@
                   quarter weight so the tonal structure survives. "Transport" moves the whole color
                   distribution onto the palette with the least total motion (sliced optimal
                   transport), so the relative amounts carry over. "Recolor" finds the image's own
-                  main colors, assigns each to one palette color and bends the colors in between
-                  smoothly, with lightness kept in order (after Chang et al. 2015). A whole region
-                  moves onto one palette color. "Strength" blends any mode with the original.
+                  main colors and assigns each to one palette color, the closest overall (after
+                  Chang et al. 2015). At 100% strength each main color lands on its palette color.
+                  The colors in between follow smoothly. The order from dark to light is kept
+                  where the assignment allows it. An image with few colors leaves some palette
+                  colors unused. "Strength" blends any mode with the original.
                   "Respect palette shares" off: every palette color counts the same, however much
                   of it the palette holds.</p>
                 <p><b>Distance.<//> Mean OKLab distance (×100) from a pixel sample to the nearest
@@ -4301,7 +4542,7 @@
                   <div className="cg-hrule-pair">
                     <div className="cg-hrule-side">
                       <div className="cg-hrule-lab">From</div>
-                      <${HueRing} hue=${r.src} width=${r.width} soft=${r.soft}
+                      <${HueRing} hue=${r.src} width=${r.width} soft=${r.soft} tick=${tick}
                         ariaLabel=${'Source hue of rule ' + (i + 1)}
                         onHue=${(h) => editRule(i, { src: h })}/>
                       <div className="cg-hrule-swatch" style=${{ background: sw(r.src) }}></div>
@@ -4315,7 +4556,7 @@
                     <div className="cg-hrule-arrow" aria-hidden="true">→</div>
                     <div className="cg-hrule-side">
                       <div className="cg-hrule-lab">To</div>
-                      <${HueRing} hue=${r.dst}
+                      <${HueRing} hue=${r.dst} tick=${tick}
                         ariaLabel=${'Target hue of rule ' + (i + 1)}
                         onHue=${(h) => editRule(i, { dst: h })}/>
                       <div className="cg-hrule-swatch" style=${{ background: sw(r.dst) }}></div>
@@ -4365,10 +4606,13 @@
                   ${ToolIcons.el('plus')} Add a rule
                 </button>
                 ${P.hueTargets.length > 0 && html`<button className="tool-linkbtn"
-                  onClick=${() => edit((q) => { q.hueTargets = []; })}>Remove all<//>`}
+                  onClick=${() => { setPicking(null); setPickErr(null); edit((q) => { q.hueTargets = []; }); }}>Remove all<//>`}
               </div>
               ${P.hueTargets.length === 0 && html`<p className="cg-note">No rules yet. Press "Add a rule",
                 then use the pipette to point at the color you want to change.</p>`}
+              ${P.hueTargets.length > 0 && html`<p className="cg-note">The pipette reads a color as the sections above
+                have graded it. Changing those sections later can shift the color away from its
+                rule. Then pick it again.</p>`}
               <p className="cg-note">A thin seam can appear where the changed color meets a very
                 different one: the pixels in between are real mixtures of both. Widening "Softness"
                 spreads the seam out. Selecting by color alone cannot remove it entirely.</p>
@@ -4459,6 +4703,7 @@
               <//>
               ${expFmt === 'jpg' && html`<${Slider} label="Quality" value=${quality} min="0.5" max="1" step="0.01"
                 fmt=${fmtNum(2)} onChange=${setQuality} onReset=${() => setQuality(0.9)}/>`}
+              ${expFmt === 'jpg' && html`<p className="cg-note">JPEG has no transparency. Transparent areas become white.</p>`}
               <div className="cg-actions">
                 <button className="tool-btn" disabled=${!img || !!exporting} onClick=${downloadImage}>
                   ${exporting === 'img' ? 'Rendering…' : 'Download image'}<//>
