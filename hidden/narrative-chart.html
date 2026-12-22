@@ -116,7 +116,7 @@
      The e-book readers, lifted out of miscellaneous/tools/ebook-converter.html
      (its <script id="ebookcore"> block) by notes/dev/extract-reader.mjs, which
      keeps whatever the reader entry points reach and drops every writer.
-     Kept 146 declarations.
+     Kept 163 declarations.
 
      To re-sync after the converter changes: run the script again and commit
      the diff. Never patch this block in place, or the next run silently
@@ -201,8 +201,8 @@
     // text file and can therefore contain anything at all. Reported rather than
     // done quietly, because a file losing characters is worth a line in the log
     // even when the characters were unprintable.
-    function decodeTextClean(bytes, log, what) {
-      const dec = decodeText(bytes);
+    function decodeTextClean(bytes, log, what, decode) {
+      const dec = (decode || decodeText)(bytes);
       const dropped = countXmlIllegal(dec.text);
       const text = stripXmlIllegal(dec.text);
       if (dropped && log) {
@@ -254,6 +254,23 @@
       return decodeText(bytes).text;
     }
 
+    // A loose HTML file names its encoding too, but here the declaration gets
+    // the second word, not the first: a page saved again by an editor is UTF-8
+    // with a stale "iso-8859-1" still in its head, and text in a legacy
+    // encoding practically never happens to be valid UTF-8. Only the 7-bit
+    // encodings (ISO-2022-JP, HZ) look like plain ASCII and have to be
+    // believed. A declared UTF-16 that could be read as ASCII is wrong.
+    function decodeHtmlFile(bytes) {
+      const guess = decodeText(bytes);
+      const label = declaredEncoding(bytes);
+      const sevenBit = /^(?:iso-2022-|hz)/.test(label);
+      if (!label || /^utf-?(?:8|16)/.test(label)) return guess;
+      if (guess.encoding !== 'windows-1252' && !(sevenBit && guess.encoding === 'utf-8')) return guess;
+      try {
+        return { text: new TextDecoder(label, { fatal: true }).decode(bytes), encoding: label };
+      } catch (e) { return guess; }
+    }
+
     // A byte-per-character string, so that string indices equal byte offsets.
     // TextDecoder cannot do this: in the Encoding Standard both "latin1" and
     // "iso-8859-1" are aliases for windows-1252, which remaps 0x80..0x9F to
@@ -273,12 +290,19 @@
       return out;
     }
 
+    // The magic has to be long enough that prose cannot carry it: "BM" alone
+    // also opens "BMX Stories", and a MOBI file begins with its title. So a BMP
+    // needs its zeroed reserved field and a known header size as well, and GIF
+    // and WEBP are asked for their full signatures.
+    const BMP_HEADER_SIZES = { 12: 1, 40: 1, 52: 1, 56: 1, 64: 1, 108: 1, 124: 1 };
+
     function sniffImageMime(b) {
       if (b.length > 3 && b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF) return 'image/jpeg';
       if (b.length > 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) return 'image/png';
-      if (b.length > 6 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return 'image/gif';
-      if (b.length > 2 && b[0] === 0x42 && b[1] === 0x4D) return 'image/bmp';
-      if (b.length > 12 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return 'image/webp';
+      if (b.length > 6 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) return 'image/gif';
+      if (b.length > 26 && b[0] === 0x42 && b[1] === 0x4D && !(b[6] | b[7] | b[8] | b[9])
+        && BMP_HEADER_SIZES[b[14]] && !(b[15] | b[16] | b[17])) return 'image/bmp';
+      if (b.length > 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return 'image/webp';
       return null;
     }
 
@@ -325,21 +349,29 @@
     // Push bytes through a (De)CompressionStream. The write side must not be
     // awaited before the read loop starts, or backpressure deadlocks on inputs
     // bigger than the internal queue.
-    async function pumpStream(stream, bytes) {
+    // With a limit, null comes back as soon as the output grows past it.
+    async function pumpStream(stream, bytes, limit) {
       const writer = stream.writable.getWriter();
       const written = (async () => { await writer.write(bytes); await writer.close(); })();
       const reader = stream.readable.getReader();
       const chunks = [];
+      let n = 0;
       for (;;) {
         const r = await reader.read();
         if (r.done) break;
         chunks.push(r.value);
+        n += r.value.length;
+        if (limit !== undefined && n > limit) {
+          written.catch(function () {}); // the cancelled write rejects, as intended
+          reader.cancel().catch(function () {});
+          return null;
+        }
       }
       await written;
       return concatBytes(chunks);
     }
 
-    function inflateRaw(bytes) { return pumpStream(new DecompressionStream('deflate-raw'), bytes); }
+    function inflateRaw(bytes, limit) { return pumpStream(new DecompressionStream('deflate-raw'), bytes, limit); }
 
     // ══ ZIP ══════════════════════════════════════════════════════════════════
 
@@ -353,8 +385,22 @@
 
     const SIG_LOCAL = 0x04034b50;
 
-    // Read a ZIP into { path -> Uint8Array }.
-    async function zipRead(bytes) {
+    // A zip bomb unpacks a few kilobytes into gigabytes and takes the tab with
+    // it. Text in a book deflates to a fifth at best and pictures hardly at
+    // all, so no real book comes near 20 times its own size. Small archives get
+    // half a gigabyte regardless.
+    const ZIP_MIN_BUDGET = 512 * 1024 * 1024;
+
+    const ZIP_MAX_RATIO = 20;
+
+    // Read a ZIP into { path -> Uint8Array }. maxTotal is there for the tests.
+    async function zipRead(bytes, maxTotal) {
+      const budget = maxTotal || Math.max(ZIP_MIN_BUDGET, bytes.length * ZIP_MAX_RATIO);
+      let unpacked = 0;
+      const tooBig = function () {
+        return new Error('This archive unpacks to more than ' + Math.round(budget / 1048576)
+          + ' MB, which no real book does. It was not opened.');
+      };
       const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       let eocd = -1;
       const scanFrom = Math.max(0, bytes.length - 65557 - 22);
@@ -429,9 +475,11 @@
         const raw = bytes.subarray(dataOff, dataOff + compSize);
 
         let data;
-        if (method === 0) data = raw.slice();
-        else if (method === 8) data = await inflateRaw(raw);
+        if (method === 0) data = unpacked + raw.length > budget ? null : raw.slice();
+        else if (method === 8) data = await inflateRaw(raw, budget - unpacked);
         else throw new Error('Unsupported ZIP compression method ' + method + ' in ' + name);
+        if (!data) throw tooBig();
+        unpacked += data.length;
 
         // The directory carries a length and a checksum, and until now neither
         // was looked at. A flipped byte in a deflate stream stays inflatable and
@@ -618,7 +666,10 @@
     }
 
     function escapeAttr(s) {
-      return stripXmlIllegal(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+      // ">" is legal in an attribute, but several cleanup patterns further down
+      // look for the end of a tag, and alt="File > Open" ended it early.
+      return stripXmlIllegal(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
     }
 
     // Serialize back to well-formed XML. Entities were decoded during parsing and
@@ -687,6 +738,26 @@
       return s;
     }
 
+    // What the root element of a chapter says about it and the body does not:
+    // the namespaces it declares and the writing direction.
+    function rootInfo(doc) {
+      const ns = {};
+      let dir = '';
+      const tags = doc.match(new RegExp('<(?:html|body)\\b' + TAG_BODY + '>', 'gi')) || [];
+      for (const tag of tags.slice(0, 2)) {
+        const re = /\sxmlns:([\w.-]+)\s*=\s*(?:"([^"]+)"|'([^']+)')/g;
+        let m;
+        while ((m = re.exec(tag))) ns[m[1]] = decodeEntities(m[2] || m[3]);
+        dir = dirValue(parseAttrs(tag).dir) || dir;
+      }
+      return { ns: ns, dir: dir };
+    }
+
+    function dirValue(v) {
+      const d = String(v || '').trim().toLowerCase();
+      return d === 'rtl' || d === 'ltr' ? d : '';
+    }
+
     // ══ path helpers ═════════════════════════════════════════════════════════
 
     function dirOf(path) {
@@ -744,10 +815,15 @@
     //
     //   Book = {
     //     meta:      { title, author, language, publisher, date, identifier, coverRes },
-    //     sections:  [ { id, title, html, css: [resName] } ],   // in reading order
+    //     sections:  [ { id, title, html, css: [resName], ns, dir } ],   // in reading order
     //     resources: Map<resName, { mime, bytes }>,             // flat, no directories
     //     toc:       [ { title, href, level } ]                 // href = "text/<id>.xhtml#frag"
     //   }
+    //
+    // ns (prefix -> URI) and dir ("rtl", "ltr") are optional and carry what the
+    // source's <html> said. meta.authors lists several authors one by one and
+    // counts only while joinAuthors gives meta.author, which is what gets
+    // edited; meta.pageDirection is the page turning direction of the spine.
     //
     // Every reader produces this, every writer consumes it. Section markup refers
     // to resources as "../res/<resName>" and to other sections as "<id>.xhtml",
@@ -760,6 +836,16 @@
         resources: new Map(),
         toc: [],
       };
+    }
+
+    // Several authors as one editable string, and back to the list if the
+    // string is still the one that was built from it.
+    function joinAuthors(names) { return names.join(' & '); }
+
+    function setAuthors(meta, names) {
+      const uniq = names.filter(function (n, i) { return n && names.indexOf(n) === i; });
+      meta.author = joinAuthors(uniq);
+      if (uniq.length > 1) meta.authors = uniq;
     }
 
     // Allocate a unique flat resource name.
@@ -880,6 +966,25 @@
       return out;
     }
 
+    // Every creator that is an author. The role is an attribute in EPUB 2 and a
+    // <meta refines> in EPUB 3; an illustrator or translator is no author, but
+    // when nobody claims to be one, the first name still has to serve.
+    function epubAuthors(metaNode) {
+      const roleOf = {};
+      // To the HTML-minded scanner <meta> is an empty tag, so the content of an
+      // EPUB 3 one is the text behind it.
+      metaNode.children.forEach(function (m, i) {
+        const value = metaNode.children[i + 1];
+        if (!isElement(m) || m.attrs.property !== 'role' || !m.attrs.refines) return;
+        if (value && !isElement(value)) roleOf[m.attrs.refines.replace(/^#/, '')] = value.value.trim();
+      });
+      const all = findAll(metaNode, 'creator').map(function (e) {
+        return { name: textOf(e), role: e.attrs['opf:role'] || e.attrs.role || roleOf[e.attrs.id] || '' };
+      }).filter(function (c) { return c.name; });
+      const authors = all.filter(function (c) { return !c.role || /^aut$/i.test(c.role); });
+      return (authors.length ? authors : all.slice(0, 1)).map(function (c) { return c.name; });
+    }
+
     async function readEpub(bytes, log) {
       const files = await zipRead(bytes);
 
@@ -911,7 +1016,7 @@
       if (metaNode) {
         const first = function (n) { const e = findOne(metaNode, n); return e ? textOf(e) : ''; };
         book.meta.title = first('title');
-        book.meta.author = first('creator');
+        setAuthors(book.meta, epubAuthors(metaNode));
         book.meta.language = first('language') || 'en';
         book.meta.publisher = first('publisher');
         book.meta.date = first('date');
@@ -948,6 +1053,8 @@
       }
 
       const spineNode = findOne(opf, 'spine');
+      const turning = spineNode && dirValue(spineNode.attrs['page-progression-direction']);
+      if (turning) book.meta.pageDirection = turning;
       const spineIds = [];
       for (const ref of (spineNode ? kids(spineNode, 'itemref') : [])) {
         if (ref.attrs.idref && manifest[ref.attrs.idref]) spineIds.push(ref.attrs.idref);
@@ -1035,12 +1142,16 @@
 
         const html = rewriteLinks(bodyInner(doc), secDir, pathMap);
         const titleTag = /<title[^>]*>([\s\S]*?)<\/title\s*>/i.exec(doc);
-        book.sections.push({
+        const head = rootInfo(doc);
+        const sec = {
           id: secIdByPath[it.path],
           title: (titleTag ? decodeEntities(titleTag[1]).trim() : '') || titleFromHtml(html),
           html: html,
           css: css,
-        });
+          ns: head.ns,
+        };
+        if (head.dir) sec.dir = head.dir;
+        book.sections.push(sec);
       }
 
       book.toc = readEpubToc(files, opf, manifest, opfDir, secIdByPath);
@@ -1157,7 +1268,7 @@
       let s = html;
       s = s.replace(/<(script|style)[\s\S]*?<\/\1\s*>/gi, '');
       s = s.replace(/<!--[\s\S]*?-->/g, '');
-      s = s.replace(/<br\s*\/?>/gi, '\n');
+      s = s.replace(new RegExp('<br\\b' + TAG_BODY + '>', 'gi'), '\n');
       s = s.replace(/<\/(?:h[1-6]|p|div|li|blockquote|tr|pre|section|article)\s*>/gi, '\n\n');
       s = s.replace(new RegExp('<(?:' + BLOCK_TAGS + ')\\b' + TAG_BODY + '>', 'gi'), '\n');
       s = s.replace(TAG_RE_G, '');
@@ -1260,15 +1371,72 @@
       return out.join('');
     }
 
-    function hasContent(html) {
-      return /<img\b/i.test(html) || html.replace(/<[^>]+>/g, '').replace(/\s+/g, '').length > 0;
-    }
-
-    function pushSection(book, title, html) {
+    function pushSection(book, title, html, dir) {
       const id = 'sec-' + String(book.sections.length + 1).padStart(4, '0');
       const t = (title || '').trim() || ('Section ' + (book.sections.length + 1));
-      book.sections.push({ id: id, title: t, html: html, css: [] });
+      const sec = { id: id, title: t, html: html, css: [] };
+      if (dir) sec.dir = dir;
+      book.sections.push(sec);
       book.toc.push({ title: t, href: 'text/' + id + '.xhtml', level: 0 });
+    }
+
+    // <a name="n1"> is how anchors were written before ids. Every writer looks
+    // for ids only, so the name becomes one. alias, if given, collects names
+    // that differ from an id the same tag already has.
+    function anchorNamesToIds(root, alias) {
+      for (const a of findAll(root, 'a')) {
+        const name = a.attrs.name;
+        if (!name) continue;
+        if (!a.attrs.id) a.attrs.id = name;
+        else if (alias && a.attrs.id !== name && !(name in alias)) alias[name] = a.attrs.id;
+        delete a.attrs.name;
+      }
+    }
+
+    // While one file is cut into chapters, this keeps track of where every id
+    // ends up, so that "#note-1" can follow its target into another section.
+    // Parts are { title, nodes, dir, begins } with begins listing ids that
+    // mean the start of that section: those of the wrapper that was peeled off
+    // and of empty anchors that stood right in front of the heading.
+    function linkParts(parts, alias) {
+      const secId = function (i) { return 'sec-' + String(i + 1).padStart(4, '0'); };
+      const home = new Map();
+      const own = parts.map(function (p, i) {
+        const ids = new Set();
+        for (const id of p.begins) if (!home.has(id)) home.set(id, { part: i, frag: '' });
+        walkElements({ children: p.nodes }, function (el) {
+          if (!el.attrs.id) return;
+          ids.add(el.attrs.id);
+          if (!home.has(el.attrs.id)) home.set(el.attrs.id, { part: i, frag: el.attrs.id });
+        });
+        return ids;
+      });
+      parts.forEach(function (p, i) {
+        walkElements({ children: p.nodes }, function (el) {
+          const href = el.attrs.href;
+          if (localName(el.name) !== 'a' || !href || href.length < 2 || href.charAt(0) !== '#') return;
+          for (const f of [href.slice(1), decodeHref(href.slice(1))]) {
+            const id = f in alias ? alias[f] : f;
+            const t = own[i].has(id) ? { part: i, frag: id } : home.get(id);
+            if (!t) continue;
+            el.attrs.href = (t.part === i && t.frag ? '' : secId(t.part) + '.xhtml') + (t.frag ? '#' + t.frag : '');
+            return;
+          }
+        });
+      });
+    }
+
+    function idsIn(nodes) {
+      const out = [];
+      walkElements({ children: nodes }, function (el) { if (el.attrs.id) out.push(el.attrs.id); });
+      return out;
+    }
+
+    function nodesHaveContent(nodes) {
+      return nodes.some(function (n) {
+        if (!isElement(n)) return /\S/.test(n.value);
+        return localName(n.name) === 'img' || nodesHaveContent(n.children);
+      });
     }
 
     // data: URIs are the only images a lone text file can carry with it, so pull
@@ -1314,7 +1482,23 @@
 
     // Turn a flat stream of block nodes into chapters. Shared by both readers so
     // Markdown and HTML split identically.
-    function buildSections(children, book, log) {
+    function buildSections(children, book, log, dir) {
+      const alias = {};
+      anchorNamesToIds({ children: children }, alias);
+      const parts = [];
+      // Ids of whatever gets dropped on the way: they mean the next section.
+      let pending = [];
+      const addPart = function (title, nodes, partDir) {
+        if (!nodesHaveContent(nodes)) { pending = pending.concat(idsIn(nodes)); return; }
+        parts.push({ title: title, nodes: nodes, dir: partDir || dir || '', begins: pending });
+        pending = [];
+      };
+      const finish = function () {
+        if (parts.length) parts[parts.length - 1].begins = parts[parts.length - 1].begins.concat(pending);
+        linkParts(parts, alias);
+        for (const p of parts) pushSection(book, p.title, serializeNodes(p.nodes), p.dir);
+      };
+
       // Peel off page furniture: a leading <header> gives up its title/author,
       // a generated table of contents is dropped.
       const content = [];
@@ -1329,6 +1513,7 @@
               const at = p ? textOf(p) : '';
               if (at && at.length <= 120) book.meta.author = at.replace(/^by\s+/i, '');
             }
+            pending = pending.concat(idsIn([c]));
             continue;
           }
           if (ln === 'nav' && /\bec-toc\b/.test(elClass(c))) continue;
@@ -1341,13 +1526,14 @@
         return isElement(c) && SECTION_WRAP[localName(c.name)];
       });
       if (wrappers.length >= 2) {
+        const lead = pending;
         for (const w of wrappers) {
-          const html = serializeNodes(w.children);
-          if (!hasContent(html)) continue;
           const h = firstHeadingNode(w);
-          pushSection(book, h ? textOf(h) : '', html);
+          if (w.attrs.id) pending.push(w.attrs.id);
+          addPart(h ? textOf(h) : '', w.children, dirValue(w.attrs.dir));
         }
-        if (book.sections.length) return;
+        if (parts.length) { finish(); return; }
+        pending = lead;
       }
 
       // Otherwise split the flat block stream on its shallowest heading level.
@@ -1357,6 +1543,8 @@
         const strayText = items.some(function (c) { return !isElement(c) && c.value.trim(); });
         if (els.length === 1 && !strayText && CONTAINER_UNWRAP[localName(els[0].name)]) {
           items = els[0].children;
+          if (els[0].attrs.id) pending.push(els[0].attrs.id);
+          dir = dirValue(els[0].attrs.dir) || dir;
         } else break;
       }
 
@@ -1367,6 +1555,7 @@
       if (cutLv && h1s.length === 1 && headings[0] === h1s[0]) {
         if (!book.meta.title) book.meta.title = clipText(textOf(h1s[0]), 200);
         items = items.filter(function (c) { return c !== h1s[0]; });
+        pending = pending.concat(idsIn([h1s[0]]));
         const firstEl = items.find(isElement);
         if (firstEl && localName(firstEl.name) === 'p') {
           const t = textOf(firstEl);
@@ -1383,22 +1572,38 @@
       let cur = null;
       for (const c of items) {
         if (cutLv && headingLevel(c) === cutLv) {
-          cur = { title: textOf(c), nodes: [c] };
+          // <a name="ch2"></a><h2>: the anchor belongs to the heading behind it.
+          let k = cur ? cur.nodes.length : 0;
+          while (k > 0 && isLooseAnchor(cur.nodes[k - 1])) k--;
+          const moved = cur ? idsIn(cur.nodes.slice(k)) : [];
+          if (moved.length) cur.nodes.length = k;
+          cur = { title: textOf(c), nodes: [c], begins: moved };
           groups.push(cur);
         } else {
-          if (!cur) { cur = { title: '', nodes: [] }; groups.push(cur); }
+          if (!cur) { cur = { title: '', nodes: [], begins: [] }; groups.push(cur); }
           cur.nodes.push(c);
         }
       }
       for (const g of groups) {
-        const html = serializeNodes(g.nodes);
-        if (!hasContent(html)) continue;
-        pushSection(book, g.title, html);
+        pending = pending.concat(g.begins);
+        addPart(g.title, g.nodes, '');
       }
+      finish();
+    }
+
+    // Nothing to see here, but possibly something to link to.
+    function isLooseAnchor(n) {
+      if (!isElement(n)) return !/\S/.test(n.value);
+      if (nodesHaveContent([n])) return false;
+      let bare = true;
+      const look = function (el) { if (/^(?:br|hr|table|svg)$/.test(localName(el.name))) bare = false; };
+      look(n);
+      walkElements(n, look);
+      return bare;
     }
 
     function readHtml(bytes, log) {
-      const dec = decodeTextClean(bytes, log, 'HTML file');
+      const dec = decodeTextClean(bytes, log, 'HTML file', decodeHtmlFile);
       const book = emptyBook();
       const tree = parseXML(dec.text);
 
@@ -1420,7 +1625,8 @@
       const body = findOne(tree, 'body');
       const container = body || tree;
       extractDataUris(container, book, log);
-      buildSections(container.children, book, log);
+      buildSections(container.children, book, log, dirValue(body && body.attrs.dir)
+        || dirValue(htmlNode && htmlNode.attrs.dir));
 
       if (!book.sections.length) throw new Error('The HTML file has no readable content.');
       log.info('HTML: ' + dec.encoding + ', ' + book.sections.length + ' sections'
@@ -1445,9 +1651,11 @@
     }
 
     // A leading YAML block (the Pandoc bundle writes one) carries the metadata.
+    // "---" is a scene break as well, so the line right behind it has to look
+    // like YAML before anything up to the next "---" is taken off the book.
     function stripFrontMatter(text, book) {
-      const m = /^---\n([\s\S]*?)\n---[ \t]*\n?/.exec(text);
-      if (!m) return text;
+      const m = /^---[ \t]*\n((?:#.*|[\w.-]+[ \t]*:(?:[ \t].*)?)\n[\s\S]*?)(?<=\n)---[ \t]*(?:\n|$)/.exec(text);
+      if (!m || !/^[\w.-]+[ \t]*:/m.test(m[1])) return text;
       for (const ln of m[1].split('\n')) {
         const kv = /^([A-Za-z_.-]+)\s*:\s*(.*)$/.exec(ln);
         if (!kv) continue;
@@ -1478,7 +1686,9 @@
     function mdStripMarkers(s) { return s.replace(/[\\`*_~]/g, ''); }
 
     function markdownToHtml(src) {
-      const lines = src.replace(/\t/g, '    ').split('\n');
+      // U+2028 and U+2029 are line breaks "." does not match, so a line holding
+      // one slipped past the heading pattern and was never consumed at all.
+      const lines = src.replace(/\t/g, '    ').split(/\r\n?|[\n\u2028\u2029]/);
       const out = [];
       let i = 0;
       const blank = function (s) { return !s || !s.trim(); };
@@ -1501,7 +1711,8 @@
           continue;
         }
 
-        const atx = /^\s{0,3}(#{1,6})(\s.*?|)\s*#*\s*$/.exec(line);
+        // Closing hashes need a space in front, or "Learning C#" loses its name.
+        const atx = /^\s{0,3}(#{1,6})(|\s.*?)(?:\s+#+)?\s*$/.exec(line);
         if (atx) {
           const level = atx[1].length;
           out.push('<h' + level + '>' + inlineMd(atx[2].trim()) + '</h' + level + '>');
@@ -1553,6 +1764,8 @@
           && !MD_BLOCK_HTML.test(lines[i])) {
           buf.push(lines[i]); i++;
         }
+        // Whatever line gets here has to be used up, or the loop never ends.
+        if (!buf.length) buf.push(lines[i++]);
         out.push('<p>' + inlineMd(buf.join('\n').trim()) + '</p>');
       }
       return out.join('\n');
@@ -1622,6 +1835,7 @@
       let out = '';
       let i = 0;
       const n = src.length;
+      const ends = new Map(); // emphasisEnd's memory for this text
       while (i < n) {
         const c = src[i];
         if (c === '\u0001') { out += '<br/>'; i++; continue; }
@@ -1657,20 +1871,20 @@
           if (link) { out += link.html; i = link.end; continue; }
         }
         if (c === '*') {
-          const em = parseEmphasisAt(src, i);
+          const em = parseEmphasisAt(src, i, ends);
           if (em) { out += em.html; i = em.end; continue; }
           out += '*'; i++; continue;
         }
         if (c === '_') {
           const prev = i > 0 ? src[i - 1] : ' ';
           if (!/[A-Za-z0-9]/.test(prev)) {
-            const em = parseEmphasisAt(src, i);
+            const em = parseEmphasisAt(src, i, ends);
             if (em) { out += em.html; i = em.end; continue; }
           }
           out += '_'; i++; continue;
         }
         if (c === '~' && src[i + 1] === '~') {
-          const del = parseEmphasisAt(src, i);
+          const del = parseEmphasisAt(src, i, ends);
           if (del) { out += del.html; i = del.end; continue; }
         }
         out += escChar(c); i++;
@@ -1680,31 +1894,68 @@
 
     // Shared by *, _, ** and ~~: find the matching closing run, emphasise the
     // inside recursively. Openers need non-space after, closers non-space before.
-    function parseEmphasisAt(src, i) {
+    function parseEmphasisAt(src, i, ends) {
       const c = src[i];
-      const dbl = src[i + 1] === c;
-      const marker = dbl ? c + c : c;
-      const start = i + marker.length;
-      if (c === '~' && !dbl) return null; // a single ~ is not strikethrough
-      if (start >= src.length || /\s/.test(src[start])) return null;
+      for (const len of src[i + 1] === c ? [2, 1] : [1]) {
+        // "**" that closes nowhere is no emphasis, but "***" may still open a
+        // single one around a strong one that ends earlier.
+        if (len === 1 && src[i + 1] === c && src[i + 2] !== c) continue;
+        const end = emphasisEnd(src, i, len, ends, 0);
+        if (end < 0) continue;
+        const tag = c === '~' ? 'del' : (len === 2 ? 'strong' : 'em');
+        return { html: '<' + tag + '>' + inlineMd(src.slice(i + len, end - len)) + '</' + tag + '>', end: end };
+      }
+      return null;
+    }
+
+    // Where the emphasis opened by the len markers at i ends (the index behind
+    // the closing run), or -1. Emphasis of the other strength inside is
+    // stepped over whole: in "*one **two** three*" the "**" closes nothing, and
+    // taking its first star for the closer turned the sentence inside out.
+    // Results are remembered per position, and so is the last place anything
+    // could close at all. That keeps a line full of unclosed stars from being
+    // scanned again from every one of them.
+    function emphasisEnd(src, i, len, ends, depth) {
+      const key = i * 2 + len - 1;
+      if (ends.has(key)) return ends.get(key);
+      const c = src[i];
+      const start = i + len;
+      if (!ends.has(c)) {
+        let last = src.lastIndexOf(c);
+        while (last >= 0) {
+          let from = last;
+          while (from > 0 && src[from - 1] === c) from--;
+          if (from > 0 && !/\s/.test(src[from - 1])) break;
+          last = from > 0 ? src.lastIndexOf(c, from - 1) : -1;
+        }
+        ends.set(c, last);
+      }
+      if (ends.get(c) < start) return -1;
+      let found = -1;
+      if ((c === '~' && len === 1) || start >= src.length || /\s/.test(src[start]) || depth > 60) {
+        ends.set(key, found);
+        return found;
+      }
       let j = start;
       while (j < src.length) {
         if (src[j] === '\\') { j += 2; continue; }
-        if (src[j] === c && (!dbl || src[j + 1] === c)) {
-          if (/\s/.test(src[j - 1])) { j++; continue; }
-          if (c === '_') {
-            const after = src[j + marker.length];
-            if (after !== undefined && /[A-Za-z0-9]/.test(after)) { j++; continue; }
-          }
-          const inner = src.slice(start, j);
-          if (inner) {
-            const tag = c === '~' ? 'del' : (dbl ? 'strong' : 'em');
-            return { html: '<' + tag + '>' + inlineMd(inner) + '</' + tag + '>', end: j + marker.length };
-          }
+        if (src[j] !== c) { j++; continue; }
+        let run = 1;
+        while (src[j + run] === c) run++;
+        const canClose = j > start && !/\s/.test(src[j - 1])
+          && !(c === '_' && /[A-Za-z0-9]/.test(src[j + run] || ''));
+        const other = 3 - len;
+        // A run that fits closes. A longer or shorter one first gets the chance
+        // to be emphasis of the other strength.
+        if (!(canClose && run === len) && run >= other) {
+          const inner = emphasisEnd(src, j, other, ends, depth + 1);
+          if (inner >= 0) { j = inner; continue; }
         }
-        j++;
+        if (canClose && run >= len) { found = j + len; break; }
+        j += run;
       }
-      return null;
+      ends.set(key, found);
+      return found;
     }
 
     // [text](url "title") and its image cousin. Bracket and paren nesting are
@@ -2024,6 +2275,8 @@
         if (len < 8 || p + len > rec0.length) break;
         const data = rec0.subarray(p + 8, p + len);
         if (!(type in out)) out[type] = data;
+        // One entry per author, unlike every other field read here.
+        if (type === EXTH_AUTHOR) (out.authors = out.authors || []).push(data);
         p += len;
       }
       return out;
@@ -2197,12 +2450,14 @@
 
     // Images live in the records from firstImageIndex onwards, mixed in with
     // index and end-of-file records. Register the ones that really are images.
-    function collectImages(pdb, h, book, log) {
+    // end stops the search early, coverExth is for a cover named elsewhere: see
+    // the combined files in readMobiFile.
+    function collectImages(pdb, h, book, log, end, coverExth) {
       const byIndex = {};
       const first = h.firstImageIndex;
       if (!first || first === 0xFFFFFFFF || first >= pdb.records.length) return byIndex;
       let skipped = 0;
-      for (let i = first; i < pdb.records.length; i++) {
+      for (let i = first; i < (end || pdb.records.length); i++) {
         const rec = pdb.records[i];
         if (!rec || rec.length < 16) continue;
         const mime = sniffImageMime(rec);
@@ -2212,7 +2467,7 @@
         const name = addResource(book, 'img-' + String(num).padStart(5, '0') + '.' + ext, mime, rec.slice());
         byIndex[num] = name;
       }
-      const cover = h.exth[EXTH_COVER_OFFSET];
+      const cover = (coverExth && coverExth[EXTH_COVER_OFFSET]) || h.exth[EXTH_COVER_OFFSET];
       if (cover && cover.length >= 4) {
         const off = new DataView(cover.buffer, cover.byteOffset, cover.byteLength).getUint32(0, false);
         const name = byIndex[off + 1];
@@ -2228,12 +2483,16 @@
       return v ? decodeMobiText(v, h.textEncoding).trim() : '';
     }
 
+    function exthAuthors(h) {
+      return (h.exth.authors || []).map(function (v) { return decodeMobiText(v, h.textEncoding).trim(); });
+    }
+
     // ══ MOBI 6 ═══════════════════════════════════════════════════════════════
 
     function readMobi6(pdb, h, log) {
       const book = emptyBook();
       book.meta.title = exthText(h, EXTH_UPDATED_TITLE) || h.fullName || '';
-      book.meta.author = exthText(h, EXTH_AUTHOR);
+      setAuthors(book.meta, exthAuthors(h));
       book.meta.publisher = exthText(h, EXTH_PUBLISHER);
       book.meta.date = exthText(h, EXTH_PUBDATE);
       book.meta.language = exthText(h, EXTH_LANGUAGE) || 'en';
@@ -2601,15 +2860,40 @@
       return isFinite(v) ? v : -1;
     }
 
-    function readKF8(pdb, h, log) {
+    // Turn the kindle: addresses of pictures on one element into file names.
+    // embed(b32) and flow(b32) return a resource name or nothing. A picture can
+    // sit on <img src> or, inside an SVG, on <image xlink:href>, and an SVG
+    // drawing is a flow of its own. Returns the number of dead references.
+    function resolveKindlePictures(el, embed, flow) {
+      let dead = 0;
+      for (const key of ['src', 'xlink:href', 'href']) {
+        if (key === 'href' && localName(el.name) !== 'image') continue;
+        const m = /^kindle:(embed|flow):([A-Za-z0-9]+)/i.exec(el.attrs[key] || '');
+        if (!m) continue;
+        const name = m[1].toLowerCase() === 'embed' ? embed(m[2]) : flow(m[2]);
+        if (name) {
+          el.attrs[key] = '../res/' + name;
+          if (localName(el.name) === 'img' && !el.attrs.alt) el.attrs.alt = '';
+        } else {
+          dead++;
+          el.attrs[key] = '';
+        }
+      }
+      return dead;
+    }
+
+    // shared: { pdb, h, end }, where the images of a combined file are.
+    function readKF8(pdb, h, log, shared) {
       const book = emptyBook();
       book.meta.title = exthText(h, EXTH_UPDATED_TITLE) || h.fullName || '';
-      book.meta.author = exthText(h, EXTH_AUTHOR);
+      setAuthors(book.meta, exthAuthors(h));
       book.meta.publisher = exthText(h, EXTH_PUBLISHER);
       book.meta.date = exthText(h, EXTH_PUBDATE);
       book.meta.language = exthText(h, EXTH_LANGUAGE) || 'en';
 
-      const imageByIndex = collectImages(pdb, h, book, log);
+      const imageByIndex = shared
+        ? collectImages(shared.pdb, shared.h, book, log, shared.end, h.exth)
+        : collectImages(pdb, h, book, log);
       const rawBytes = decompressText(pdb, h, log);
       const raw = bytesToBinaryString(rawBytes); // byte offsets are string indices here
       const flows = kf8Flows(pdb, h, raw.length);
@@ -2693,7 +2977,7 @@
 
       // ── flows: CSS and anything else referenced as kindle:flow ─────────────
       const flowRes = {};
-      const flowName = function (n) {
+      const flowName = function (n, svg) {
         if (flowRes[n]) return flowRes[n];
         if (n <= 0 || n >= flows.length) return null;
         let css = raw.slice(flows[n][0], flows[n][1]);
@@ -2702,8 +2986,8 @@
           const res = imageByIndex[fromBase32(b32)];
           return res ? '../res/' + res : m;
         });
-        const name = addResource(book, 'flow-' + String(n).padStart(4, '0') + '.css',
-          'text/css', encodeUtf8(css));
+        const name = addResource(book, 'flow-' + String(n).padStart(4, '0') + (svg ? '.svg' : '.css'),
+          svg ? 'image/svg+xml' : 'text/css', encodeUtf8(css));
         flowRes[n] = name;
         return name;
       };
@@ -2728,18 +3012,9 @@
             if (!el.attrs.id) el.attrs.id = el.attrs.aid;
             delete el.attrs.aid;
           }
-          const src = el.attrs.src || '';
-          const em = /^kindle:embed:([A-Za-z0-9]+)/i.exec(src);
-          if (em) {
-            const res = imageByIndex[fromBase32(em[1])];
-            if (res) {
-              el.attrs.src = '../res/' + res;
-              if (localName(el.name) === 'img' && !el.attrs.alt) el.attrs.alt = '';
-            } else {
-              unresolved++;
-              el.attrs.src = '';
-            }
-          }
+          unresolved += resolveKindlePictures(el,
+            function (b32) { return imageByIndex[fromBase32(b32)]; },
+            function (b32) { return flowName(fromBase32(b32), true); });
           const href = el.attrs.href || '';
           const pm = /^kindle:pos:fid:([A-Za-z0-9]+):off:([A-Za-z0-9]+)/i.exec(href);
           if (pm) {
@@ -2752,12 +3027,18 @@
         });
 
         const body = bodyInner(toXml(root));
-        book.sections.push({
+        const sec = {
           id: secId(i),
           title: titleFromHtml(body) || ('Section ' + (i + 1)),
           html: body,
           css: css,
-        });
+        };
+        const dir = ['body', 'html'].map(function (n) {
+          const el = findOne(root, n);
+          return dirValue(el && el.attrs.dir);
+        }).find(Boolean);
+        if (dir) sec.dir = dir;
+        book.sections.push(sec);
       });
       if (unresolved) log.warn(unresolved + ' internal references could not be resolved and were dropped.');
 
@@ -2834,7 +3115,14 @@
           if (ih.encryption !== 0 || (ih.drmCount !== 0 && ih.drmCount !== 0xFFFFFFFF)) {
             throw new Error('This file is encrypted and cannot be converted.');
           }
-          return { book: readKF8(inner, ih, log), format: 'azw3' };
+          // Both parts use the same pictures, and those are stored once, in the
+          // MOBI6 part. Only a KF8 part that brings its own is read from there.
+          const ownImages = ih.firstImageIndex < inner.records.length
+            && inner.records.slice(ih.firstImageIndex).some(function (r) { return sniffImageMime(r); });
+          return {
+            book: readKF8(inner, ih, log, ownImages ? null : { pdb: pdb, h: h, end: boundary }),
+            format: 'azw3',
+          };
         }
       }
       return { book: readMobi6(pdb, h, log), format: 'mobi' };
@@ -2874,6 +3162,9 @@
     // even for this input) would fall through the plain-text fallback and
     // "convert" into garbage. Name what the file is and stop instead.
     function sniffNotABook(bytes) {
+      // A container this tool reads outranks every guess below: the first bytes
+      // of a MOBI are its title, which may begin with anything.
+      if (sniff(bytes, '.txt') !== 'txt') return null;
       const heic = bytes.length > 12 && decodeUtf8(bytes.subarray(4, 8)) === 'ftyp'
         && /^(hei|mif|msf|avif)/.test(decodeUtf8(bytes.subarray(8, 12)));
       if (heic || sniffImageMime(bytes)) {
@@ -2906,6 +3197,12 @@
     // TOC whose nesting the EPUB writer cannot express as well-formed XML.
     async function read(bytes, log, name) {
       const book = await readRaw(bytes, log, name);
+      // Without a title the file name is the best name the book has. "Untitled"
+      // gave every such file of a batch the same title and, derived from it,
+      // the same identifier, so a library app took them for one book.
+      if (!String(book.meta.title || '').trim() && name) {
+        book.meta.title = clipText(baseOf(String(name)).replace(/\.[A-Za-z0-9]{1,9}$/, '').trim(), 200);
+      }
       book.toc = normalizeToc(book, book.toc || []);
       return book;
     }
@@ -2939,13 +3236,26 @@
       return book;
     }
 
-    // Which section does this entry belong to? -1 when it points nowhere.
+    // Which section does this entry belong to? -1 when it points nowhere. Asked
+    // once per TOC entry on every keystroke in the editor, so the answer comes
+    // from a map per sections array; a hit is checked, in case the array was
+    // changed in place, and a miss searched the slow way.
+    const SECTION_INDEX = new WeakMap();
+
     function tocSectionIndex(book, entry) {
       if (!entry || !entry.href) return -1;
       const path = String(entry.href).split('#')[0];
       const m = /(?:^|\/)([^\/]+)\.xhtml$/.exec(path);
       const id = m ? m[1] : null;
       if (id === null) return -1;
+      let map = SECTION_INDEX.get(book.sections);
+      if (!map) {
+        map = new Map();
+        book.sections.forEach(function (s, i) { if (!map.has(s.id)) map.set(s.id, i); });
+        SECTION_INDEX.set(book.sections, map);
+      }
+      const hit = map.get(id);
+      if (hit !== undefined && book.sections[hit] && book.sections[hit].id === id) return hit;
       for (let i = 0; i < book.sections.length; i++) {
         if (book.sections[i].id === id) return i;
       }
@@ -2980,6 +3290,7 @@
     return {
       ATTR_RE: ATTR_RE,
       BLOCK_TAGS: BLOCK_TAGS,
+      BMP_HEADER_SIZES: BMP_HEADER_SIZES,
       CONTAINER_UNWRAP: CONTAINER_UNWRAP,
       CRC_TABLE: CRC_TABLE,
       CSS_IMPORT_RE: CSS_IMPORT_RE,
@@ -2998,6 +3309,7 @@
       NEWLINE_LIKE_RE: NEWLINE_LIKE_RE,
       POW2: POW2,
       RES_ATTR_RE: RES_ATTR_RE,
+      SECTION_INDEX: SECTION_INDEX,
       SECTION_WRAP: SECTION_WRAP,
       SELF_ENDING: SELF_ENDING,
       SIG_CD: SIG_CD,
@@ -3012,7 +3324,10 @@
       VOID_TAGS: VOID_TAGS,
       XML_DECL_RE: XML_DECL_RE,
       XML_ILLEGAL_SRC: XML_ILLEGAL_SRC,
+      ZIP_MAX_RATIO: ZIP_MAX_RATIO,
+      ZIP_MIN_BUDGET: ZIP_MIN_BUDGET,
       addResource: addResource,
+      anchorNamesToIds: anchorNamesToIds,
       applyTocTitles: applyTocTitles,
       baseOf: baseOf,
       binaryStringToBytes: binaryStringToBytes,
@@ -3029,21 +3344,26 @@
       decodeEntities: decodeEntities,
       decodeEpubFile: decodeEpubFile,
       decodeHref: decodeHref,
+      decodeHtmlFile: decodeHtmlFile,
       decodeMobiText: decodeMobiText,
       decodeText: decodeText,
       decodeTextClean: decodeTextClean,
       decodeUtf8: decodeUtf8,
       decompressText: decompressText,
       dirOf: dirOf,
+      dirValue: dirValue,
       elClass: elClass,
+      emphasisEnd: emphasisEnd,
       emptyBook: emptyBook,
       encodeUtf8: encodeUtf8,
       encryptedPaths: encryptedPaths,
+      epubAuthors: epubAuthors,
       escChar: escChar,
       escapeAttr: escapeAttr,
       escapeText: escapeText,
       escapeXml: escapeXml,
       extOf: extOf,
+      exthAuthors: exthAuthors,
       exthText: exthText,
       extraFlagsScore: extraFlagsScore,
       extractDataUris: extractDataUris,
@@ -3053,16 +3373,19 @@
       firstHeadingNode: firstHeadingNode,
       fromBase32: fromBase32,
       generatedContents: generatedContents,
-      hasContent: hasContent,
       headingLevel: headingLevel,
       htmlToText: htmlToText,
       huffDecompress: huffDecompress,
+      idsIn: idsIn,
       idxVarint: idxVarint,
       inflateRaw: inflateRaw,
       inlineMd: inlineMd,
       isElement: isElement,
+      isLooseAnchor: isLooseAnchor,
+      joinAuthors: joinAuthors,
       kf8Flows: kf8Flows,
       kids: kids,
+      linkParts: linkParts,
       listMarker: listMarker,
       localName: localName,
       looksLikeHtml: looksLikeHtml,
@@ -3071,6 +3394,7 @@
       markdownToHtml: markdownToHtml,
       mdStripMarkers: mdStripMarkers,
       mimeForPath: mimeForPath,
+      nodesHaveContent: nodesHaveContent,
       normalizeToc: normalizeToc,
       palmdocDecompress: palmdocDecompress,
       parseAttrs: parseAttrs,
@@ -3102,12 +3426,15 @@
       readRaw: readRaw,
       readTxt: readTxt,
       resolveExtraFlags: resolveExtraFlags,
+      resolveKindlePictures: resolveKindlePictures,
       resolvePath: resolvePath,
       rewriteCssLinks: rewriteCssLinks,
       rewriteLinks: rewriteLinks,
+      rootInfo: rootInfo,
       sanitizeName: sanitizeName,
       serializeNodes: serializeNodes,
       serializeXml: serializeXml,
+      setAuthors: setAuthors,
       sniff: sniff,
       sniffImageMime: sniffImageMime,
       sniffNotABook: sniffNotABook,
