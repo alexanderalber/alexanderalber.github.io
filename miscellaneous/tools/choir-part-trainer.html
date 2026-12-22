@@ -71,6 +71,16 @@
     /* Pico styles [type=range] at specificity 0,1,0, so the selector needs the
        element in front of the class to win on width. */
     input.cpt-vol { width: 150px; margin: 0; vertical-align: middle; }
+    /* Phones: name on the first line, Solo/Mute and volume on the second. */
+    @media (max-width: 600px) {
+      .cpt-mix, .cpt-mix thead, .cpt-mix tbody { display: block; }
+      .cpt-mix tr { display: grid; grid-template-columns: 60px auto minmax(0, 1fr); align-items: center; padding: 4px 0; border-bottom: 1px solid var(--tool-hairline); }
+      .cpt-mix th, .cpt-mix td { border: 0; background: none; }
+      .cpt-mix th:nth-child(n+3) { display: none; }
+      .cpt-mix td:first-child { grid-row: span 2; }
+      .cpt-mix td.name { grid-column: 2 / -1; overflow-wrap: anywhere; }
+      input.cpt-vol { width: 100%; }
+    }
     .cpt-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 18px; align-items: end; }
     .cpt-field label { font-size: .68rem; color: var(--tool-note); text-transform: uppercase; letter-spacing: .05em; display: block; margin-bottom: 3px; }
     .cpt-field input[type=number], .cpt-field select { margin: 0; padding: 3px 8px; font-size: .8rem; height: auto; width: auto; min-width: 74px; }
@@ -88,7 +98,6 @@
     .cpt-sheet { position: relative; border: 1px solid var(--tool-border); border-radius: 8px; box-shadow: var(--tool-panel-shadow); background: var(--tool-subtle); max-height: 62vh; overflow: auto; }
     .cpt-osmd { background: #fff; padding: 6px; border-radius: 4px; margin: 8px; position: relative; }
     .cpt-hl { position: absolute; pointer-events: none; border: 2px solid #1d4ed8; background: rgba(29, 78, 216, .10); border-radius: 3px; transition: left .08s linear, top .08s linear, width .08s linear; }
-    .cpt-play { position: absolute; pointer-events: none; width: 2px; background: #b91c1c; }
     /* tuner */
     .cpt-tuner { position: relative; height: 34px; border-radius: 8px; background: var(--tool-subtle); border: 1px solid var(--tool-hairline); overflow: hidden; }
     .cpt-tuner .mid { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--tool-grid); }
@@ -178,6 +187,19 @@
       return c < 0 ? name : name.slice(c + 1);
     }
 
+    /* End of the tag that starts before from. A ">" inside a quoted attribute
+     * value does not count. If a quote never closes, the next ">" has to do. */
+    function tagEnd(text, from) {
+      var quote = "";
+      for (var i = from; i < text.length; i++) {
+        var c = text.charAt(i);
+        if (quote) { if (c === quote) quote = ""; }
+        else if (c === "\"" || c === "'") quote = c;
+        else if (c === ">") return i;
+      }
+      return text.indexOf(">", from);
+    }
+
     function parseXml(text) {
       var i = 0, n = text.length, root = null, stack = [];
       var attrRe = /([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
@@ -205,7 +227,7 @@
           i = pe < 0 ? n : pe + 1;
           continue;
         }
-        var gt = text.indexOf(">", lt);
+        var gt = tagEnd(text, lt + 1);
         if (gt < 0) break;
         var raw = text.slice(lt + 1, gt);
         i = gt + 1;
@@ -294,6 +316,15 @@
       return decodeURIComponent(escape(s));
     }
 
+    /* MusicXML may be UTF-16. The bytes decide, by byte order mark or by the zero
+     * byte next to the first "<": some files declare UTF-16 and are UTF-8. */
+    function decodeXml(bytes) {
+      var a = bytes[0], b = bytes[1];
+      if ((a === 0xff && b === 0xfe) || (a === 0x3c && b === 0)) return new TextDecoder("utf-16le").decode(bytes);
+      if ((a === 0xfe && b === 0xff) || (a === 0 && b === 0x3c)) return new TextDecoder("utf-16be").decode(bytes);
+      return decodeUtf8(bytes);
+    }
+
     /* Returns the score XML of an .mxl: the rootfile named by the container,
      * or failing that the first XML entry outside META-INF. */
     function mxlToXml(bytes, inflateRaw) {
@@ -302,22 +333,22 @@
       entries.forEach(function (en) { byName[en.name] = en.bytes; });
       var container = byName["META-INF/container.xml"];
       if (container) {
-        var root = parseXml(decodeUtf8(container));
+        var root = parseXml(decodeXml(container));
         var rf = kid(kid(root, "rootfiles"), "rootfile");
         var path = rf && rf.attrs["full-path"];
-        if (path && byName[path]) return decodeUtf8(byName[path]);
+        if (path && byName[path]) return decodeXml(byName[path]);
       }
       for (var i = 0; i < entries.length; i++) {
         var nm = entries[i].name;
         if (nm.indexOf("META-INF/") === 0 || nm.charAt(nm.length - 1) === "/") continue;
-        if (/\.(musicxml|xml)$/i.test(nm)) return decodeUtf8(entries[i].bytes);
+        if (/\.(musicxml|xml)$/i.test(nm)) return decodeXml(entries[i].bytes);
       }
       throw new Error("There is no MusicXML file inside the archive.");
     }
 
     /* ---------- the score model ---------------------------------------------
      * One shape for both inputs, with time measured in quarter notes:
-     *   tracks:   [{ id, label, part, voice, staff, notes: [{q, dq, midi}] }]
+     *   tracks:   [{ id, label, part, voice, notes: [{q, dq, midi}] }]
      *   measures: [{ index, number, startQ, lengthQ, num, den }]
      *   tempos:   [{ q, bpm }], always starting at q = 0
      * A track is what you mix and pick as "your part": one MusicXML voice of
@@ -409,6 +440,37 @@
     }
 
     /* ---------- MusicXML ---------------------------------------------------- */
+    /* Additive signatures come as "3+2" in one <beats>, or as several pairs of
+     * <beats> and <beat-type> (3/8 + 2/4). Both add up to one signature over the
+     * smallest beat value: 5/8 and 7/8. */
+    function timeSig(tm) {
+      var types = kidsOf(tm, "beat-type").map(function (t) { return numOf(t, 0); });
+      var den = Math.max.apply(null, types.concat(0)), num = 0;
+      kidsOf(tm, "beats").forEach(function (b, i) {
+        if (!(types[i] > 0)) return;
+        txt(b).split("+").forEach(function (n) { num += (parseFloat(n) || 0) * den / types[i]; });
+      });
+      return num > 0 && den > 0 ? { num: num, den: den } : null;
+    }
+
+    /* Some closed scores number the voices of both staves from 1. Such a "voice"
+     * is two singers and shows as notes on one staff starting while the other
+     * staff still sounds. A single voice that merely wanders between the staves
+     * never overlaps itself, and a chord across both staves is one onset, so
+     * neither is split. Returns the "part/voice" keys to split by staff. */
+    function voicesOnTwoStaves(raw, measures) {
+      var ends = {}, split = {};
+      raw.filter(function (r) { return !r.chord; })
+        .map(function (r) { return { key: r.part + "/" + r.voice, staff: r.staff, q: measures[r.mi].startQ + r.atQ, dq: r.dq }; })
+        .sort(function (a, b) { return a.q - b.q; })
+        .forEach(function (r) {
+          var end = ends[r.key] || (ends[r.key] = {});
+          for (var s in end) if (+s !== r.staff && end[s] > r.q + 1e-3) split[r.key] = true;
+          end[r.staff] = Math.max(end[r.staff] || 0, r.q + r.dq);
+        });
+      return split;
+    }
+
     function parseMusicXml(text) {
       var root = parseXml(text);
       if (!root) throw new Error("This file is not XML.");
@@ -433,12 +495,12 @@
       if (!parts.length) throw new Error("The score has no parts.");
 
       var measureLen = [], measureNo = [], sigAt = {}, tempoMarks = [];
-      var raw = [];                      /* {part, voice, staff, mi, atQ, dq, midi, ties} */
-      var keyFifths = null, staffOffset = 0, partMeta = [];
+      var raw = [];                      /* {part, voice, staff, chord, mi, atQ, dq, midi, ties} */
+      var keyFifths = null, partMeta = [];
 
       parts.forEach(function (partNode, pi) {
         var pname = partNames[partNode.attrs.id] || ("Part " + (pi + 1));
-        var divisions = 1, staves = 1, chromatic = 0, octaveChange = 0;
+        var divisions = 1, chromatic = 0, octaveChange = 0;
         var mnodes = kidsOf(partNode, "measure");
         mnodes.forEach(function (mnode, mi) {
           if (measureNo[mi] === undefined) measureNo[mi] = mnode.attrs.number || String(mi + 1);
@@ -447,8 +509,6 @@
             if (el.name === "attributes") {
               var dv = numOf(kid(el, "divisions"), 0);
               if (dv > 0) divisions = dv;
-              var st = numOf(kid(el, "staves"), 0);
-              if (st > 0) staves = Math.max(staves, st);
               var tr = kid(el, "transpose");
               if (tr) {
                 chromatic = numOf(kid(tr, "chromatic"), 0);
@@ -456,8 +516,8 @@
               }
               var tm = kid(el, "time");
               if (tm) {
-                var tn = numOf(kid(tm, "beats"), 0), td = numOf(kid(tm, "beat-type"), 0);
-                if (tn > 0 && td > 0 && !sigAt[mi]) sigAt[mi] = { num: tn, den: td };
+                var ts = timeSig(tm);
+                if (ts && !sigAt[mi]) sigAt[mi] = ts;
               }
               var ky = kid(el, "key");
               if (ky && keyFifths === null) keyFifths = numOf(kid(ky, "fifths"), null);
@@ -469,7 +529,7 @@
               var snd = el.name === "sound" ? el : kid(el, "sound");
               var bpm = snd && snd.attrs.tempo ? parseFloat(snd.attrs.tempo) : NaN;
               if (!isFinite(bpm)) {
-                var me = kid(kid(el, "direction-type"), "metronome");
+                var me = kidsOf(el, "direction-type").map(function (d) { return kid(d, "metronome"); }).filter(Boolean)[0];
                 var per = numOf(kid(me, "per-minute"), NaN);
                 var unitQ = BEAT_UNIT_Q[txt(kid(me, "beat-unit"))];
                 if (isFinite(per) && unitQ) {
@@ -500,14 +560,13 @@
               if (t.attrs.type === "stop") tieStop = true;
             });
             raw.push({
-              part: pi, voice: txt(kid(el, "voice")) || "1", staff: numOf(kid(el, "staff"), 1),
+              part: pi, voice: txt(kid(el, "voice")) || "1", staff: numOf(kid(el, "staff"), 1), chord: isChord,
               mi: mi, atQ: start, dq: dq, midi: midi, tieStart: tieStart, tieStop: tieStop,
             });
           });
           if (!(measureLen[mi] > maxPos)) measureLen[mi] = maxPos;
         });
-        partMeta.push({ name: pname, staffOffset: staffOffset, staves: staves });
-        staffOffset += staves;
+        partMeta.push({ name: pname });
       });
 
       /* bar grid: printed length where the file has notes, otherwise the time
@@ -527,8 +586,10 @@
 
       /* tracks: one per (part, voice), collapsed to the part when it has one voice */
       var byKey = {}, order = [];
+      var twoStaves = voicesOnTwoStaves(raw, measures), staffFirst = {};
       raw.forEach(function (r) {
         var key = r.part + "/" + r.voice;
+        if (twoStaves[key]) { key += "/" + r.staff; staffFirst[r.part] = true; }
         if (!byKey[key]) {
           byKey[key] = { part: r.part, voice: r.voice, staff: r.staff, notes: [] };
           order.push(key);
@@ -544,7 +605,7 @@
       order.forEach(function (k) { voicesPerPart[byKey[k].part] = (voicesPerPart[byKey[k].part] || 0) + 1; });
       order.sort(function (a, b) {
         var A = byKey[a], B = byKey[b];
-        return A.part - B.part || (parseInt(A.voice, 10) || 0) - (parseInt(B.voice, 10) || 0) ||
+        return A.part - B.part || (staffFirst[A.part] ? A.staff - B.staff : 0) || (parseInt(A.voice, 10) || 0) - (parseInt(B.voice, 10) || 0) ||
           (A.voice < B.voice ? -1 : 1);
       });
       var seenInPart = {};
@@ -557,9 +618,8 @@
         if (voicesPerPart[t.part] > 1) label += " · voice " + nth;
         t.notes.sort(function (a, b) { return a.q - b.q || a.midi - b.midi; });
         return {
-          id: "p" + t.part + "v" + t.voice, index: ti, label: label, part: t.part,
-          voice: t.voice, staff: meta.staffOffset + Math.max(0, t.staff - 1),
-          notes: mergeTies(t.notes, maxBar),
+          id: key, index: ti, label: label, part: t.part,
+          voice: t.voice, notes: mergeTies(t.notes, maxBar),
         };
       });
       if (!tracks.length) throw new Error("The score has no notes.");
@@ -586,6 +646,26 @@
       return v;
     }
 
+    /* Notes from the on and off events of one pitch on one channel, in file
+     * order. Overlapping notes are legal (two voices in unison, or "on" written
+     * before the "off" of the note before): an off ends the oldest open note.
+     * If offs are missing, that would shift every later note of this pitch, so
+     * a new on then also ends the note before. */
+    function pairNotes(events) {
+      var ons = events.filter(function (e) { return e.on; }).length;
+      var offsMissing = ons > events.length - ons;
+      var open = [], out = [];
+      function close(tick) {
+        var from = open.shift();
+        if (tick > from) out.push({ from: from, to: tick });
+      }
+      events.forEach(function (e) {
+        if (open.length && (!e.on || offsMissing)) close(e.tick);
+        if (e.on) open.push(e.tick);
+      });
+      return out;
+    }
+
     function parseMidi(bytes) {
       var warnings = [];
       if (bytes.length < 14 || u32b(bytes, 0) !== 0x4d546864) throw new Error("This is not a MIDI file.");
@@ -609,7 +689,7 @@
         if (u32b(bytes, pos) !== 0x4d54726b) break;
         var len = u32b(bytes, pos + 4);
         var end = Math.min(bytes.length, pos + 8 + len);
-        var st = { p: pos + 8 }, tick = 0, running = 0, open = {};
+        var st = { p: pos + 8 }, tick = 0, running = 0, events = {};
         while (st.p < end) {
           tick += readVlq(bytes, st);
           var status = bytes[st.p];
@@ -635,18 +715,19 @@
             var pitch = bytes[st.p++], vel = bytes[st.p++];
             var key = ti + ":" + ch;
             if (!trackNotes[key]) { trackNotes[key] = []; order.push({ key: key, track: ti, ch: ch }); }
-            var ok = ch + "/" + pitch;
-            if (cmd === 0x90 && vel > 0) {
-              if (!open[ok]) open[ok] = tick;
-            } else if (open[ok] !== undefined) {
-              var q0 = open[ok] / tpq, q1 = tick / tpq;
-              delete open[ok];
-              if (q1 > q0) trackNotes[key].push({ q: q0, dq: q1 - q0, midi: pitch });
-            }
+            var ek = ch + "/" + pitch;
+            if (!events[ek]) events[ek] = { key: key, midi: pitch, list: [] };
+            events[ek].list.push({ tick: tick, on: cmd === 0x90 && vel > 0 });
           } else if (cmd === 0xa0 || cmd === 0xb0 || cmd === 0xe0) { st.p += 2; }
           else if (cmd === 0xc0 || cmd === 0xd0) { st.p += 1; }
           else { st.p += 1; }
         }
+        Object.keys(events).forEach(function (k) {
+          var ev = events[k];
+          pairNotes(ev.list).forEach(function (n) {
+            trackNotes[ev.key].push({ q: n.from / tpq, dq: (n.to - n.from) / tpq, midi: ev.midi });
+          });
+        });
         pos = pos + 8 + len;
       }
 
@@ -658,7 +739,7 @@
         if (o.ch === 9) label += " (drums)";
         return {
           id: o.key, index: i, label: label, part: o.track, voice: String(o.ch + 1),
-          staff: i, notes: trackNotes[o.key],
+          notes: trackNotes[o.key],
         };
       });
       if (!tracks.length) throw new Error("The MIDI file contains no notes.");
@@ -689,7 +770,7 @@
         return m;
       }
       if (bytes.length > 4 && u32b(bytes, 0) === 0x4d546864) return parseMidi(bytes);
-      var text = decodeUtf8(bytes);
+      var text = decodeXml(bytes);
       var mx = parseMusicXml(text);
       mx.xml = text;
       return mx;
@@ -745,6 +826,39 @@
       return { index: i, number: m.number, beat: Math.max(1, beat), beats: m.num };
     }
 
+    /* Where in its notated bar each measure begins, in quarters: 0 for a full bar.
+     * A short first bar is a pickup and ends with the bar line, so a quarter
+     * upbeat in 4/4 starts on beat 4. Later, a short bar that still fits behind
+     * the short bar before it is the rest of a bar split at a repeat sign. Any
+     * other short bar starts on beat 1. */
+    function barOffsets(measures) {
+      var out = [];
+      measures.forEach(function (m, i) {
+        var full = m.num * 4 / m.den, prev = measures[i - 1], at = 0;
+        if (m.lengthQ < full - EPS) {
+          if (!prev || prev.num !== m.num || prev.den !== m.den) at = full - m.lengthQ;
+          else if (prev.lengthQ < full - EPS && out[i - 1] + prev.lengthQ + m.lengthQ <= full + EPS) at = out[i - 1] + prev.lengthQ;
+        }
+        out.push(at);
+      });
+      return out;
+    }
+
+    /* The loop from bar "from" to bar "to" (1 based) in quarters, in either order. */
+    function loopRange(model, from, to) {
+      var M = model.measures;
+      var at = function (n) { return M[Math.max(0, Math.min(M.length - 1, n - 1))]; };
+      var a = at(Math.min(from, to)), b = at(Math.max(from, to));
+      return { a: a.startQ, b: b.startQ + b.lengthQ };
+    }
+
+    /* The number a count-in display shows, sec seconds after playback began: one
+     * per click, down to 1, then 0. */
+    function countInLeft(sched, sec) {
+      if (!sched.countInBeats || sec >= sched.countInSec) return 0;
+      return Math.min(sched.countInBeats, Math.ceil((1 - sec / sched.countInSec) * sched.countInBeats - EPS));
+    }
+
     /* ---------- playback schedule --------------------------------------------
      * Every track is scheduled, always: the per-voice gain nodes in the page do
      * the mixing, so moving a slider mid playback takes effect on the notes
@@ -783,12 +897,15 @@
         clicks.push({ t: countInSec - b * beatQ * 60 / (bpmAt(model, startQ) * scale), accent: b === countInBeats });
       }
       if (o.metronome) {
+        var offsets = barOffsets(model.measures);
         for (var i = mi; i < model.measures.length; i++) {
           var m = model.measures[i];
           if (m.startQ >= endQ - EPS) break;
           var bq = 4 / m.den;
           for (var k = 0; k < m.num; k++) {
-            var q = m.startQ + k * bq;
+            var at = k * bq - offsets[i], q = m.startQ + at;
+            if (at < -EPS) continue;                  /* before a pickup starts */
+            if (at >= m.lengthQ - EPS) break;         /* the bar is shorter than its signature */
             if (q < startQ - EPS || q >= endQ - EPS) continue;
             clicks.push({ t: countInSec + secAt(model, q, scale) - base, accent: k === 0 });
           }
@@ -798,7 +915,7 @@
 
       return {
         notes: notes, clicks: clicks, startQ: startQ, endQ: endQ,
-        countInSec: countInSec, bodySec: secAt(model, endQ, scale) - base,
+        countInSec: countInSec, countInBeats: countInBeats, bodySec: secAt(model, endQ, scale) - base,
         tempoScale: scale, transpose: transpose,
       };
     }
@@ -899,7 +1016,7 @@
       measuresFromSigs: measuresFromSigs, mergeTies: mergeTies,
       secAt: secAt, qAtSec: qAtSec, bpmAt: bpmAt,
       measureIndexAt: measureIndexAt, barBeat: barBeat,
-      buildSchedule: buildSchedule,
+      loopRange: loopRange, countInLeft: countInLeft, buildSchedule: buildSchedule,
       detectPitch: detectPitch, centsBetween: centsBetween,
       soundingAt: soundingAt, whichVoice: whichVoice,
     };
@@ -969,7 +1086,7 @@
   const Engine = {
     ctx: null, master: null, gains: [], live: [], mic: null, analyser: null, micBuf: null,
     timer: null, sched: null, loopSched: null, cycleT0: 0, ni: 0, ci: 0, cycleSec: 0,
-    onCycleEnd: null,
+    onCycleEnd: null, endTimer: null, cycles: [], onInterrupt: null,
 
     ensure() {
       if (!this.ctx) {
@@ -978,8 +1095,13 @@
         this.master = this.ctx.createGain();
         this.master.gain.value = 0.9;
         this.master.connect(this.ctx.destination);
+        // A phone call or the lock screen can stop the audio clock at any time.
+        this.ctx.onstatechange = () => {
+          if (this.ctx.state !== "running" && this.sched && this.onInterrupt) this.onInterrupt();
+        };
       }
-      return this.ctx.state === "suspended" ? this.ctx.resume() : Promise.resolve();
+      // Safari also has the state "interrupted", so test for "running" only.
+      return this.ctx.state === "running" ? Promise.resolve() : this.ctx.resume();
     },
     gainFor(i) {
       if (!this.gains[i]) {
@@ -1068,6 +1190,7 @@
       this.ni = 0; this.ci = 0;
       this.cycleSec = sched.countInSec + sched.bodySec;
       this.cycleT0 = this.ctx.currentTime + 0.12;
+      this.cycles = [{ sched: sched, t0: this.cycleT0 }];
       this.pump();
       this.timer = setInterval(() => this.pump(), 40);
     },
@@ -1089,24 +1212,28 @@
           this.cycleT0 += this.cycleSec;
           this.sched = this.loopSched;
           this.cycleSec = this.loopSched.countInSec + this.loopSched.bodySec;
+          this.cycles.push({ sched: this.sched, t0: this.cycleT0 });
           this.ni = 0; this.ci = 0;
           this.pump();
         } else if (this.onCycleEnd) {
           const end = this.cycleT0 + this.cycleSec;
           const cb = this.onCycleEnd;
           this.onCycleEnd = null;
-          setTimeout(cb, Math.max(0, (end - this.ctx.currentTime) * 1000) + 60);
+          this.endTimer = setTimeout(cb, Math.max(0, (end - this.ctx.currentTime) * 1000) + 60);
         }
       }
     },
-    /* seconds into the current cycle, count-in included and therefore negative
-     * on the body clock while the count-in runs */
-    elapsed() {
-      if (!this.ctx || !this.sched) return 0;
-      return this.ctx.currentTime - this.cycleT0;
+    /* The cycle you hear now and the seconds into it, count-in included. pump()
+     * moves on to the next loop pass up to 0.35 s early, so the display must not
+     * use cycleT0. */
+    heard() {
+      const now = this.ctx.currentTime;
+      while (this.cycles.length > 1 && now >= this.cycles[1].t0) this.cycles.shift();
+      return { sched: this.cycles[0].sched, sec: now - this.cycles[0].t0 };
     },
     stopSound() {
       if (this.timer) { clearInterval(this.timer); this.timer = null; }
+      clearTimeout(this.endTimer);
       this.sched = null; this.loopSched = null; this.onCycleEnd = null;
       this.live.slice().forEach((o) => { try { o.stop(); } catch (e) { /* already stopped */ } });
       this.live.length = 0;
@@ -1294,6 +1421,25 @@
     `;
   }
 
+  /* A bar number you can type freely: a valid number applies at once, anything
+   * else stays as typed and is put right when you leave the field. */
+  function BarInput({ value, max, onChange }) {
+    const [text, setText] = useState(null);          /* null while not being edited */
+    const type = (raw) => {
+      setText(raw);
+      if (/^\d+$/.test(raw) && +raw >= 1 && +raw <= max) onChange(+raw);
+    };
+    const finish = () => {
+      if (text) onChange(Math.max(1, Math.min(max, Math.round(+text) || 1)));
+      setText(null);
+    };
+    return html`
+      <input type="number" min="1" max=${max} value=${text === null ? value : text}
+        onChange=${(e) => type(e.target.value)} onBlur=${finish}
+        onKeyDown=${(e) => { if (e.key === "Enter") finish(); }} />
+    `;
+  }
+
   function App() {
     const [model, setModel] = useState(null);
     const [fileName, setFileName] = useState("");
@@ -1318,10 +1464,10 @@
     const [pitch, setPitch] = useState(null);
     const [octaveTolerant, setOctaveTolerant] = useState(true);
     const [showRoll, setShowRoll] = useState(true);
-    const [sheetReady, setSheetReady] = useState(false);
+    const [sheetReady, setSheetReady] = useState(false);   /* false | true | "error" */
 
     const qRef = useRef(0);                      /* playhead in quarters */
-    const countdownRef = useRef(0);
+    const countdownRef = useRef(0);              /* count-in beats left */
     const traceRef = useRef([]);
     const rollRef = useRef(null);
     const osmdDivRef = useRef(null);
@@ -1329,6 +1475,7 @@
     const sheetRef = useRef(null);
     const hlRef = useRef(null);
     const boxesRef = useRef(null);
+    const sheetWidthRef = useRef(0);             /* pane width of the last rendering */
     const palRef = useRef(readPalette());
     const modelRef = useRef(null);
     const stateRef = useRef({});
@@ -1356,7 +1503,6 @@
           setMe(0);
           setLoopFrom(1);
           setLoopTo(m.measures.length);
-          setSheetReady(false);
           boxesRef.current = null;
           traceRef.current = [];
           qRef.current = 0;
@@ -1402,15 +1548,12 @@
     /* ---- transport ---- */
     function range() {
       if (!model) return { a: 0, b: 0 };
-      const ms = model.measures;
-      if (!loopOn) return { a: 0, b: model.endQ };
-      const i = Math.max(0, Math.min(ms.length - 1, loopFrom - 1));
-      const j = Math.max(i, Math.min(ms.length - 1, loopTo - 1));
-      return { a: ms[i].startQ, b: ms[j].startQ + ms[j].lengthQ };
+      return loopOn ? C.loopRange(model, loopFrom, loopTo) : { a: 0, b: model.endQ };
     }
 
     function play() {
       if (!model) return;
+      setErr(null);
       Engine.ensure().then(() => {
         const r = range();
         let start = qRef.current;
@@ -1421,7 +1564,7 @@
           ? C.buildSchedule(model, Object.assign({}, common, { startQ: r.a, countInBeats: 0 }))
           : null;
         model.tracks.forEach((t, i) => Engine.setGain(i, effGain(i)));
-        countdownRef.current = first.countInSec;
+        countdownRef.current = first.countInBeats;
         Engine.start(first, loop, () => { setPlaying(false); Engine.stopSound(); });
         setPlaying(true);
       }).catch(() => setErr("The browser refused to start audio playback."));
@@ -1443,7 +1586,10 @@
       if (playing) pause();
     }, [tempoPct, transpose, metro, countIn, loopOn, loopFrom, loopTo]);
 
-    useEffect(() => () => { Engine.stopSound(); }, []);
+    useEffect(() => {
+      Engine.onInterrupt = pause;
+      return () => { Engine.onInterrupt = null; Engine.stopSound(); };
+    }, []);
 
     /* ---- animation loop: playhead, canvas, notation highlight, microphone ---- */
     useEffect(() => {
@@ -1460,20 +1606,22 @@
         const s = stateRef.current;
         if (m) {
           if (s.playing && Engine.sched) {
-            const el = Engine.elapsed();
-            const body = el - Engine.sched.countInSec;
-            countdownRef.current = Math.max(0, -body);
-            const scale = Engine.sched.tempoScale;
-            const base = C.secAt(m, Engine.sched.startQ, scale);
+            const { sched, sec } = Engine.heard();
+            const body = sec - sched.countInSec;
+            countdownRef.current = C.countInLeft(sched, sec);
+            const scale = sched.tempoScale;
+            const base = C.secAt(m, sched.startQ, scale);
             qRef.current = body <= 0
-              ? Engine.sched.startQ
-              : Math.min(Engine.sched.endQ, C.qAtSec(m, base + body, scale));
+              ? sched.startQ
+              : Math.min(sched.endQ, C.qAtSec(m, base + body, scale));
           }
           /* microphone */
           if (Engine.analyser) {
             const p = Engine.readPitch();
             const midi = p ? C.hzToMidi(p.freq) : null;
             const q = qRef.current;
+            const tr = traceRef.current;
+            if (tr.length && q < tr[tr.length - 1].q) tr.length = 0;      /* next loop pass, or a seek back */
             if (midi !== null) {
               const w = C.whichVoice(m, q, midi, s.transpose, s.octaveTolerant);
               const target = w.sounding[s.me];
@@ -1483,23 +1631,15 @@
                 cents: target === null ? null : C.centsBetween(midi, target, s.octaveTolerant),
                 nearest: w.nearest,
               });
-              const tr = traceRef.current;
               if (!tr.length || q > tr[tr.length - 1].q) tr.push({ q: q, midi: midi });
               if (tr.length > 6000) tr.splice(0, tr.length - 6000);
             } else {
               setPitchThrottled(null);
-              const tr = traceRef.current;
-              if (tr.length && tr[tr.length - 1].midi !== null) tr.push({ q: qRef.current, midi: null });
+              if (tr.length && tr[tr.length - 1].midi !== null) tr.push({ q: q, midi: null });
             }
           }
           if (s.showRoll && rollRef.current) {
-            const r = s.loopOn && m
-              ? (() => {
-                  const i = Math.max(0, Math.min(m.measures.length - 1, s.loopFrom - 1));
-                  const j = Math.max(i, Math.min(m.measures.length - 1, s.loopTo - 1));
-                  return { a: m.measures[i].startQ, b: m.measures[j].startQ + m.measures[j].lengthQ };
-                })()
-              : null;
+            const r = s.loopOn ? C.loopRange(m, s.loopFrom, s.loopTo) : null;
             drawRoll(rollRef.current, m, {
               palette: palRef.current, q: qRef.current, windowQ: 16,
               me: s.me, transpose: s.transpose,
@@ -1519,15 +1659,20 @@
             const box = boxes[mi];
             const el = hlRef.current;
             if (box) {
+              const x = box.x + osmdDivRef.current.offsetLeft, y = box.y + osmdDivRef.current.offsetTop;
               el.style.display = "block";
-              el.style.left = box.x + "px";
-              el.style.top = box.y + "px";
+              el.style.left = x + "px";
+              el.style.top = y + "px";
               el.style.width = box.w + "px";
               el.style.height = box.h + "px";
-              if (s.playing && sheetRef.current && mi !== el.__mi) {
-                const pane = sheetRef.current;
-                const target = box.y + osmdDivRef.current.offsetTop - pane.clientHeight * 0.35;
-                pane.scrollTo({ top: Math.max(0, target), behavior: "smooth" });
+              /* -1: the score was just laid out again, the old scroll position is stale */
+              if (sheetRef.current && mi !== el.__mi && (s.playing || el.__mi === -1)) {
+                const pane = sheetRef.current, paper = el.parentElement;
+                const px = paper.offsetLeft + x;
+                const to = { top: Math.max(0, paper.offsetTop + y - pane.clientHeight * 0.35), behavior: "smooth" };
+                /* sideways only while the score is wider than the pane, after turning a phone mid playback */
+                if (px < pane.scrollLeft || px + box.w > pane.scrollLeft + pane.clientWidth) to.left = Math.max(0, px - 8);
+                pane.scrollTo(to);
               }
               el.__mi = mi;
             } else {
@@ -1550,28 +1695,56 @@
     }, []);
 
     /* ---- notation rendering ---- */
+    function renderSheet() {
+      sheetWidthRef.current = sheetRef.current.offsetWidth;
+      osmdRef.current.render();
+      boxesRef.current = measureBoxes(osmdRef.current);
+    }
+
     useEffect(() => {
       if (!model || !model.xml) return;
       let cancelled = false;
       setSheetReady(false);
       loadScript("/assets/js/opensheetmusicdisplay.min.js").then(() => {
         if (cancelled || !osmdDivRef.current) return;
-        if (!osmdRef.current) {
-          osmdRef.current = new opensheetmusicdisplay.OpenSheetMusicDisplay(osmdDivRef.current, {
-            autoResize: true, backend: "svg", drawTitle: true, drawPartNames: true,
-            drawingParameters: "default",
-          });
-        }
-        const osmd = osmdRef.current;
+        // A new renderer per score: it stays bound to its div, and every score
+        // gets a new div.
+        osmdDivRef.current.innerHTML = "";
+        const osmd = osmdRef.current = new opensheetmusicdisplay.OpenSheetMusicDisplay(osmdDivRef.current, {
+          autoResize: false, backend: "svg", drawTitle: true, drawPartNames: true,
+          drawingParameters: "default",
+        });
         return osmd.load(model.xml).then(() => {
           if (cancelled) return;
-          osmd.render();
-          boxesRef.current = measureBoxes(osmd);
+          renderSheet();
           setSheetReady(true);
         });
-      }).catch(() => { if (!cancelled) setSheetReady(false); });
+      }).catch(() => { if (!cancelled) setSheetReady("error"); });
       return () => { cancelled = true; };
     }, [model]);
+
+    /* Lay the score out again when the pane width changes. A long score blocks
+     * the page for a second or more, so this waits until playback stops, and a
+     * changed height alone (the address bar of a phone) does nothing. */
+    useEffect(() => {
+      if (sheetReady !== true || playing) return;
+      let timer = 0;
+      const update = () => {
+        if (!sheetRef.current || sheetRef.current.offsetWidth === sheetWidthRef.current) return;
+        try {
+          osmdRef.current.Zoom = osmdRef.current.Zoom;      /* makes OSMD recompute the beams */
+          renderSheet();
+          if (hlRef.current) hlRef.current.__mi = -1;
+        } catch (e) {
+          boxesRef.current = null;
+          setSheetReady("error");
+        }
+      };
+      const onResize = () => { clearTimeout(timer); timer = setTimeout(update, 250); };
+      onResize();                                /* the width may have changed during playback */
+      window.addEventListener("resize", onResize);
+      return () => { clearTimeout(timer); window.removeEventListener("resize", onResize); };
+    }, [sheetReady, playing]);
 
     /* ---- microphone ---- */
     function toggleMic() {
@@ -1603,7 +1776,7 @@
     /* ---- derived readouts ---- */
     const r = range();
     const pos = model ? C.barBeat(model, qRef.current) : null;
-    const counting = playing && countdownRef.current > 0.02;
+    const counting = playing && countdownRef.current > 0;
     const scale = tempoPct / 100;
     const nowBpm = model ? C.bpmAt(model, qRef.current) * scale : 0;
     const elapsedSec = model ? C.secAt(model, qRef.current, scale) - C.secAt(model, r.a, scale) : 0;
@@ -1646,7 +1819,7 @@
                 <small>MusicXML (.musicxml, .xml), compressed MusicXML (.mxl) and Standard MIDI (.mid). Files from MuseScore, Sibelius, Finale, CPDL and the Sheet to MIDI tool work.</small>
               </div>
               <input ref=${fileInput} type="file" accept=".musicxml,.xml,.mxl,.mid,.midi" style=${{ display: "none" }}
-                onChange=${(e) => loadFile(e.target.files[0])} />
+                onChange=${(e) => { loadFile(e.target.files[0]); e.target.value = ""; }} />
               ${err && html`<div className="cpt-errbox">${err}</div>`}
               <p className="cpt-note" style=${{ marginTop: 10 }}>
                 No score at hand? <a href="/miscellaneous/tools/sheet-to-midi.html">Sheet to MIDI</a> turns a PDF
@@ -1747,13 +1920,14 @@
                   <button className="tool-btn" onClick=${rewind}>${ToolIcons.el("reset")}Back to start</button>
                   <span className="cpt-clock">
                     ${counting
-                      ? html`<span className="cpt-countin">count-in ${Math.ceil(countdownRef.current * C.bpmAt(model, r.a) * scale / 60)}</span>`
+                      ? html`<span className="cpt-countin">count-in ${countdownRef.current}</span>`
                       : "bar " + (pos ? pos.number : "1") + " · beat " + (pos ? pos.beat : 1)}
                   </span>
                   <span className="cpt-note">
                     ${fmtSec(elapsedSec)} / ${fmtSec(totalSec)} · ${Math.round(nowBpm)} bpm
                   </span>
                 </div>
+                ${err && html`<div className="cpt-errbox" style=${{ margin: "0 0 12px" }}>${err}</div>`}
                 <div className="cpt-grid">
                   <${Field} label=${"Tempo " + tempoPct + "%"}>
                     <input type="range" min="40" max="140" step="5" value=${tempoPct}
@@ -1783,12 +1957,10 @@
                       <button className=${"lang-seg" + (loopOn ? " active" : "")} onClick=${() => setLoopOn(true)}>on</button>
                     </div>
                   <//>
-                  <${Field} label=${"Bars " + loopFrom + " to " + loopTo}>
+                  <${Field} label=${"Bars " + Math.min(loopFrom, loopTo) + " to " + Math.max(loopFrom, loopTo)}>
                     <div className="cpt-row" style=${{ gap: 6 }}>
-                      <input type="number" min="1" max=${model.measures.length} value=${loopFrom}
-                        onChange=${(e) => setLoopFrom(Math.max(1, Math.min(model.measures.length, +e.target.value || 1)))} />
-                      <input type="number" min="1" max=${model.measures.length} value=${loopTo}
-                        onChange=${(e) => setLoopTo(Math.max(1, Math.min(model.measures.length, +e.target.value || 1)))} />
+                      <${BarInput} max=${model.measures.length} value=${loopFrom} onChange=${setLoopFrom} />
+                      <${BarInput} max=${model.measures.length} value=${loopTo} onChange=${setLoopTo} />
                     </div>
                   <//>
                 </div>
@@ -1823,6 +1995,7 @@
                       ignore octaves
                     </label>
                   `}
+                  ${(micState === "off" || micState === "on") && html`<span className="cpt-note">Wear headphones, or the pitch feedback may react to the playback instead of your voice.</span>`}
                 </div>
                 ${micState === "on" && html`
                   <div>
@@ -1860,8 +2033,12 @@
                 <div className="cpt-card">
                   <h2>Notation</h2>
                   ${!sheetReady && html`<p className="cpt-note">Rendering the score…</p>`}
-                  <div className="cpt-sheet" ref=${sheetRef}>
-                    <div className="cpt-osmd" ref=${osmdDivRef}>
+                  ${sheetReady === "error" && html`<p className="cpt-note">The notation could not be displayed. Playback and the piano roll still work.</p>`}
+                  <div className="cpt-sheet" ref=${sheetRef} style=${{ display: sheetReady === "error" ? "none" : "block" }}>
+                    <!-- min-width: the paper stays under a score that is wider than the pane until it is laid out again -->
+                    <div className="cpt-osmd" style=${{ minWidth: playing ? "min-content" : 0 }}>
+                      <!-- the renderer empties its container, so the frame sits next to it -->
+                      <div ref=${osmdDivRef}></div>
                       <div className="cpt-hl" ref=${hlRef} style=${{ display: "none" }}></div>
                     </div>
                   </div>
