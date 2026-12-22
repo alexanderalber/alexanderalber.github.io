@@ -3026,6 +3026,26 @@
           return f;
         })(),
         toDisplay: toDisplay,
+        /* The same model with its group priors rewritten. Slot for slot the same
+           parameters, see followGroups. */
+        twin: function () {
+          return compileModel(src, data, Object.assign({}, opts, { nonCentred: true }));
+        },
+        /* The group priors that read a data column: the column's value per level,
+           and whether the block is sampled as itself or rebuilt from offsets. */
+        groupReads: (function () {
+          var out = [];
+          blocks.forEach(function (b8, i12) {
+            var ls8 = b8.vec && priorFns[i12].levels;
+            if (ls8) out.push({ name: b8.name, index: b8.index, cols: ls8.cols, sampled: true });
+          });
+          dispBlocks.forEach(function (db8) {
+            var ix8 = vecSpec[db8.to] ? vecSpec[db8.to].index : null;
+            if (db8.levels) out.push({ name: db8.from, index: ix8, cols: db8.levels.cols, sampled: false });
+          });
+          return out;
+        })(),
+        rebuilt: dispBlocks.map(function (db9) { return { at: db9.at, K: db9.K }; }),
         /* The flat display names, one per slot: "a[Berlin]" where the model
            says a[cid]. The names as WRITTEN are in blocks. */
         names: pinfo.map(function (pi4) { return pi4.name; }),
@@ -7715,6 +7735,17 @@
       var draws = opts.draws || 800;
       var lkG, smG;
 
+      /* With a group index on the axis, a column that describes the group moves
+         with it. Kept at its row value it would pair group 3 with the u of group
+         7, a group that does not exist. */
+      var reads = model.groupReads || [], ofLevel = {};
+      reads.forEach(function (q) {
+        if (q.index !== xname) return;
+        Object.keys(q.cols).forEach(function (c) { if (c !== xname) ofLevel[c] = q.cols[c]; });
+      });
+      var moved = reads.filter(function (q) { return q.index !== xname && q.cols[xname]; });
+      var nameOf = function (q) { return q.name + '[' + q.index + ']'; };
+
       /* Ein Binomialmodell wird als Anteil gezeichnet. Geteilt wird schon in
          der Simulation, jede Zaehlung durch ihre eigene Versuchszahl. Das
          fertige Band durch den Mittelwert zu teilen ergab bei ungleichen
@@ -7740,6 +7771,8 @@
           var a = new Float64Array(GN), kk;
           if (c === xname) {
             for (kk = 0; kk < GN; kk++) a[kk] = xs[kk];
+          } else if (ofLevel[c]) {
+            for (kk = 0; kk < GN; kk++) a[kk] = ofLevel[c][xs[kk] - 1];
           } else {
             var ref = refValue(cols[c], isIdx(c) || (lvAll && lvAll[c]));
             /* Eine Versuchszahl ist eine ganze Zahl, auch im Mittel. */
@@ -7848,6 +7881,8 @@
               var a = new Float64Array(nUse), rr;
               for (rr = 0; rr < nUse; rr++) a[rr] = xv;
               ncb[c] = a;
+            } else if (ofLevel[c]) {
+              ncb[c] = new Float64Array(nUse).fill(ofLevel[c][xv - 1]);
             } else {
               ncb[c] = baseCols[c];
             }
@@ -7917,9 +7952,58 @@
            ist die Versuchszahl hinter dem Band des festen Modus, sofern die
            Zeilen verschiedene haben. */
         proportion: !!tr,
+        /* Group parameters whose prior reads the column on the axis: those that
+           move with it, and those that stay at their estimates. */
+        follows: moved.filter(function (q) { return !q.sampled; }).map(nameOf),
+        held: moved.filter(function (q) { return q.sampled; }).map(nameOf),
         trialsAt: trialsAt,
         trialsRange: tr ? [trLo, trHi] : null
       };
+    }
+
+    /* What an effect grid should do with a group prior that reads a column, as in
+       a[g] ~ dnorm(g0 + g1*u, tau), when u moves along the axis.
+
+       Sampled as itself, a is a fixed number per draw, and the curve over u is
+       flat: the effect of u sits in the prior, which nothing on the plot reads.
+       Rebuilt from offsets, a = g0 + g1*u + z*tau, the curve follows u. Same
+       posterior, two pictures. The second one runs the model forward, which is
+       what a change of u means in it: a group with another u has another a. So
+       the plot always draws that one. The draws of a are turned into their
+       offsets, and the rewritten twin of the model evaluates them.
+
+       Returns { model, samples }, unchanged where there is nothing to follow. A
+       prior that is never rewritten (not dnorm, see nonCentre) stays as it is;
+       effectGrid names it in "held". */
+    function followGroups(model, samples) {
+      var same = { model: model, samples: samples };
+      if (model.nonCentred || !model.groupReads || !model.groupReads.length) return same;
+      var twin = model.twin();
+      if (!twin.rebuilt.length || twin.displayNames.join('\n') !== model.displayNames.join('\n')) return same;
+      var P = samples.P, raw = Float64Array.from(samples.raw);
+      var th = new Float64Array(P), probe = new Float64Array(P), lo = new Float64Array(P), hi = new Float64Array(P);
+      for (var s = 0; s < samples.S; s++) {
+        var i, j, pass;
+        for (i = 0; i < P; i++) th[i] = samples.raw[s * P + i];
+        /* An offset of 0 shows the mean of the prior and an offset of 1 adds one
+           spread, so two probes give both. A prior can read another group, hence
+           one pass per block: after that every order has settled. */
+        for (pass = 0; pass < twin.rebuilt.length; pass++) {
+          twin.rebuilt.forEach(function (b) {
+            probe.set(th);
+            for (j = 0; j < b.K; j++) probe[b.at + j] = 0;
+            twin.toDisplay(probe, lo);
+            for (j = 0; j < b.K; j++) probe[b.at + j] = 1;
+            twin.toDisplay(probe, hi);
+            for (j = b.at; j < b.at + b.K; j++) {
+              var z = (samples.raw[s * P + j] - lo[j]) / (hi[j] - lo[j]);
+              th[j] = isFinite(z) ? z : 0;
+            }
+          });
+        }
+        raw.set(th, s * P);
+      }
+      return { model: twin, samples: Object.assign({}, samples, { raw: raw }) };
     }
 
     /* Die ersten k Spalten jeder Ziehung, wenn die Auswertung mehr geliefert
@@ -7979,6 +8063,11 @@
       try {
         cands = model.spec().columns || [];
       } catch (e) { return out; }
+      try {
+        var fol = followGroups(model, thinSamples(samples, 200));
+        model = fol.model;
+        samples = fol.samples;
+      } catch (e) { /* the plot then keeps the groups at their estimates and says so */ }
       model.outcomes.forEach(function (o) {
         var sp = model.likeSpec(o);
         if (!sp.muNode) return;
@@ -8288,7 +8377,7 @@
       linkNode: linkNode, levelDraws: levelDraws,
       simOutcome: simOutcome, priorPredictive: priorPredictive,
       binomTrials: binomTrials, predictions: predictions,
-      effectGrid: effectGrid, effectGrids: effectGrids, refValue: refValue,
+      effectGrid: effectGrid, effectGrids: effectGrids, followGroups: followGroups, refValue: refValue,
       summarizeDraws: summarizeDraws,
       logLikMatrix: logLikMatrix, waic: waic, waicParts: waicParts, psis: psis, gpdFit: gpdFit,
       comparable: comparable, compareFits: compareFits,
@@ -10456,6 +10545,12 @@
                   effect for one average case. The band is narrower because it leaves out the
                   variation in everything else.`}
             ${' '}
+            ${grid.follows && grid.follows.length ? html`The prior of ${grid.follows.join(' and ')}
+              depends on ${xname}, so ${grid.follows.join(' and ')} moves along too. The curve shows
+              what to expect from a group with that ${xname}.${' '}` : null}
+            ${grid.held && grid.held.length ? html`The prior of ${grid.held.join(' and ')} depends
+              on ${xname}, but this plot keeps ${grid.held.join(' and ')} at its estimates. That part
+              of the effect is missing from the curve.${' '}` : null}
             The circles are the real rows and do not move with that choice. A point can sit well off
             the curve where another predictor pushes it.
           </p>
