@@ -19,6 +19,12 @@
  * caller that does not ask for it, and the color extractor does not.
  * rescueVivid() carries the long version.
  *
+ * Added 2026-12-23 for the color extractor's Exact mode: scatterSample(), which
+ * picks single pixels of the original instead of scaling it down, and the
+ * opt-in realPixels: true, which names each cluster by a value that occurs in
+ * the sample and measures the shares against the listed colors. Off by default,
+ * so pixel2vector keeps its palettes byte for byte.
+ *
  * Plain script, no imports, no DOM: images are ImageData-like plain objects
  * {width, height, data} with RGBA bytes. Everything hangs off
  * globalThis.ColorCore, which makes it loadable with <script src> in the page,
@@ -45,8 +51,8 @@
        still missing at k=6 despite covering 9.5 % of the image. Weighting a and b
        makes colorfulness count for as much as brightness. Greyscale images are
        unaffected (a = b = 0 there); it only changes which of two competing splits
-       wins. Applied to the clustering only - the reported colors are still real
-       pixel values. */
+       wins. Applied to the clustering only - the reported colors are taken from
+       the unweighted pixels. */
     var CHROMA_WEIGHT = 2;
     /* Default weights of the three perceptual axes, as {l, c, h}. The pair
        (c = h = CHROMA_WEIGHT) reproduces the older single-slider behaviour
@@ -127,6 +133,103 @@
       return Math.min(1, Math.sqrt(MAX_PX / (w * h)));
     }
 
+    /* A sample made of real pixels. Scaling an image down averages neighbours, so
+       text, dithering and pixel art turn into mixed colors that are nowhere in
+       the file. Taking every n-th pixel avoids that but has a trap of its own: on
+       a pattern whose period matches the step it only ever sees one phase, and a
+       checkerboard comes out as a single color. So the image is divided into as
+       many cells as the scaled copy would have pixels, and each cell contributes
+       one pixel at a random place inside it (stratified, jittered sampling). The
+       place is drawn on the continuous cell, not on its whole pixels: cells are
+       rarely a whole number of pixels wide, and only this way does every pixel
+       have the same chance. Deterministic, seeded from the dimensions. An image
+       at or below MAX_PX is returned pixel for pixel.
+       read(x, y, w, h) has to return the RGBA bytes of that rectangle of the
+       original. It is called block by block, so a large photo never has to be
+       in memory as one buffer. Returns what samplePixels() takes, plus `blend`:
+       one flag per sampled pixel, see isBlend(). */
+    var SCATTER_BLOCK = 1024;
+    var BLEND_CONTRAST = 24;   // neighbours closer than this (8-bit levels) make no edge
+    var BLEND_TOLERANCE = 6;   // how far off the straight line a blend may sit
+
+    /* Is pixel p an antialiased edge pixel, that is a mix of the two pixels on
+       either side of it? step is the byte distance to one neighbour (4 for left and
+       right, the row length for up and down). Text needs this: at 16 px the shades
+       along the letters' edges are each about as frequent as the text color itself,
+       and nobody would call them the color of the text. */
+    function isBlend(px, p, step) {
+      var a = p - step, b = p + step;
+      if (px[a + 3] < 128 || px[b + 3] < 128) return false;
+      var d0 = px[b] - px[a], d1 = px[b + 1] - px[a + 1], d2 = px[b + 2] - px[a + 2];
+      if (Math.max(Math.abs(d0), Math.abs(d1), Math.abs(d2)) < BLEND_CONTRAST) return false;
+      var e0 = px[p] - px[a], e1 = px[p + 1] - px[a + 1], e2 = px[p + 2] - px[a + 2];
+      var t = (e0 * d0 + e1 * d1 + e2 * d2) / (d0 * d0 + d1 * d1 + d2 * d2);
+      if (t < 0.03 || t > 0.97) return false;
+      return Math.max(Math.abs(e0 - t * d0), Math.abs(e1 - t * d1), Math.abs(e2 - t * d2)) <= BLEND_TOLERANCE;
+    }
+
+    function scatterSample(width, height, read) {
+      var s = scaleFor(width, height);
+      var w = Math.max(1, Math.round(width * s)), h = Math.max(1, Math.round(height * s));
+      var sx = width / w, sy = height / h;
+      var cols = Math.max(1, Math.floor(SCATTER_BLOCK / sx));
+      var rows = Math.max(1, Math.floor(SCATTER_BLOCK / sy));
+      var rnd = mulberry32((width * 73856093) ^ (height * 19349663));
+      var out = new Uint8ClampedArray(w * h * 4), blend = new Uint8Array(w * h);
+      for (var r0 = 0; r0 < h; r0 += rows) {
+        var r1 = Math.min(h, r0 + rows);
+        var y0 = Math.floor(r0 * sy), y1 = Math.min(height, Math.ceil(r1 * sy));
+        for (var c0 = 0; c0 < w; c0 += cols) {
+          var c1 = Math.min(w, c0 + cols);
+          var x0 = Math.floor(c0 * sx), x1 = Math.min(width, Math.ceil(c1 * sx));
+          // one pixel more on every side, for the neighbours isBlend() looks at
+          var ox = Math.max(0, x0 - 1), oy = Math.max(0, y0 - 1);
+          var bw = Math.min(width, x1 + 1) - ox, bh = Math.min(height, y1 + 1) - oy;
+          var px = read(ox, oy, bw, bh);
+          for (var cy = r0; cy < r1; cy++) {
+            for (var cx = c0; cx < c1; cx++) {
+              var x = Math.min(x1 - 1, Math.floor((cx + rnd()) * sx)) - ox;
+              var y = Math.min(y1 - 1, Math.floor((cy + rnd()) * sy)) - oy;
+              var p = (y * bw + x) * 4, q = (cy * w + cx) * 4;
+              out[q] = px[p]; out[q + 1] = px[p + 1]; out[q + 2] = px[p + 2]; out[q + 3] = px[p + 3];
+              if ((x > 0 && x < bw - 1 && isBlend(px, p, 4)) ||
+                  (y > 0 && y < bh - 1 && isBlend(px, p, bw * 4))) blend[cy * w + cx] = 1;
+            }
+          }
+        }
+      }
+      settlePartial(out);
+      return { width: w, height: h, data: out, blend: blend };
+    }
+
+    /* A canvas stores colors multiplied by their opacity, so a half-transparent
+       pixel comes back rounded, off by up to one level per channel. The soft edge
+       of a logo on a transparent ground would then add colors like #e20512 next to
+       the real #e30613. Such a pixel takes the most frequent opaque color within
+       one level, if there is one. */
+    function settlePartial(data) {
+      var opaque = new Map(), partial = [], i, v;
+      for (i = 0; i < data.length; i += 4) {
+        if (data[i + 3] === 255) {
+          v = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+          opaque.set(v, (opaque.get(v) || 0) + 1);
+        } else if (data[i + 3] >= 128) partial.push(i);
+      }
+      if (!opaque.size) return;
+      partial.forEach(function (at) {
+        var best = -1, bn = 0;
+        for (var r = Math.max(0, data[at] - 1); r <= Math.min(255, data[at] + 1); r++) {
+          for (var g = Math.max(0, data[at + 1] - 1); g <= Math.min(255, data[at + 1] + 1); g++) {
+            for (var b = Math.max(0, data[at + 2] - 1); b <= Math.min(255, data[at + 2] + 1); b++) {
+              var cnt = opaque.get((r << 16) | (g << 8) | b) || 0;
+              if (cnt > bn) { bn = cnt; best = (r << 16) | (g << 8) | b; }
+            }
+          }
+        }
+        if (best >= 0) { data[at] = best >> 16; data[at + 1] = (best >> 8) & 255; data[at + 2] = best & 255; }
+      });
+    }
+
     /* img: {data: Uint8ClampedArray RGBA, width, height} - an ImageData or any
        stand-in. Pixels with alpha < 128 are dropped: a transparent logo would
        otherwise be reported as mostly "the color of nothing". */
@@ -135,6 +238,7 @@
       var data = img.data;
       var lab = new Float32Array(n * 3);
       var rgb = new Uint8Array(n * 3);
+      var blend = img.blend ? new Uint8Array(n) : null;   // only from scatterSample()
       var k = 0;
       for (var i = 0; i < n; i++) {
         var p = i * 4;
@@ -142,9 +246,12 @@
         var r = data[p], g = data[p + 1], b = data[p + 2];
         rgb[k * 3] = r; rgb[k * 3 + 1] = g; rgb[k * 3 + 2] = b;
         rgbToOklab(r, g, b, lab, k * 3);
+        if (blend) blend[k] = img.blend[i];
         k++;
       }
-      return { lab: lab.subarray(0, k * 3), rgb: rgb.subarray(0, k * 3), count: k };
+      var out = { lab: lab.subarray(0, k * 3), rgb: rgb.subarray(0, k * 3), count: k };
+      if (blend) out.blend = blend.subarray(0, k);
+      return out;
     }
 
     /* ---------- k-means (Lloyd), k-means++ init. O(n*k*i) ------------------
@@ -419,6 +526,81 @@
       return [best.r / best.n, best.g / best.n, best.b / best.n];
     }
 
+    /* One value per cluster that occurs in the sample. representative() answers
+       with the mean of a 5-bit bin, which on white with a faint shadow is a
+       color just below white that no pixel has.
+       In flat artwork, text and dithering a few exact values carry the cluster. If
+       the most frequent one reaches REAL_REPEAT of it, the exact values compete
+       directly. With edge pixels marked (`blend`, from scatterSample), they are
+       ranked by their pixels off the edges, but only among values at least half as
+       frequent as the top one: a blend should lose against a text color of
+       similar size, not against a speck.
+       On a photo hardly any value repeats, and the count of a single one is chance.
+       There the most frequent bin decides, as in representative(), and the pixel
+       value in it that is most frequent, then closest to the bin's mean, stands
+       for it.
+       owner[i] is the index into `clusters` that pixel i belongs to. */
+    var REAL_REPEAT = 0.1;
+    function realColors(rgb, n, clusters, owner, blend) {
+      var values = clusters.map(function () { return new Map(); });
+      for (var i = 0; i < n; i++) {
+        var v = (rgb[i * 3] << 16) | (rgb[i * 3 + 1] << 8) | rgb[i * 3 + 2];
+        var m = values[owner[i]], e = m.get(v);
+        if (!e) { e = { v: v, n: 0, solid: 0 }; m.set(v, e); }
+        e.n++;
+        if (!blend || !blend[i]) e.solid++;
+      }
+      return clusters.map(function (c, ci) {
+        var top = 0, total = 0, best = null;
+        values[ci].forEach(function (e) { total += e.n; if (e.n > top) top = e.n; });
+        if (top >= total * REAL_REPEAT) {
+          values[ci].forEach(function (e) {
+            if (e.n * 2 < top) return;
+            if (!best || e.solid > best.solid || (e.solid === best.solid && e.n > best.n)) best = e;
+          });
+        } else {
+          var key = -1, bin = null, bd = Infinity;
+          c.bins.forEach(function (b, k) { if (!bin || b.n > bin.n) { bin = b; key = k; } });
+          values[ci].forEach(function (e) {
+            var r = e.v >> 16, g = (e.v >> 8) & 255, b = e.v & 255;
+            if ((((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)) !== key) return;
+            var dr = r - bin.r / bin.n, dg = g - bin.g / bin.n, db = b - bin.b / bin.n;
+            var d = dr * dr + dg * dg + db * db;
+            if (!best || e.n > best.n || (e.n === best.n && d < bd)) { best = e; bd = d; }
+          });
+        }
+        return [best.v >> 16, (best.v >> 8) & 255, best.v & 255];
+      });
+    }
+
+    /* The palette for realPixels: real colors, and shares that belong to them. The
+       size of a k-means group says how many pixels are near its centroid, and the
+       real color standing for the group can sit well away from that. So every
+       sample pixel is counted for the listed color it is nearest to, which is what
+       quantize() paints. Only the counts and the order come from this pass; the
+       colors are fixed before it. None can end up empty, because each listed color
+       is itself a pixel of the sample. */
+    function realPalette(lab, rgb, n, clusters, owner, blend) {
+      var cols = realColors(rgb, n, clusters, owner, blend), k = cols.length;
+      var plab = new Float32Array(k * 3), counts = new Int32Array(k);
+      cols.forEach(function (c, i) { rgbToOklab(c[0], c[1], c[2], plab, i * 3); });
+      for (var p = 0; p < n; p++) {
+        counts[nearestIndex(lab[p * 3], lab[p * 3 + 1], lab[p * 3 + 2], plab, k)]++;
+      }
+      var order = cols.map(function (c, i) { return i; });
+      order.sort(function (a, b) { return counts[b] - counts[a]; });
+      return {
+        clusters: order.map(function (i) { return clusters[i]; }),
+        palette: order.map(function (i) {
+          return {
+            hex: hex(cols[i][0], cols[i][1], cols[i][2]),
+            share: counts[i] / n,
+            lab: [plab[i * 3], plab[i * 3 + 1], plab[i * 3 + 2]]
+          };
+        })
+      };
+    }
+
     function labDist(a, b) {
       var dl = a.lab[0] - b.lab[0], da = a.lab[1] - b.lab[1], db = a.lab[2] - b.lab[2];
       return Math.sqrt(dl * dl + da * da + db * db);
@@ -552,7 +734,10 @@
     /* Analyse a sample that was taken once. Split out of extract() so a whole
        ladder of k values can share one sampling pass - sampling is ~3 ms and was
        being redone for every k. `sampled` is what samplePixels() returned.
-       opts: {k: "auto" | number, mode: "exact" | "average", seed, minShare} */
+       opts: {k: "auto" | number, mode: "exact" | "average", seed, minShare,
+       realPixels}. realPixels only concerns the exact mode; see realPalette().
+       Do not combine it with vividRescue: a rescued cluster is named by its
+       centroid, and realPixels would name it by its most frequent shade. */
     function analyse(sampled, opts, seedBase) {
       opts = opts || {};
       var t0 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
@@ -634,13 +819,35 @@
         clusters = reconcile(lab, rgb, n, clusters);
       }
 
-      clusters.sort(function (a, b) { return b.count - a.count; });
-      var palette = clusters.map(function (c) {
-        var col = (mode === 'average' || c.pinned)
-          ? oklabToRgb(c.lab[0], c.lab[1], c.lab[2])
-          : representative(c.bins);
-        return { hex: hex(col[0], col[1], col[2]), share: c.count / n, lab: c.lab.slice() };
-      });
+      var palette;
+      if (opts.realPixels && mode === 'exact') {
+        /* Which cluster does each pixel belong to? After reconcile() that is the
+           nearest one; otherwise it is the k-means assignment, renumbered because
+           buildClusters skips empty clusters. */
+        var owner = new Int32Array(n), i4;
+        if (kSetting === 'auto') {
+          var clabs = new Float32Array(clusters.length * 3);
+          clusters.forEach(function (c, i) { clabs.set(c.lab, i * 3); });
+          for (i4 = 0; i4 < n; i4++) {
+            owner[i4] = nearestIndex(lab[i4 * 3], lab[i4 * 3 + 1], lab[i4 * 3 + 2], clabs, clusters.length);
+          }
+        } else {
+          var renum = new Int32Array(kRun);
+          for (var z4 = 0, at = 0; z4 < kRun; z4++) renum[z4] = km.counts[z4] ? at++ : -1;
+          for (i4 = 0; i4 < n; i4++) owner[i4] = renum[km.assign[i4]];
+        }
+        var real = realPalette(lab, rgb, n, clusters, owner, sampled.blend);
+        clusters = real.clusters;
+        palette = real.palette;
+      } else {
+        clusters.sort(function (a, b) { return b.count - a.count; });
+        palette = clusters.map(function (c) {
+          var col = (mode === 'average' || c.pinned)
+            ? oklabToRgb(c.lab[0], c.lab[1], c.lab[2])
+            : representative(c.bins);
+          return { hex: hex(col[0], col[1], col[2]), share: c.count / n, lab: c.lab.slice() };
+        });
+      }
       return {
         palette: palette,
         n: n,
@@ -656,7 +863,7 @@
       return ((img.width * 73856093) ^ (img.height * 19349663) ^ n) >>> 0;
     }
 
-    /* opts: {k, mode, seed, minShare, vividRescue}. Returns {palette, n, ms,
+    /* opts: {k, mode, seed, minShare, vividRescue, realPixels}. Returns {palette, n, ms,
        flatness, clusters, assign}; `assign` and `clusters` are kept because a
        vectorizer would otherwise have to re-guess the same palette.
        vividRescue is off unless asked for; see rescueVivid() for what it does. */
@@ -676,7 +883,7 @@
         var r = analyse(sampled, {
           k: k, mode: base.mode, minShare: base.minShare,
           chromaWeight: base.chromaWeight, axisWeights: base.axisWeights,
-          vividRescue: base.vividRescue, seed: seed
+          vividRescue: base.vividRescue, realPixels: base.realPixels, seed: seed
         }, seed);
         r.k = k;
         return r;
@@ -935,7 +1142,7 @@
       rgbToOklab: rgbToOklab, oklabToRgb: oklabToRgb, hex: hex, mulberry32: mulberry32,
       RESCUE_CHROMA: RESCUE_CHROMA, RESCUE_MIN_SHARE: RESCUE_MIN_SHARE,
       rescueBudget: rescueBudget, rescueMinBin: rescueMinBin,
-      scaleFor: scaleFor, samplePixels: samplePixels, kmeans: kmeans,
+      scaleFor: scaleFor, scatterSample: scatterSample, samplePixels: samplePixels, kmeans: kmeans,
       lloyd: lloyd, rescueVivid: rescueVivid,
       buildClusters: buildClusters, representative: representative, labDist: labDist,
       refine: refine, reconcile: reconcile, flatness: flatness,

@@ -214,10 +214,158 @@
     </div>
   </main>
 
+  <!-- The parts of this page that Node can test (notes/dev/color.test.mjs reads
+       this block by its id): no DOM, no React. Everything about color itself is
+       in /assets/js/color-core.js. -->
+  <script id="cxcore">
+  window.CxCore = (function () {
+    'use strict';
+
+    /* ---------- loading: the last chosen file wins ------------------------- */
+    /* Decoding takes as long as the picture is large, so results can arrive in a
+       different order than the files were chosen. Every load takes a number per
+       slot; a result whose number is no longer the latest is closed and reported
+       as null, and so is its failure. */
+    function createLoader(decode) {
+      const latest = {};
+      const take = slot => (latest[slot] = (latest[slot] || 0) + 1);
+      return {
+        cancel: take,
+        load(slot, source) {
+          const mine = take(slot);
+          return decode(source).then(
+            bitmap => {
+              if (latest[slot] === mine) return { bitmap };
+              bitmap.close();
+              return null;
+            },
+            error => (latest[slot] === mine ? { error } : null)
+          );
+        }
+      };
+    }
+
+    /* ---------- the ladder run --------------------------------------------- */
+    /* One run at a time, one task per rung, published in one go. o.want() says
+       what should be on screen right now: {image, mode, wKey, ...}. Before every
+       task the run compares that with what it started for. If anything has moved
+       on, it stops there, publishes nothing and starts over with the current
+       state, so a palette can never end up under another image or setting.
+       o: {want, begin(want) -> sample, step(sample, want, i) -> rung, count,
+           publish(rungs), busy(bool), fail(error), defer(fn)} */
+    function createLadderRun(o) {
+      let running = false;
+      function start() {
+        if (running) return;              // the run in flight notices by itself
+        const want = o.want();
+        if (!want.image) { o.busy(false); return; }
+        let sample = null;
+        const rungs = [];
+        const current = () => {
+          const now = o.want();
+          return now.image === want.image && now.mode === want.mode && now.wKey === want.wKey;
+        };
+        function task() {
+          if (!current()) { running = false; start(); return; }
+          try {
+            if (!sample) sample = o.begin(want);
+            else rungs.push(o.step(sample, want, rungs.length));
+          } catch (err) {
+            running = false;
+            o.busy(false);
+            o.fail(err);
+            return;
+          }
+          if (rungs.length < o.count) { o.defer(task); return; }
+          running = false;
+          o.publish(rungs);
+          o.busy(false);
+        }
+        running = true;
+        o.busy(true);
+        o.defer(task);
+      }
+      return { start };
+    }
+
+    /* ---------- files ------------------------------------------------------- */
+    /* Some systems hand over a file without a MIME type (HEIC is the common case),
+       so the extension counts as well. */
+    const IMAGE_EXT = /\.(png|apng|jpe?g|jfif|gif|webp|avif|bmp|ico|svg|heic|heif|tiff?)$/i;
+    function isImageFile(f) {
+      return /^image\//.test(f.type || '') || IMAGE_EXT.test(f.name || '');
+    }
+    function isSvg(f) {
+      return /^image\/svg/.test(f.type || '') || (!f.type && /\.svg$/i.test(f.name || ''));
+    }
+
+    /* ---------- SVG size ---------------------------------------------------- */
+    /* A vector file has no pixels of its own, so it needs a size to be drawn at.
+       Its own width and height come first, then the shape of its viewBox, then
+       300 x 150, the CSS default. Percentages and em say nothing without a page
+       around them and count as missing. Small files are drawn larger: at 16 px an
+       icon is mostly the blended pixels along its edges. */
+    const SVG_MIN = 1000, SVG_MAX = 4000;
+    const UNIT = { '': 1, px: 1, pt: 4 / 3, pc: 16, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6 };
+    function svgLength(v) {
+      const m = /^\s*\+?(\d*\.?\d+(?:e[+-]?\d+)?)\s*([a-z%]*)\s*$/i.exec(v == null ? '' : String(v));
+      const f = m && UNIT[m[2].toLowerCase()];
+      const px = f ? m[1] * f : 0;
+      return px > 0 && isFinite(px) ? px : null;
+    }
+    function svgFrame(width, height, viewBox) {
+      const box = (viewBox || '').trim().split(/[\s,]+/).map(Number);
+      const hasBox = box.length === 4 && box.every(isFinite) && box[2] > 0 && box[3] > 0;
+      let w = svgLength(width), h = svgLength(height);
+      if (hasBox) {
+        if (!w && !h) { w = box[2]; h = box[3]; }
+        else if (!w) w = h * box[2] / box[3];
+        else if (!h) h = w * box[3] / box[2];
+      }
+      w = w || 300;
+      h = h || 150;
+      const long = Math.max(w, h);
+      const s = Math.min(SVG_MAX, Math.max(SVG_MIN, long)) / long;
+      return {
+        width: Math.max(1, Math.round(w * s)),
+        height: Math.max(1, Math.round(h * s)),
+        // without a viewBox the drawing would keep its size inside a larger frame
+        viewBox: hasBox ? viewBox : '0 0 ' + w + ' ' + h
+      };
+    }
+
+    /* ---------- paste -------------------------------------------------------- */
+    /* Is this an element where Ctrl+V means "insert text"? A range slider is an
+       INPUT too and keeps the focus after a drag. */
+    const NO_TEXT = /^(range|checkbox|radio|button|submit|reset|file|color|image)$/i;
+    function takesText(el) {
+      if (!el) return false;
+      if (el.isContentEditable) return true;
+      const tag = el.tagName || '';
+      return /^(TEXTAREA|SELECT)$/.test(tag) || (tag === 'INPUT' && !NO_TEXT.test(el.type || 'text'));
+    }
+
+    /* ---------- the saved palette -------------------------------------------- */
+    /* One color per entry: lab is the OKLab value of the hex, never the average of
+       the pixel group behind it. C is ColorCore. */
+    function savedEntries(C, palette) {
+      const labs = C.paletteLab(palette);
+      return palette.map((c, i) => ({
+        hex: c.hex,
+        share: Number(c.share.toFixed(4)),
+        lab: [labs[i * 3], labs[i * 3 + 1], labs[i * 3 + 2]]
+      }));
+    }
+
+    return { createLoader, createLadderRun, isImageFile, isSvg, svgFrame, takesText, savedEntries };
+  })();
+  </script>
+
   <script id="app">
-    const { useState, useRef, useEffect, useCallback } = React;
+    const { useState, useRef, useEffect, useCallback, useMemo } = React;
     const html = htm.bind(React.createElement);
     const C = window.ColorCore;
+    const Cx = window.CxCore;
 
     // One band per clustering. No auto mode: picking the number of colors is the
     // interesting judgement, and the ladder shows what each choice costs.
@@ -225,7 +373,7 @@
     // "Mode" and "centroid" are implementation vocabulary. Name the modes after
     // what you can see in the result instead.
     const MODES = [
-      { id: 'exact', label: 'Exact', hint: 'Most frequent real pixel color. Best for logos, flat design, screenshots, illustrations.' },
+      { id: 'exact', label: 'Exact', hint: 'A common pixel color from each group, exactly as it occurs in the image. Best for logos, flat design, screenshots, illustrations.' },
       { id: 'average', label: 'Averaged', hint: 'Average color of each group of pixels. Best for photos, gradients, textures, film stills.' }
     ];
     const FLAT_HINT = 0.7; // above this the histogram looks like flat artwork
@@ -284,8 +432,9 @@
       return r + 'x';
     }
 
-    /* Downsample to <= MAX_PX and read the pixels back. willReadFrequently keeps
-       Chrome from warning and from putting getImageData on the slow path. */
+    /* The sample for Averaged: downscale to <= MAX_PX and read the pixels back.
+       willReadFrequently keeps Chrome from warning and from putting getImageData on
+       the slow path. */
     function imageDataFrom(bitmap) {
       const scale = C.scaleFor(bitmap.width, bitmap.height);
       const w = Math.max(1, Math.round(bitmap.width * scale));
@@ -295,6 +444,68 @@
       const ctx = cv.getContext('2d', { willReadFrequently: true });
       ctx.drawImage(bitmap, 0, 0, w, h);
       return ctx.getImageData(0, 0, w, h);
+    }
+
+    /* The sample for Exact: single pixels of the original, because the downscaled
+       copy above contains mixed colors that are nowhere in the picture. The
+       original is read in blocks through one small canvas, so a 48 MP photo does
+       not need a 48 MP buffer. */
+    function pixelsFrom(bitmap) {
+      const cv = document.createElement('canvas');
+      let ctx = null;
+      return C.scatterSample(bitmap.width, bitmap.height, (x, y, w, h) => {
+        if (!ctx || cv.width < w || cv.height < h) {
+          cv.width = Math.max(cv.width, w); cv.height = Math.max(cv.height, h);
+          ctx = cv.getContext('2d', { willReadFrequently: true });
+          ctx.imageSmoothingEnabled = false;
+        }
+        ctx.clearRect(0, 0, w, h);
+        ctx.drawImage(bitmap, x, y, w, h, 0, 0, w, h);
+        return ctx.getImageData(0, 0, w, h).data;
+      });
+    }
+
+    /* createImageBitmap takes no SVG files, so those go through an <img> and a
+       canvas. As a data: URL, because Chrome taints the canvas for a blob: URL
+       when the drawing contains foreignObject. An SVG shown as an image runs no
+       scripts and loads nothing from outside. */
+    const VECTORS = new WeakSet(); // bitmaps that were drawn from an SVG
+    async function decodeSvg(file) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const enc = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le'
+        : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : 'utf-8';
+      const doc = new DOMParser().parseFromString(new TextDecoder(enc).decode(bytes), 'image/svg+xml');
+      const root = doc.documentElement;
+      if (root.localName !== 'svg' || !root.style || doc.getElementsByTagName('parsererror').length) {
+        throw new Error('not an SVG document');
+      }
+      const f = Cx.svgFrame(
+        root.style.width || root.getAttribute('width'),
+        root.style.height || root.getAttribute('height'),
+        root.getAttribute('viewBox'));
+      root.setAttribute('width', f.width);
+      root.setAttribute('height', f.height);
+      root.setAttribute('viewBox', f.viewBox);
+      root.style.setProperty('width', f.width + 'px', 'important');
+      root.style.setProperty('height', f.height + 'px', 'important');
+      const im = new Image();
+      await new Promise((resolve, reject) => {
+        im.onload = resolve;
+        im.onerror = () => reject(new Error('not drawable'));
+        im.src = 'data:image/svg+xml;charset=utf-8,' +
+          encodeURIComponent(new XMLSerializer().serializeToString(root));
+      });
+      const cv = document.createElement('canvas');
+      cv.width = f.width; cv.height = f.height;
+      const ctx = cv.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(im, 0, 0, f.width, f.height);
+      ctx.getImageData(0, 0, 1, 1); // throws here, not later, if the canvas is tainted
+      const bm = await createImageBitmap(cv);
+      VECTORS.add(bm);
+      return bm;
+    }
+    async function decode(file) {
+      return Cx.isSvg(file) ? decodeSvg(file) : createImageBitmap(file);
     }
 
     function App() {
@@ -327,10 +538,16 @@
       const dropRef = useRef(null);
       const fileRef = useRef(null);
       const canvasRef = useRef(null);
-      const dataRef = useRef(null);   // the downsampled ImageData, reused on re-run
+      /* What each slot holds right now. Set together with the state, but at once
+         rather than on the next render, so a running analysis sees the change. */
+      const imageRef = useRef(null);
+      const imageBRef = useRef(null);
+      const retiredRef = useRef([]);  // replaced bitmaps, closed after the next render
+      const sampleRef = useRef({ image: null }); // samples of the current image, per mode
       const fileBRef = useRef(null);
       const canvasBRef = useRef(null);
       const fileNameRef = useRef(null); // name of the analysed file, for the grading handoff
+      const loader = useMemo(() => Cx.createLoader(decode), []);
 
       /* Preview: draw the decoded ImageBitmap into a canvas rather than pointing
          an <img> at an object URL. Guarantees the preview shows what was analysed
@@ -406,14 +623,19 @@
         return () => { cancelled = true; clearTimeout(id); setRenderingB(false); };
       }, [bitmapB, viewB, openRung, drawPreview]);
 
+      /* A replaced picture is closed once nothing on screen uses it any more. This
+         runs after the preview effects above have dropped their pending repaints. */
+      useEffect(() => {
+        retiredRef.current.splice(0).forEach(bm => bm.close());
+      }, [bitmap, bitmapB]);
+
       /* slot 'B' only decodes and stores: nothing is measured on it. Slot 'A'
-         additionally reads the pixels back and drops the ladder of the old image. */
+         additionally drops the ladder of the old image. */
       const load = useCallback(async (source, slot) => {
         setError('');
-        let bm;
-        try {
-          bm = await createImageBitmap(source);
-        } catch (err) {
+        const got = await loader.load(slot, source);
+        if (!got) return;    // another file was chosen in the meantime
+        if (got.error) {
           const name = source && source.name ? source.name : 'The file';
           const heic = /\.(heic|heif)$/i.test(name || '');
           setError(heic
@@ -421,23 +643,28 @@
             : name + ' could not be decoded as an image. Supported: PNG, JPEG, GIF, WebP, AVIF, BMP, SVG (animated files give the first frame).');
           return;
         }
+        const ref = slot === 'B' ? imageBRef : imageRef;
+        if (ref.current) retiredRef.current.push(ref.current);
+        ref.current = got.bitmap;
         if (slot === 'B') {
-          setBitmapB(bm);
+          setBitmapB(got.bitmap);
           setShowB(true);
-          return;
-        }
-        try {
-          dataRef.current = imageDataFrom(bm);
-        } catch (err) {
-          setError('The browser could not read the pixels of this image.');
           return;
         }
         setView('original');
         setOpenK(null);
         setRungs([]);      // the old ladder belongs to the old image
         fileNameRef.current = source && source.name ? source.name : null;
-        setBitmap(bm);
-      }, []);
+        setBitmap(got.bitmap);
+      }, [loader]);
+
+      function removeB() {
+        loader.cancel('B'); // a file still being decoded must not bring the slot back
+        if (imageBRef.current) retiredRef.current.push(imageBRef.current);
+        imageBRef.current = null;
+        setBitmapB(null);
+        setShowB(false);
+      }
 
       /* image handed over by image-editor, into slot A */
       useEffect(() => {
@@ -457,17 +684,14 @@
          the k values are the same on any image, so the same band reopens with the
          new palette instead of collapsing the panel under the pointer. */
       function swapImages() {
-        if (!bitmap || !bitmapB) return;
-        try {
-          dataRef.current = imageDataFrom(bitmapB);
-        } catch (err) {
-          setError('The browser could not read the pixels of this image.');
-          return;
-        }
+        const a = imageRef.current, b = imageBRef.current;
+        if (!a || !b) return;
+        imageRef.current = b;
+        imageBRef.current = a;
         setRungs([]);       // the old ladder belongs to the old image A
         fileNameRef.current = null; // B's name was never tracked
-        setBitmapB(bitmap);
-        setBitmap(bitmapB);
+        setBitmapB(a);
+        setBitmap(b);
       }
 
       /* Palette handoff: the open rung's palette, written to one namespaced
@@ -480,11 +704,7 @@
           savedAt: new Date().toISOString(),
           k: r.palette.length,
           image: fileNameRef.current || null,
-          palette: r.palette.map(c => ({
-            hex: c.hex,
-            share: Number(c.share.toFixed(4)),
-            lab: [c.lab[0], c.lab[1], c.lab[2]]
-          }))
+          palette: Cx.savedEntries(C, r.palette)
         };
         try {
           localStorage.setItem('alber.palette.v1', JSON.stringify(payload));
@@ -504,55 +724,44 @@
 
          The settings live in a ref rather than in the dependency list, so dragging
          does not queue one run per intermediate value. Exactly one run is in
-         flight and it always finishes; when it does, it checks whether the
-         settings have moved on and if so starts once more with the current ones.
-         Intermediate values a drag passed through are simply skipped, so a drag
-         costs at most one extra ladder rather than one per step. */
+         flight, and it restarts as soon as the image or a setting has moved on
+         (createLadderRun in the cxcore block). While the slider moves, the last
+         finished ladder stays put, dimmed. */
       /* `weights` is a fresh object on every render, so the settings are compared
          through a string key rather than by identity - otherwise every render
          would look like a change and the ladder would never stop. */
       const wKey = weights.l + '/' + weights.c + '/' + weights.h;
       const wantRef = useRef({ mode, weights, wKey });
-      const runningRef = useRef(false);
 
-      const runLadder = useCallback(() => {
-        if (runningRef.current || !dataRef.current) return;
-        const sampled = C.samplePixels(dataRef.current);
-        if (!sampled.count) { setRungs([]); setBusy(false); return; }
-        const seed = C.seedFor(dataRef.current, sampled.count);
-        const want = wantRef.current;
-        const acc = [];
-        let i = 0;
-        runningRef.current = true;
-        setBusy(true);
-
-        const stale = () => {
-          const now = wantRef.current;
-          return now.mode !== want.mode || now.wKey !== want.wKey;
-        };
-
-        function step() {
+      const ladder = useMemo(() => Cx.createLadderRun({
+        count: K_LADDER.length,
+        want: () => ({ image: imageRef.current, ...wantRef.current }),
+        begin: want => {
+          if (sampleRef.current.image !== want.image) sampleRef.current = { image: want.image };
+          const cache = sampleRef.current;
+          if (!cache[want.mode]) {
+            const img = want.mode === 'exact' ? pixelsFrom(want.image) : imageDataFrom(want.image);
+            const sampled = C.samplePixels(img);
+            cache[want.mode] = { sampled, seed: C.seedFor(img, sampled.count) };
+          }
+          return cache[want.mode];
+        },
+        step: ({ sampled, seed }, want, i) => {
           const k = K_LADDER[i];
-          const r = C.analyse(sampled, { k, mode: want.mode, axisWeights: want.weights, seed }, seed);
+          const r = C.analyse(sampled, { k, mode: want.mode, axisWeights: want.weights, realPixels: true, seed }, seed);
           r.k = k;
-          acc.push(r);
-          if (++i < K_LADDER.length) { setTimeout(step, 0); return; }
-
-          // a finished ladder is always shown, even if it is already one setting
-          // behind: a real result beats a blank while the next one is computed
-          setRungs(acc);
-          runningRef.current = false;
-          if (stale()) { runLadder(); return; }
-          setBusy(false);
-        }
-        setTimeout(step, 0);
-      }, []);
+          return r;
+        },
+        publish: setRungs,
+        busy: setBusy,
+        fail: () => setError('The browser could not read the pixels of this image.'),
+        defer: fn => setTimeout(fn, 0)
+      }), []);
 
       useEffect(() => {
         wantRef.current = { mode, weights, wKey };
-        if (!dataRef.current) return;
-        runLadder();
-      }, [bitmap, mode, wKey, runLadder]);
+        if (imageRef.current) ladder.start();
+      }, [bitmap, mode, wKey, ladder]);
 
       /* The paste listener has to be global to catch a paste that is not aimed at
          any particular element, but it must not hijack typing in a real field, and
@@ -561,9 +770,7 @@
          otherwise in A. Drag and drop stays per zone, where the target is explicit. */
       useEffect(() => {
         function onPaste(e) {
-          const t = e.target;
-          if (t && (t.isContentEditable ||
-                    /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || ''))) return;
+          if (Cx.takesText(e.target)) return;
           if (!e.clipboardData) return;
           const item = [...e.clipboardData.items].find(i => i.type.startsWith('image/'));
           if (!item) return;
@@ -579,7 +786,7 @@
       function onDropTo(slot, e) {
         e.preventDefault();
         if (slot === 'B') setDraggingB(false); else setDragging(false);
-        const f = [...e.dataTransfer.files].find(f => f.type.startsWith('image/'));
+        const f = [...e.dataTransfer.files].find(Cx.isImageFile);
         if (f) load(f, slot);
         else setError('That drop contained no image file.');
       }
@@ -630,7 +837,7 @@
       }
 
       const first = rungs[0] || null;
-      const suggestAveraged = first && first.flatness < FLAT_HINT && mode === 'exact';
+      const suggestAveraged = first && first.palette.length > 0 && first.flatness < FLAT_HINT && mode === 'exact';
 
       return html`
         <div className="container">
@@ -708,10 +915,10 @@
               ${error && html`<p className="cx-err">${error}</p>`}
               ${bitmap && !error &&
                 html`<p className="cx-note">
-                  ${bitmap.width} × ${bitmap.height} px · analyzed on ${first ? first.n.toLocaleString('en-US') : '0'} sampled pixels
+                  ${bitmap.width} × ${bitmap.height} px${VECTORS.has(bitmap) && ' (vector file, drawn at this size)'} · analyzed on ${first ? first.n.toLocaleString('en-US') : '0'} sampled pixels
                   ${busy && ' · clustering…'}
                   ${rendering && ' · rendering preview…'}
-                  ${view !== 'original' &&
+                  ${view !== 'original' && palette.length > 0 &&
                    bitmap.width * bitmap.height > (view === 'dithered' ? DITHER_MAX_PX : QUANT_MAX_PX) &&
                     ' · preview downscaled for speed'}
                 </p>`}
@@ -726,7 +933,7 @@
                       type="button"
                       className="tool-btn tool-btn-sm tool-danger"
                       title="Close the second slot"
-                      onClick=${() => { setBitmapB(null); setShowB(false); }}
+                      onClick=${removeB}
                     >${iconRemove}Remove</button>
                   </span>
                 </div>
@@ -781,7 +988,7 @@
 
                 ${bitmapB &&
                   html`<p className="cx-note">
-                    ${bitmapB.width} × ${bitmapB.height} px · not analyzed, only repainted
+                    ${bitmapB.width} × ${bitmapB.height} px${VECTORS.has(bitmapB) && ' (vector file, drawn at this size)'} · not analyzed, only repainted
                     ${renderingB && ' · rendering preview…'}
                     ${viewB !== 'original' && palette.length > 0 &&
                      bitmapB.width * bitmapB.height > (viewB === 'dithered' ? DITHER_MAX_PX : QUANT_MAX_PX) &&
@@ -935,9 +1142,14 @@
                   </p>
                   <p>
                     <b>Representative</b> decides how a group of pixels becomes one color.
-                    <b> Exact</b> takes the most frequent real pixel value. Use it for logos, flat
-                    design and screenshots. <b>Averaged</b> takes the average of the group. Use it
-                    for photos and gradients.
+                    <b> Exact</b> takes a frequent pixel value from the group. Every color it lists
+                    occurs in the image. Blended pixels along edges count less, so text is usually
+                    listed in its own color. Use it for logos, flat design and screenshots.
+                    <b> Averaged</b> takes the average of the group. Use it for photos and gradients.
+                  </p>
+                  <p>
+                    <b>Shares.</b> In Exact mode, each pixel counts toward the listed color it is
+                    nearest to. In Averaged mode, the share is the size of the group.
                   </p>
                   <p>
                     <b>Color emphasis</b> decides which pixels count as the same color. At <b>1x</b> the
@@ -950,7 +1162,9 @@
                     <b>Björn Ottosson (2020)</b> in which distances match how different two colors
                     look. Starting points from <b>k-means++</b> (Arthur & Vassilvitskii, 2007), seeded
                     from the image: the same picture always gives the same palette. Dithering after${' '}
-                    <b>Floyd & Steinberg (1976)</b>. Up to 60,000 pixels are sampled per image.
+                    <b>Floyd & Steinberg (1976)</b>. About 60,000 pixels are analyzed
+                    per image, or all of them in a smaller one. Exact picks single pixels spread over
+                    the whole image. Averaged scales the image down, which blends neighboring pixels.
                     Pixels below 50% opacity are ignored.
                   </p>
                 </div>
