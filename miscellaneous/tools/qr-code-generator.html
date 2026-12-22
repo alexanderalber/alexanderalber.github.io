@@ -60,6 +60,20 @@
 
     .qr-field{display:block;margin-bottom:.5rem;font-size:.82em;color:var(--tool-label)}
     .qr-field > span{display:block;margin-bottom:.15rem}
+    /* A field with an "i" is a div, with the label around the caption alone.
+       These two give it the look of the fields whose label wraps everything:
+       the first undoes Pico's block label, the second restores the gap Pico
+       puts between a label and the input inside it. */
+    /* role="group" gives a row of buttons its name. Pico draws every element
+       with that role as one joined button bar, which these are not. */
+    .qr-field[role=group]{display:block;width:auto;margin-bottom:.5rem;box-shadow:none}
+    .qr-chips[role=group]{display:flex;width:auto;margin-bottom:0;box-shadow:none}
+    .qr-chips[role=group] > .lang-seg{flex:0 1 auto;margin-left:0;border-radius:6px}
+    .qr-field[role=group] .lang-seg + .lang-seg{margin-left:calc(-1 * var(--seg-seam,1px))}
+    .qr-field[role=group] .tool-infodot{width:15px}
+    .qr-field[role=group] .tool-popclose{width:24px}
+    .qr-field > span > label{display:inline;margin:0;font:inherit;color:inherit}
+    div.qr-field > input,div.qr-field > select{margin-top:calc(var(--pico-spacing) * .25)}
     .qr-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 .6rem}
     .qr-grid .wide{grid-column:1 / -1}
     input.qr-in,select.qr-in,textarea.qr-in{--pico-form-element-spacing-vertical:.4rem;
@@ -432,7 +446,7 @@
       [[30, 21], [28, 43], [30, 59], [30, 70]],
       [[30, 22], [28, 45], [30, 62], [30, 74]],
       [[30, 24], [28, 47], [30, 65], [30, 77]],
-      [[30, 25], [28, 49], [30, 70], [30, 81]]
+      [[30, 25], [28, 49], [30, 68], [30, 81]]
     ];
 
     /* Alignment pattern centre coordinates per version. Not cross-checkable by
@@ -822,12 +836,15 @@
     }
 
     /* Both copies of the 15 format modules, in bit order 0..14 (bit 0 = LSB).
-       Returned as [row, col] pairs; the second copy follows the first. */
+       Returned as [row, col] pairs; the second copy follows the first. The
+       first copy starts at the top of column 8 and ends at the left end of
+       row 8. Until December 2026 it was transposed, and jsQR hid that by
+       reading the second copy. qr.test.mjs therefore checks literal positions. */
     function formatPositions(n) {
       var p = [];
-      for (var i = 0; i <= 5; i++) p.push([8, i]);
-      p.push([8, 7]); p.push([8, 8]); p.push([7, 8]);
-      for (var j = 9; j <= 14; j++) p.push([14 - j, 8]);
+      for (var i = 0; i <= 5; i++) p.push([i, 8]);
+      p.push([7, 8]); p.push([8, 8]); p.push([8, 7]);
+      for (var j = 9; j <= 14; j++) p.push([8, 14 - j]);
       for (var k = 0; k <= 7; k++) p.push([8, n - 1 - k]);
       for (var m = 8; m <= 14; m++) p.push([n - 15 + m, 8]);
       return p;
@@ -1060,6 +1077,8 @@
       };
     }
 
+    var SEPARATOR_LIMIT = 4;
+
     function damageReport(sym, occluded) {
       var layout = sym.layout;
       var sets = [], hits = { finder: 0, separator: 0, timing: 0, alignment: 0, format: 0, version: 0, dark: 0 };
@@ -1086,17 +1105,23 @@
           damaged: d, budget: budget, over: d > budget
         });
       }
-      var verdict;
-      if (hits.finder > 0 || hits.separator > 0) verdict = 'unlocatable';
-      else if (hits.timing > 2) verdict = 'unlocatable';
-      else if (hits.format > 6) verdict = 'unlocatable';       // BCH(15,5) corrects 3 per copy
-      else if (hits.version > 6) verdict = 'unlocatable';
+      /* `reason` names the pattern that decided, so the page does not have to
+         guess it from the hits. A few separator modules are not fatal: with
+         one of them dark ZXing still read 91% of 360 test symbols, with four
+         67%, with eight 45%. */
+      var verdict, reason = null;
+      if (hits.finder > 0) reason = 'finder';
+      else if (hits.separator > SEPARATOR_LIMIT) reason = 'separator';
+      else if (hits.timing > 2) reason = 'timing';
+      else if (hits.format > 6) reason = 'format';       // BCH(15,5) corrects 3 per copy
+      else if (hits.version > 6) reason = 'version';
+      if (reason) verdict = 'unlocatable';
       else if (worst > budget) verdict = 'fails';
       else if (worst === budget && budget > 0) verdict = 'marginal';
       else verdict = 'decodes';
       return {
         perBlock: perBlock, functionHits: hits, remainderHits: remainder,
-        worst: worst, budget: budget, headroom: budget - worst, verdict: verdict,
+        worst: worst, budget: budget, headroom: budget - worst, verdict: verdict, reason: reason,
         occludedModules: occluded.size
       };
     }
@@ -1140,18 +1165,29 @@
       return out + ';';
     }
 
+    /* A vCard 3.0 text value (RFC 2426): backslash, semicolon, comma and line
+       break are escaped, colon and quote are not, which is why the WiFi `esc`
+       cannot be used here. */
+    function vcardText(s) {
+      return String(s == null ? '' : s).replace(/([\\;,])/g, '\\$1').replace(/\r\n|\r|\n/g, '\\n');
+    }
+
+    /* Phone, email and URL are not text values and stay as typed. Only a line
+       break is dropped, because it would start a new property. */
+    function vcardLine(s) { return String(s).replace(/[\r\n]+/g, ' ').trim(); }
+
     function buildVCard(f) {
       f = f || {};
       var L = ['BEGIN:VCARD', 'VERSION:3.0'];
       var last = f.last || '', first = f.first || '';
-      L.push('N:' + last + ';' + first + ';;;');
-      L.push('FN:' + (first + ' ' + last).trim());
-      if (f.org) L.push('ORG:' + f.org);
-      if (f.title) L.push('TITLE:' + f.title);
-      if (f.tel) L.push('TEL;TYPE=CELL:' + f.tel);
-      if (f.email) L.push('EMAIL:' + f.email);
-      if (f.url) L.push('URL:' + f.url);
-      if (f.note) L.push('NOTE:' + f.note);
+      L.push('N:' + vcardText(last) + ';' + vcardText(first) + ';;;');
+      L.push('FN:' + vcardText((first + ' ' + last).trim()));
+      if (f.org) L.push('ORG:' + vcardText(f.org));
+      if (f.title) L.push('TITLE:' + vcardText(f.title));
+      if (f.tel) L.push('TEL;TYPE=CELL:' + vcardLine(f.tel));
+      if (f.email) L.push('EMAIL:' + vcardLine(f.email));
+      if (f.url) L.push('URL:' + vcardLine(f.url));
+      if (f.note) L.push('NOTE:' + vcardText(f.note));
       L.push('END:VCARD');
       // CRLF and no line folding: folded lines are where vCard QR codes break
       return L.join('\r\n') + '\r\n';
@@ -1170,21 +1206,65 @@
       return 'SMSTO:' + (f.number || '') + (f.body ? ':' + f.body : '');
     }
 
+    /* One coordinate, with a decimal point or a decimal comma. NaN when the
+       text is anything else: parseFloat would read "49,0134" as 49. */
+    function geoNumber(s) {
+      s = geoTrim(s);
+      return /^[+-]?(\d+([.,]\d*)?|[.,]\d+)$/.test(s) ? parseFloat(s.replace(',', '.')) : NaN;
+    }
+
+    function geoTrim(s) { return String(s == null ? '' : s).trim().replace(/\u2212/g, '-'); }
+
+    /* A pair in one field, as map services copy it. A separator is a semicolon,
+       white space, or a comma that cannot be a decimal comma. "49,12" stays one
+       number and "49,0134,12" is no pair, because it reads two ways. Returns
+       two strings with decimal points, or null. */
+    function splitGeoPair(s) {
+      s = geoTrim(s);
+      var N = '([+-]?\\d+(?:[.,]\\d+)?)', D = '([+-]?\\d+(?:\\.\\d+)?)', K = '([+-]?\\d+,\\d+)';
+      var m = s.match(new RegExp('^' + N + '(?:\\s*;\\s*|\\s*,\\s+|\\s+)' + N + '$')) ||
+              s.match(new RegExp('^' + K + ',' + K + '$'));
+      if (!m && s.indexOf('.') >= 0) m = s.match(new RegExp('^' + D + ',' + D + '$'));
+      return m ? [m[1].replace(',', '.'), m[2].replace(',', '.')] : null;
+    }
+
+    /* { lat, lon } or { error: 'empty' | 'unreadable' | 'range' }. Nothing is
+       guessed and nothing is clamped: a wrong coordinate still scans, and then
+       it points somewhere else. */
+    function parseGeo(f) {
+      f = f || {};
+      var pair = splitGeoPair(f.lat) || splitGeoPair(f.lon) || [f.lat, f.lon];
+      if (!geoTrim(pair[0]) || !geoTrim(pair[1])) return { error: 'empty' };
+      var lat = geoNumber(pair[0]), lon = geoNumber(pair[1]);
+      if (isNaN(lat) || isNaN(lon)) return { error: 'unreadable' };
+      if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return { error: 'range' };
+      return { lat: lat, lon: lon };
+    }
+
+    // empty when the coordinates are not usable, which the page shows as "no code"
     function buildGeo(f) {
       f = f || {};
-      var lat = Math.max(-90, Math.min(90, parseFloat(f.lat) || 0));
-      var lon = Math.max(-180, Math.min(180, parseFloat(f.lon) || 0));
-      var s = 'geo:' + lat.toFixed(6).replace(/\.?0+$/, '') + ',' + lon.toFixed(6).replace(/\.?0+$/, '');
+      var g = parseGeo(f);
+      if (g.error) return '';
+      var s = 'geo:' + g.lat.toFixed(6).replace(/\.?0+$/, '') + ',' + g.lon.toFixed(6).replace(/\.?0+$/, '');
       if (f.zoom) s += '?z=' + (parseInt(f.zoom, 10) || 15);
       return s;
     }
 
-    function buildTel(f) { return 'tel:' + String((f && f.number) || '').replace(/[^\d+]/g, ''); }
+    /* Star and hash are allowed in a local number (RFC 3966). A bare hash would
+       start the fragment of the URI (RFC 3986), so it is written as %23. */
+    function buildTel(f) {
+      return 'tel:' + String((f && f.number) || '').replace(/[^\d+*#]/g, '').replace(/#/g, '%23');
+    }
 
+    /* "example.com:8080" has the form of a scheme as well. It counts as host
+       and port when the name has a dot or is localhost and only a port number
+       follows. A single word such as tel:110 stays a scheme. */
     function buildUrl(f) {
       var v = String((f && f.url) || '').trim();
       if (!v) return '';
-      return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(v) ? v : 'https://' + v;
+      var hostPort = /^(localhost|[a-z0-9-]+(\.[a-z0-9-]+)+\.?):\d{1,5}(?=[\/?#]|$)/i.test(v);
+      return !hostPort && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(v) ? v : 'https://' + v;
     }
 
     function buildPayload(preset, fields) {
@@ -1889,7 +1969,8 @@
         // a prebuilt plan, so rendering a whole period does not replan per frame
         plan: (o && o.plan) || null,
         // 'strands' emits only the capsules, for the animated SVG, whose static
-        // base carries every module as a dot already
+        // base carries every module as a dot already; 'base' and 'moving' are
+        // the two halves of a snake frame, for the canvas
         only: (o && o.only) || null,
         /* Where a planted figure sits: {row, col, w, h, cells} straight out of
            the solver. Only the word style reads it, and without it that style
@@ -1951,6 +2032,10 @@
       // the animated SVG wants the moving parts alone, over a static base of
       // dots it has drawn once; everything that never changes is skipped here
       var strandsOnly = o.only === 'strands';
+      /* The page splits a snake frame in two: 'base' is everything no snake ever
+         touches, 'moving' is the rest of one frame. Together they are exactly
+         the shapes of the full frame, so the base is built once per symbol. */
+      var baseOnly = o.only === 'base', movingOnly = o.only === 'moving';
 
       var boxes = patternBoxes(sym);
 
@@ -1969,7 +2054,7 @@
             if (ringed) owned[(r0 + dr) * n + c0 + dc] = 1;
           }
         }
-        if (!ringed || strandsOnly) continue;
+        if (!ringed || strandsOnly || movingOnly) continue;
         var big = sz === 7;
         /* Thinned inwards only. The outer edge has to stay on the module grid,
            because the width of this footprint is what a decoder derives the
@@ -2037,9 +2122,14 @@
         var tfree = function (i) { return !!sym.modules[i] && !solid[i]; };
         var hEdge = new Uint8Array(n * n), vEdge = new Uint8Array(n * n);
 
+        var onPath = null;               // 1 on every module some snake crawls over
         if (o.module === 'snake') {
           var plan = o.plan || snakePlan(sym, solid, o);
-          for (var sk = 0; sk < plan.snakes.length; sk++) {
+          if (baseOnly || movingOnly) {
+            onPath = new Uint8Array(n * n);
+            plan.snakes.forEach(function (s) { s.path.forEach(function (i) { onPath[i] = 1; }); });
+          }
+          for (var sk = 0; sk < plan.snakes.length && !baseOnly; sk++) {
             var seg = snakeBody(plan, plan.snakes[sk], o.frame);
             if (!seg) continue;
             for (var sg = 1; sg < seg.length; sg++) {
@@ -2176,6 +2266,7 @@
             var di = dr2 * n + dc2;
             if (!tfree(di)) continue;
             owned[di] = 1;
+            if (onPath && onPath[di] !== (movingOnly ? 1 : 0)) continue;
             var joined = hEdge[di] || vEdge[di] || (dc2 > 0 && hEdge[di - 1]) || (dr2 > 0 && vEdge[di - n]);
             if (!joined && !strandsOnly) out.push(rect(q + dc2 + 0.5 - thalf, q + dr2 + 0.5 - thalf, tth, tth, thalf));
           }
@@ -2304,7 +2395,7 @@
         }
       }
 
-      if (strandsOnly) return out;
+      if (strandsOnly || baseOnly || movingOnly) return out;
 
       var squareAt = function (i) {
         if (!sym.modules[i] || owned[i]) return false;
@@ -2513,6 +2604,9 @@
         out.push('<style>.qf{animation-name:qfa;animation-duration:' + qrNum(totalS, 2) + 's;' +
                  'animation-iteration-count:infinite;animation-timing-function:step-end;}' +
                  '@keyframes qfa{0%{opacity:1}' + qrNum(pct, 6) + '%{opacity:0}}</style>');
+        /* Every frame but the first also carries opacity="0". The animation
+           overrides that attribute. A program without CSS animation keeps it
+           and shows the first frame alone. */
       }
 
       if (bgAlpha > 0) {
@@ -2533,7 +2627,7 @@
              opaque window exactly on its own slot. An empty frame string still
              gets a path, so the slot arithmetic stays a plain multiplication. */
           var delayS = (i * delayCs) / 100;
-          out.push('<path d="' + frames[i] + '" fill="' + fg + '" class="qf"' +
+          out.push('<path d="' + frames[i] + '" fill="' + fg + '" class="qf"' + (i ? ' opacity="0"' : '') +
                    ' style="animation-delay:' + (delayS === 0 ? '0' : '-' + qrNum(delayS, 2)) + 's"/>');
         }
       }
@@ -2754,7 +2848,7 @@
       encodeQR: encodeQR, moduleInfo: moduleInfo, correctionCapacity: correctionCapacity,
       damageReport: damageReport, centrePatch: centrePatch, largestSafePatch: largestSafePatch,
       buildWifi: buildWifi, buildVCard: buildVCard, buildMailto: buildMailto, buildSms: buildSms,
-      buildGeo: buildGeo, buildTel: buildTel, buildUrl: buildUrl, buildPayload: buildPayload,
+      buildGeo: buildGeo, parseGeo: parseGeo, splitGeoPair: splitGeoPair, buildTel: buildTel, buildUrl: buildUrl, buildPayload: buildPayload,
       MODULE_STYLES: MODULE_STYLES, STYLE_LOOK: STYLE_LOOK, STYLE_GEO: STYLE_GEO,
       styleOpts: styleOpts, moduleShapes: moduleShapes, shapePath: shapePath,
       symbolSeed: symbolSeed, rngFrom: rngFrom, JAMO: JAMO, JAMO_MAX: JAMO_MAX, findJamo: findJamo,
@@ -2787,8 +2881,8 @@
    *  - The junk has to stay printable. With all eight bits of a junk byte free
    *    the rank goes up nicely and the payload dies: the byte sequence stops
    *    being valid UTF-8 and a decoder hands back an empty string. Hence
-   *    JUNK_BASE/JUNK_BITS: five free bits per byte, values '@' to '_'.
-   *  - Because three bits per byte are therefore fixed, and the prefix bits are
+   *    JUNK_BASE/JUNK_FLIP: five free bits per byte, 32 letters, nothing else.
+   *  - Because three bits per byte are therefore not free, and the prefix bits are
    *    fixed outright, the system is usually rank-deficient. A target module
    *    that sits on a prefix data bit is determined by exactly one bit that
    *    cannot move, and no amount of searching changes that. Those cells are
@@ -3385,8 +3479,25 @@
 
     /* ------------------------------------------------------------ junk tail */
 
-    var JUNK_BASE = 0x40;   // '@'
-    var JUNK_BITS = 5;      // '@' through '_', every one of them printable ASCII
+    /* The 32 letters H to W and h to w. The solver needs a set that is closed
+       under XOR, up to a constant, and this is the one with only letters in it:
+       bits 3 and 4 always differ, so they are flipped together. The plain five
+       low bits, '@' to '_', contain a backslash and a caret, which are illegal
+       in a URL, and some scanners then offer no link at all. */
+    var JUNK_BASE = 0x48;                            // 'H', the filler of unused bits
+    var JUNK_FLIP = [0x01, 0x02, 0x04, 0x18, 0x20];  // what each free bit changes
+    var JUNK_BITS = JUNK_FLIP.length;
+
+    /* What stands between the payload and the tail, or null when a tail would
+       change what the payload means. A fragment reaches no server, so a URL
+       takes the tail behind a '#'. A URL that has a '#' already takes none: the
+       fragment can be a route or an anchor, and a longer one leads elsewhere.
+       Plain text takes the tail behind a space. A vCard or a WiFi payload has
+       no harmless place at all. */
+    function tailSeparator(preset, payload) {
+      if (preset === 'url') return String(payload || '').indexOf('#') >= 0 ? null : '#';
+      return preset === 'text' ? ' ' : null;
+    }
 
     function junkText(junk) {
       var s = '';
@@ -3452,7 +3563,7 @@
       var rowBits = new Uint32Array(NN * WORDS);
       for (var i = 0; i < C; i++) {
         var j = Uint8Array.from(zero);
-        j[(i / JUNK_BITS) | 0] ^= (1 << (i % JUNK_BITS));
+        j[(i / JUNK_BITS) | 0] ^= JUNK_FLIP[i % JUNK_BITS];
         var r = rawBits(prefixBytes, j, version, ecl, sym0);
         for (var idx = 0; idx < NN; idx++) {
           if (r[idx] !== raw[idx]) rowBits[idx * WORDS + (i >>> 5)] |= (1 << (i & 31));
@@ -3524,7 +3635,7 @@
       var junk = Uint8Array.from(P.zero);
       for (var c = 0; c < P.C; c++) {
         var w = sol.where[c];
-        if (w >= 0 && (sol.rv[w] & (1 << mask))) junk[(c / JUNK_BITS) | 0] ^= (1 << (c % JUNK_BITS));
+        if (w >= 0 && (sol.rv[w] & (1 << mask))) junk[(c / JUNK_BITS) | 0] ^= JUNK_FLIP[c % JUNK_BITS];
       }
       return junk;
     }
@@ -3614,12 +3725,14 @@
 
     /* -------------------------------------------------------------- search */
 
-    /* Better means: fewer cells missed, then a smaller symbol, then more room
-       left in the worst block, then the plainer mask penalty. "Fewer missed"
-       comes first because a wrong module is a wrong letter, which is the whole
-       point; the budget only decides whether the result still scans. */
+    /* Better means: a symbol that decodes beats one that does not, whatever
+       else speaks for the other. Among equals: fewer cells missed, then a
+       smaller symbol, then more room left in the worst block, then the plainer
+       mask penalty. "Missed" outranks the size because a wrong module is a
+       wrong letter. */
     function better(a, b) {
       if (!b) return true;
+      if (a.cost.ok !== b.cost.ok) return a.cost.ok;
       var am = a.forced + a.wrong + a.blocked, bm = b.forced + b.wrong + b.blocked;
       if (am !== bm) return am < bm;
       if (a.version !== b.version) return a.version < b.version;
@@ -3797,7 +3910,7 @@
         for (var m = 0; m < S.masks.length; m++) {
           var mask = S.masks[m];
           var floorMissed = sol.unsat[mask] + place.blocked;
-          if (S.best && S.targets.length === 1 && S.prefixes.length === 1 && S.tails.length === 1 &&
+          if (S.best && S.best.cost.ok && S.targets.length === 1 && S.prefixes.length === 1 && S.tails.length === 1 &&
               floorMissed > S.best.forced + S.best.wrong + S.best.blocked) continue;
           // optimistic: without forcing nothing is spent, with forcing at
           // least one codeword of some block is
@@ -4381,7 +4494,7 @@
         X.push(xm);
         var junk = Uint8Array.from(P.zero);
         for (q = 0; q < C; q++) {
-          if (xm[q >>> 5] & (1 << (q & 31))) junk[(q / JUNK_BITS) | 0] ^= (1 << (q % JUNK_BITS));
+          if (xm[q >>> 5] & (1 << (q & 31))) junk[(q / JUNK_BITS) | 0] ^= JUNK_FLIP[q % JUNK_BITS];
         }
         junkByMask.push(junk);
       }
@@ -4499,7 +4612,7 @@
 
     return {
       FONTS: FONTS, FONT3: FONT3, FONT5: FONT5,
-      JUNK_BASE: JUNK_BASE, JUNK_BITS: JUNK_BITS,
+      JUNK_BASE: JUNK_BASE, JUNK_BITS: JUNK_BITS, JUNK_FLIP: JUNK_FLIP, tailSeparator: tailSeparator,
       emptyTarget: emptyTarget, textTarget: textTarget, gridTarget: gridTarget,
       GRID_PRESETS: GRID_PRESETS, gridInvert: gridInvert,
       hangulTarget: hangulTarget, hangulSyllable: hangulSyllable,
@@ -4650,6 +4763,12 @@
       tel: { number: '' }
     };
 
+    const GEO_ERROR = {
+      empty: 'Enter latitude and longitude and the code appears.',
+      unreadable: 'These coordinates are not readable. Write a number such as 49.0134 or 49,0134 in each field.',
+      range: 'These coordinates are out of range. Latitude runs from -90 to 90, longitude from -180 to 180.'
+    };
+
     const MOD_STYLE_LABEL = {
       square: 'Squares', rounded: 'Rounded', dots: 'Dots', capsule: 'Capsules',
       tangle: 'Tangle', loops: 'Loops', hangul: 'Hangul', snake: 'Snake', word: 'Figure'
@@ -4719,7 +4838,9 @@
        style from the same geometry this page ships, degrades it (resolution,
        blur, noise) and lets jsQR decide. `px` is the coarsest resolution in
        pixels per module at which all 13 test symbols still decode, `tail` the
-       coarsest at which at least half of them do. Plain squares are 2 / 1.5. */
+       coarsest at which at least half of them do. Plain squares are 2 / 1.5.
+       Measured again on 2026-12-23, after the first copy of the format
+       information had been corrected: no number here changed. */
     const STYLE_COST = {
       square: { px: 2, tail: 1.5,
         note: 'The reference every other shape here is measured against.' },
@@ -4766,8 +4887,19 @@
     const REDUCE_MOTION = typeof matchMedia === 'function' &&
       matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-    // largest canvas dimension browsers still allocate; past it a canvas is blank
+    // largest canvas side desktop browsers allocate; phones stop far earlier,
+    // which is why every PNG export checks that something was drawn
     const MAX_PX = 16384;
+    /* Which fixed pattern the damage destroyed, by the `reason` of damageReport.
+       Each one fails a scanner in its own way. */
+    const UNREADABLE_TEXT = {
+      finder: 'The damage reaches a finder pattern. A scanner cannot locate the grid.',
+      separator: 'The damage covers much of the light border around a corner square. Many scanners cannot locate the grid without it.',
+      timing: 'The damage reaches a timing pattern. A scanner cannot locate the grid.',
+      format: 'The damage covers the format information. A scanner cannot tell the error-correction level and the mask.',
+      version: 'The damage covers the version information. A scanner cannot be sure how many modules the symbol has.'
+    };
+
     /* The rungs the export offers. They are targets, not results: each one is
        rounded down to a whole number of pixels per module for the symbol at
        hand, and rungs that land on a scale another rung already produced drop
@@ -4783,8 +4915,19 @@
       return [0, 2, 4].map((i) => parseInt(s.substr(i, 2), 16) || 0);
     };
 
-    function Field({ label, info, children }) {
-      return html`<label className="qr-field"><span>${label}${info}</span>${children}<//>`;
+    /* A caption around one input is a label, so a click on it focuses the
+       input. Around a row of buttons (`group`) it must not be one: the browser
+       forwards the click to the first button inside, and reading the caption
+       changed the setting. With an "i" next to it the caption names its input
+       through `htmlFor`, because otherwise the "i" would be that first button. */
+    function Field({ label, info, group, htmlFor, children }) {
+      if (group) {
+        return html`<div className="qr-field" role="group" aria-label=${label}><span>${label}${info}</span>${children}</div>`;
+      }
+      if (info) {
+        return html`<div className="qr-field"><span><label htmlFor=${htmlFor}>${label}</label>${info}</span>${children}</div>`;
+      }
+      return html`<label className="qr-field"><span>${label}</span>${children}<//>`;
     }
 
     /* The floating explanation behind every "i". It is centred on its anchor and
@@ -4845,20 +4988,6 @@
     }
 
     /* ------------------------------------------------------- motif planting */
-
-    /* Where the junk tail may go. A URL fragment is ignored by every server and
-       by every browser doing the navigating, so it is free space; plain text
-       gets it after a space and simply looks longer. The other presets have no
-       harmless place to put a hundred characters of padding: a vCard would grow
-       a nonsense field and a WiFi payload would stop being a WiFi payload, so
-       the tail is switched off for them rather than smuggled in. */
-    const MOTIF_SEP = { url: '#', text: ' ' };
-    const motifSeparator = (preset, payload) => {
-      const sep = MOTIF_SEP[preset];
-      if (sep === undefined) return null;
-      if (preset === 'url' && payload.indexOf('#') >= 0) return '';   // already has a fragment
-      return sep;
-    };
 
     /* The picture, read in this tab and nowhere else.
      *
@@ -5067,7 +5196,7 @@
     /* The tail is searched over, not set. It used to be a setting, and the
        setting was wrong in an instructive way: of the several hundred free bits
        a full tail offers, the solver uses only as many as the rank, a few dozen,
-       and every unused bit stays zero, which is the character '@'. A tail that
+       and every unused bit stays zero, which is the letter 'H'. A tail that
        fills the version is mostly filler. So the ladder is swept and the length
        of the finished address became the third axis of the front. This control
        only puts a ceiling on it. Longest first, because a long tail is what
@@ -5159,6 +5288,7 @@
       const [motifRun, setMotifRun] = useState(null);      // progress of the running search
       const [motifFront, setMotifFront] = useState(null);  // {entries, opts} of the last search
       const [motif, setMotif] = useState(null);            // the result being shown
+      const [exportMsg, setExportMsg] = useState('');      // why the last PNG failed
       const [, themeBump] = useState(0);
       /* Palette handoff from the Color Extractor, same localStorage key the
          Color Grading and Pixel to Vector tools read. Deliberately not
@@ -5202,6 +5332,17 @@
       const anatomy = view === 'anatomy';
 
       const set = (key, value) => setFields((f) => ({ ...f, [preset]: { ...f[preset], [key]: value } }));
+      /* A pair in one coordinate field, "49.0134, 12.1016", is moved into both.
+         On paste at once, otherwise when the field is left: splitting while
+         someone types would tear the second number apart after one digit. */
+      const takeGeoPair = (text) => {
+        const pair = QRC.splitGeoPair(text);
+        if (pair) setFields((s) => ({ ...s, geo: { ...s.geo, lat: pair[0], lon: pair[1] } }));
+        return !!pair;
+      };
+      const pasteGeo = (e) => {
+        if (takeGeoPair(e.clipboardData && e.clipboardData.getData('text'))) e.preventDefault();
+      };
       const f = fields[preset];
       const ecl = ECLS[eclIdx];
 
@@ -5226,6 +5367,8 @@
       const sym = view === 'motif' && motifLive && motifLive.sym ? motifLive.sym : baseSym;
 
       const ok = sym && !sym.error;
+      // a planted symbol that spends more than its correction budget
+      const overBudget = sym !== baseSym && !!motifLive.cost && !motifLive.cost.ok;
 
       // the free-hand set is indexed by module, so it has to go when the symbol
       // changes size underneath it
@@ -5255,8 +5398,10 @@
       }, [motifSrc, motifGrid, motifWord, motifFont, motifGaps, motifHangul]);
       const motifWeight = useMemo(() => QRP.targetWeight(motifTarget), [motifTarget]);
 
-      const motifSep = motifSeparator(preset, payload || '');
+      const motifSep = QRP.tailSeparator(preset, payload || '');
       const tailAllowed = motifSep !== null;
+      // the one refusal that depends on what was typed, not on the kind of payload
+      const hasFragment = preset === 'url' && !tailAllowed;
       /* No tail means no separator either. Appending the # regardless produced
          an address with a bare hash on the end of it for a search that was
          never going to put anything after it. */
@@ -5270,9 +5415,9 @@
         if (!urlFormsAvailable || !motifUrlForms) return null;
         return urlVariants(payload).map((v) => ({
           key: v.key, label: v.label,
-          text: v.text + (useTail && v.text.indexOf('#') < 0 ? '#' : '')
+          text: v.text + (useTail ? motifSep : '')
         }));
-      }, [urlFormsAvailable, motifUrlForms, payload, useTail]);
+      }, [urlFormsAvailable, motifUrlForms, payload, useTail, motifSep]);
       /* The smallest version that holds the prefix at all. Everything below it
          is dead ground, and starting the sweep there rather than at version 1
          is most of the reason the search feels instant on a short word. */
@@ -5286,6 +5431,8 @@
           { ecl: motifFree.ecl ? 'L' : ecl, mode: 'byte' });
         return probe.error ? 1 : probe.version;
       }, [motifPrefix, payload, motifFree.ecl, ecl]);
+
+      const pinnedVersion = Math.max(motifVMin, baseSym.error ? minVersion : baseSym.version);
 
       const paintGrid = (r, c) => setMotifGrid((g) => g.map((row, i) => (
         i === r ? row.slice(0, c) + motifBrush + row.slice(c + 1) : row
@@ -5474,7 +5621,11 @@
             target: { w: v.target.w, h: v.target.h, cells: v.target.cells }
           })),
           tails: useTail ? tailsFor(motifTail) : [0],
-          versions: motifFree.version ? [motifVMin, Math.min(40, motifVMin + 6)] : [minVersion, minVersion],
+          /* Pinned means the version of the symbol on screen, not the minimum
+             version, which is 1 by default. The search encodes in byte mode and
+             adds a '#', so its prefix can need one version more than that. */
+          versions: motifFree.version ? [motifVMin, Math.min(40, motifVMin + 6)]
+            : [pinnedVersion, pinnedVersion],
           ecls: motifFree.ecl ? null : [ecl],
           // pinned while the selector says auto means the mask the symbol
           // actually got, not an arbitrary zero
@@ -5565,15 +5716,26 @@
           : null),
         [ok, animated, sym, tangleSeed, density, gift]
       );
-      /* The whole period as path strings, so the animation loop only picks an
-         index. Rebuilding a path per frame is fine at version 4 and visibly not
-         fine at version 25. These are the same strings the GIF rasterises and
-         the animated SVG writes, so the three exports cannot disagree. */
-      const framePaths = useMemo(
-        () => (plan ? QRC.snakeFrames(sym, quiet, { module: 'snake', seed: tangleSeed, density, plan }) : null),
-        [plan, sym, quiet, tangleSeed, density]
-      );
-      const frameCount = framePaths ? framePaths.length : 0;
+      const frameCount = plan ? plan.frames : 0;
+      /* One frame as a Path2D, for the preview, the PNG and the GIF. The part of
+         the symbol no snake touches is built once, the rest of a frame when it
+         is first drawn. Building all frames as whole symbols froze the page for
+         a second per keystroke at version 20 and for 17 seconds at version 40.
+         Both parts go into ONE path before filling: two fills would blend the
+         soft edges of neighbouring modules differently. */
+      const snakeFrame = useMemo(() => {
+        if (!plan || typeof Path2D === 'undefined') return null;
+        const part = (only, frame) => new Path2D(QRC.svgPathData(sym, quiet,
+          { module: 'snake', seed: tangleSeed, density, plan, frame, only }));
+        const base = part('base', 0), moving = [];
+        return (t) => {
+          const i = t % plan.frames;
+          if (!moving[i]) moving[i] = part('moving', i);
+          const whole = new Path2D(base);
+          whole.addPath(moving[i]);
+          return whole;
+        };
+      }, [plan, sym, quiet, tangleSeed, density]);
 
       /* The snake mask search. It compares the eight masks by the length of the
          hero snake each one allows and applies the winner as a fixed mask under
@@ -5632,12 +5794,6 @@
       // back to the frame the exports write whenever the animation is not running
       useEffect(() => { if (!running) setAnimFrame(0); }, [running]);
 
-      const framePath2D = useMemo(
-        () => (framePaths && typeof Path2D !== 'undefined'
-          ? framePaths.map((d) => new Path2D(d)) : null),
-        [framePaths]
-      );
-
       /* The figure travels with the style, so the preview, the SVG, the PNG and
          the GIF all get it from the same place and none of them can disagree
          about where the letters are. */
@@ -5668,9 +5824,10 @@
          What is stored is the RUNG of that ladder, not the pixel count. The
          symbol changes size under the choice whenever the version or the quiet
          zone moves, and a stored pixel count would stop being a whole multiple
-         at exactly that moment. MAX_PX is the canvas dimension every browser
-         refuses to go past, and a canvas over it comes back blank, so the cap
-         simply removes the entries above it instead of warning about them. */
+         at exactly that moment. MAX_PX is the largest canvas side desktop
+         browsers allocate, and a canvas over it comes back blank, so the cap
+         removes the entries above it. Phones have lower limits nobody can query;
+         renderExport notices when one is hit. */
       const maxScale = ok ? Math.max(1, Math.floor(MAX_PX / total)) : 1;
       const scaleFor = (t) => Math.min(maxScale, Math.max(1, Math.floor(t / total)));
       const exportScale = ok ? scaleFor(sizeTarget) : 1;
@@ -5700,6 +5857,7 @@
         canvas.width = t * scale;
         canvas.height = t * scale;
         const ctx = canvas.getContext('2d');
+        if (!ctx) return;                    // over the browser's canvas limit
         ctx.imageSmoothingEnabled = false;
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         if (bgAlpha > 0) {
@@ -5717,10 +5875,8 @@
           ctx.save();
           ctx.scale(scale, scale);
           ctx.fillStyle = fgEff;
-          /* Prebuilt when the style animates. Parsing a path string into a
-             Path2D is cheap at version 4 and not at version 25, and at twelve
-             frames a second it would happen twelve times a second. */
-          ctx.fill(framePath2D ? framePath2D[animFrame % framePath2D.length]
+          // the snake keeps its own parsed paths, see snakeFrame
+          ctx.fill(snakeFrame ? snakeFrame(animFrame)
                                : new Path2D(QRC.svgPathData(sym, quiet, style)));
           ctx.restore();
           /* Only ever on screen. The frame says where the figure is while the
@@ -5771,7 +5927,7 @@
           });
           ctx.globalAlpha = 1;
         }
-      }, [ok, sym, quiet, bgAlpha, bgEff, fgEff, ovMode, occluded, anatomy, style, framePath2D, animFrame]);
+      }, [ok, sym, quiet, bgAlpha, bgEff, fgEff, ovMode, occluded, anatomy, style, snakeFrame, animFrame]);
 
       const previewRef = useRef(null);
       const previewScale = ok ? Math.max(2, Math.floor(440 / total)) : 2;
@@ -5780,11 +5936,21 @@
       }, [paint, previewScale, anatomy, motifBox && motifBox.row, motifBox && motifBox.col,
           motifBox && motifBox.w, motifBox && motifBox.h]);
 
+      /* A canvas over the browser's limit throws nothing. It has no context, or
+         stays blank, or gives no blob. The centre of the first finder is always
+         dark, so one pixel tells whether anything was drawn. */
       const renderExport = () => {
         const cv = document.createElement('canvas');
+        /* The very large sizes are drawn without the graphics card. Chrome often
+           loses an accelerated canvas of 16384 px and then returns it empty. */
+        if (exportPx > 8192) cv.getContext('2d', { willReadFrequently: true });
         paint(cv, exportScale, false);
-        return cv;
+        const ctx = cv.getContext('2d');
+        const at = Math.floor((quiet + 3.5) * exportScale);
+        return ctx && ctx.getImageData(at, at, 1, 1).data[3] ? cv : null;
       };
+      const exportFailed = () => setExportMsg('This browser could not draw the image at '
+        + exportPx + ' x ' + exportPx + ' px. Choose a smaller size or download the SVG.');
 
       const fileName = (ext) => {
         const bits = { wifi: slug(f.ssid), vcard: slug((f.first || '') + '-' + (f.last || '')), url: slug(f.url) };
@@ -5804,7 +5970,12 @@
       };
 
       const downloadPng = () => {
-        renderExport().toBlob((blob) => { if (blob) saveBlob(blob, fileName('png')); }, 'image/png');
+        setExportMsg('');
+        try {
+          renderExport().toBlob((blob) => {
+            if (blob) saveBlob(blob, fileName('png')); else exportFailed();
+          }, 'image/png');
+        } catch (e) { exportFailed(); }      // no canvas at all
       };
 
       const downloadSvg = () => {
@@ -5866,7 +6037,7 @@
           // drawn in any opaque colour: only the alpha channel is read back, as
           // the coverage of the pixel, so the ink colour comes from the palette
           ctx.fillStyle = '#ffffff';
-          ctx.fill(framePath2D[f]);
+          ctx.fill(snakeFrame(f));
           ctx.restore();
           const data = ctx.getImageData(0, 0, W, W).data;
           const buf = new Uint8Array(W * W);
@@ -5904,7 +6075,10 @@
          be constructed synchronously with a Promise value. Firefox rejects
          promise values outright, hence the awaited fallback. */
       const copyPng = async () => {
-        const cv = renderExport();
+        let cv = null;
+        setExportMsg('');
+        try { cv = renderExport(); } catch (e) { /* reported below */ }
+        if (!cv) { exportFailed(); return; }
         const blobOf = () => new Promise((res) => cv.toBlob(res, 'image/png'));
         try {
           await navigator.clipboard.write([new ClipboardItem({ 'image/png': blobOf() })]);
@@ -5969,8 +6143,9 @@
         ? 'A smaller figure may help.'
         : 'What may help: ' + motifHelpList.slice(0, -1).join(', ') + ' or ' + motifHelpList[motifHelpList.length - 1] + '.';
 
+      const geoError = preset === 'geo' ? QRC.parseGeo(f).error : null;
       const errorText = {
-        empty: 'Type something and the code appears.',
+        empty: geoError ? GEO_ERROR[geoError] : 'Type something and the code appears.',
         capacity: ecl === 'L'
           ? 'That is more than a QR code can hold, even at version 40 with the lowest error correction.'
           : 'That is more than a QR code can hold at version 40 with error correction ' + ecl + '. A lower level under "Error correction" leaves more room.',
@@ -6021,12 +6196,12 @@
                             <option value="nopass">Open</option>
                           </select>
                         <//>
-                        <${Field} label="Password" info=${html`
+                        <${Field} label="Password" htmlFor="qr-password" info=${html`
                           <${Info} label="the WiFi password">
                             <p>The code carries the password in clear text. Anyone who photographs the sticker can join the network, in a second and from across the room.</p>
                             <p>Fine on your own fridge. Think twice before hanging it where strangers pass.</p>
                           <//>`}>
-                          <input className="qr-in" type="text" value=${f.password} disabled=${f.auth === 'nopass'}
+                          <input id="qr-password" className="qr-in" type="text" value=${f.password} disabled=${f.auth === 'nopass'}
                                  onInput=${(e) => set('password', e.target.value)}/>
                         <//>
                       </div>
@@ -6061,12 +6236,17 @@
                     <//>`}
                   ${preset === 'geo' && html`
                     <div className="qr-grid">
-                      <${Field} label="Latitude"><input className="qr-in" type="text" value=${f.lat} onInput=${(e) => set('lat', e.target.value)}/><//>
-                      <${Field} label="Longitude"><input className="qr-in" type="text" value=${f.lon} onInput=${(e) => set('lon', e.target.value)}/><//>
+                      <${Field} label="Latitude"><input className="qr-in" type="text" value=${f.lat} onInput=${(e) => set('lat', e.target.value)} onPaste=${pasteGeo} onBlur=${(e) => takeGeoPair(e.target.value)}/><//>
+                      <${Field} label="Longitude"><input className="qr-in" type="text" value=${f.lon} onInput=${(e) => set('lon', e.target.value)} onPaste=${pasteGeo} onBlur=${(e) => takeGeoPair(e.target.value)}/><//>
                       <${Field} label="Zoom (optional)"><input className="qr-in" type="text" value=${f.zoom} onInput=${(e) => set('zoom', e.target.value)}/><//>
                     </div>`}
                   ${preset === 'tel' && html`
-                    <${Field} label="Number"><input className="qr-in" type="text" value=${f.number} onInput=${(e) => set('number', e.target.value)}/><//>`}
+                    <${React.Fragment}>
+                      <${Field} label="Number"><input className="qr-in" type="text" value=${f.number} onInput=${(e) => set('number', e.target.value)}/><//>
+                      ${/[*#]/.test(f.number) && html`<p className="qr-note">
+                        This number contains * or #. iPhones usually refuse to dial such a number from a code. Test it on the phones you care about.
+                      </p>`}
+                    <//>`}
                   ${ok && html`<p className="qr-note">
                     ${payload.length} characters, encoded as ${segSummary}.
                   </p>`}
@@ -6098,21 +6278,21 @@
                                  onInput=${(e) => setMotifWord(e.target.value)}/>
                         <//>
                         <div className="qr-grid">
-                          <${Field} label="Face">
+                          <${Field} label="Face" group=${true}>
                             <div className="seg-row">
                               ${['3x5', '5x7'].map((k) => html`
-                                <button key=${k} className=${'lang-seg' + (motifFont === k ? ' active' : '')}
+                                <button key=${k} className=${'lang-seg' + (motifFont === k ? ' active' : '')} aria-pressed=${motifFont === k}
                                         onClick=${() => setMotifFont(k)}>${k}</button>`)}
                             </div>
                           <//>
-                          <${Field} label="Gaps" info=${html`
+                          <${Field} label="Gaps" group=${true} info=${html`
                             <${Info} label="the gaps between letters">
                               <p>"Free" leaves the columns between the letters to chance. That saves equations, so the search succeeds more often. The price: a gap that comes out dark joins two letters, for example T and L into one shape.</p>
                               <p>"Light" forces the gaps light. The letters stay apart, and the figure costs more.</p>
                             <//>`}>
                             <div className="seg-row">
                               ${[[false, 'Light'], [true, 'Free']].map(([v, label]) => html`
-                                <button key=${label} className=${'lang-seg' + (motifGaps === v ? ' active' : '')}
+                                <button key=${label} className=${'lang-seg' + (motifGaps === v ? ' active' : '')} aria-pressed=${motifGaps === v}
                                         onClick=${() => setMotifGaps(v)}>${label}</button>`)}
                             </div>
                           <//>
@@ -6125,12 +6305,12 @@
 
                     ${motifSrc === 'hangul' && html`
                       <${React.Fragment}>
-                        <${Field} label="Syllables" info=${html`
+                        <${Field} label="Syllables" htmlFor="qr-syllables" info=${html`
                           <${Info} label="how a syllable is put together">
                             <p>Type up to four precomposed Hangul syllables (U+AC00 to U+D7A3). The tool takes each syllable apart into initial, medial and final and lays the pieces out as a Korean font does: an upright vowel to the right of the initial, a flat vowel underneath, a final along the bottom.</p>
                             <p>Only the pieces themselves are wishes. The gaps between them and the border around the block stay free. That saves about one version of symbol size per syllable.</p>
                           <//>`}>
-                          <input className="qr-in" type="text" value=${motifHangul} maxLength="4"
+                          <input id="qr-syllables" className="qr-in" type="text" value=${motifHangul} maxLength="4"
                                  placeholder="한글" onInput=${(e) => setMotifHangul(e.target.value)}/>
                         <//>
                         ${motifTarget.dropped > 0 && html`<p className="qr-note">
@@ -6149,10 +6329,10 @@
                               ${GRID_SIZES.map((n) => html`<option key=${n} value=${String(n)}>${n} x ${n}</option>`)}
                             </select>
                           <//>
-                          <${Field} label="Brush">
+                          <${Field} label="Brush" group=${true}>
                             <div className="seg-row">
                               ${BRUSHES.map(([ch, label]) => html`
-                                <button key=${ch} className=${'lang-seg' + (motifBrush === ch ? ' active' : '')}
+                                <button key=${ch} className=${'lang-seg' + (motifBrush === ch ? ' active' : '')} aria-pressed=${motifBrush === ch}
                                         onClick=${() => setMotifBrush(ch)}>${label}</button>`)}
                             </div>
                           <//>
@@ -6161,13 +6341,13 @@
                              picking one replaces the grid, size included, so
                              it belongs next to the thing it overrules and not
                              next to Clear. -->
-                        <div className="qr-chips" style=${{ marginTop: 8 }}>
+                        <div className="qr-chips" role="group" aria-label="Ready-made drawings" style=${{ marginTop: 8 }}>
                           ${QRP.GRID_PRESETS.map((p) => html`
                             <button key=${p.key} className="lang-seg"
                                     onClick=${() => setMotifGrid(p.rows.slice())}>${p.label}</button>`)}
                         </div>
                         <${MotifCells} target=${motifTarget} onPaint=${paintGrid}/>
-                        <div className="qr-chips" style=${{ marginTop: 6 }}>
+                        <div className="qr-chips" role="group" aria-label="Edit the drawing" style=${{ marginTop: 6 }}>
                           <button className="lang-seg" onClick=${() => setMotifGrid(QRP.gridInvert(motifGrid))}>Invert</button>
                           <button className="lang-seg" onClick=${() => setMotifGrid(blankGrid(motifGrid.length))}>Clear</button>
                         </div>
@@ -6206,7 +6386,9 @@
                               <//>`}
                         </p>
                         ${!tailAllowed && html`<p className="qr-note">
-                          Adding extra characters would change the meaning of this data. Choose “URL” or “Plain text” to let the generator use those extra bits to shape the pattern.
+                          ${hasFragment
+                            ? 'This address already has a # part. Extra characters would change it, and the link could lead to a different place.'
+                            : 'Adding extra characters would change the meaning of this data. Choose “URL” or “Plain text” to let the generator use those extra bits to shape the pattern.'}
                         </p>`}
                         ${tailAllowed && html`
                           <${React.Fragment}>
@@ -6298,13 +6480,14 @@
                           for the animated Snake shape to crawl along.
                           ${' '}<${Info} label="steering the pattern instead of picking it">
                             <p>The Snake shape joins dark modules that are already there. How long a snake can get depends on which modules the pattern makes dark and connected. The button under the animation controls only picks the best of the eight mask patterns.</p>
-                            <p>This mode builds the pattern instead. The solver chooses the junk tail so that the symbol contains a long path of dark modules. Measured on four addresses: the best mask gave 59, 92, 101 and 135 modules of road, the steered pattern 82, 130, 173 and 192.</p>
+                            <p>This mode builds the pattern instead. The solver chooses the junk tail so that the symbol contains a long path of dark modules. Measured on four addresses: the best mask gave 57, 94, 99 and 138 modules of road, the steered pattern 58, 136, 179 and 192.</p>
                             <p>The price is a tail appended to your address, between three and thirteen characters on seven real addresses. The result shows the exact text the code then encodes. No error correction is spent: a cell the solver cannot reach is dropped from the corridor.</p>
                           <//>
                         </p>
                         ${!tailAllowed && html`<p className="qr-note">
-                          Appending characters would change the meaning of this data.
-                          Switch "What the code contains" to URL or Plain text.
+                          ${hasFragment
+                            ? 'This address already has a # part. A tail would change it, and the link could lead to a different place. Snake mode is off for this address.'
+                            : 'Appending characters would change the meaning of this data. Switch "What the code contains" to URL or Plain text.'}
                         </p>`}
                       <//>`}
 
@@ -6359,28 +6542,31 @@
                         <p><b>Mask.</b> The mask never changes how many cells can be solved, only which cells come out wrong.</p>
                       <//>
                     </p>
-                    <div className="qr-chips">
+                    <div className="qr-chips" role="group" aria-label="What the search may vary">
                       ${[['ecl', 'Level ' + ecl], ['version', 'Version'], ['mask', 'Mask']].map(([k, label]) => html`
                         <button key=${k} className=${'lang-seg' + (motifFree[k] ? ' active' : '')}
                                 aria-pressed=${motifFree[k]}
                                 onClick=${() => setMotifFree((s) => ({ ...s, [k]: !s[k] }))}>${label}</button>`)}
                       <button className="lang-seg active" disabled aria-pressed="true" title="the position is always searched">Position</button>
                     </div>
-                    <p className="qr-faint">A lit button lets the search choose that setting. A dark one pins it to the value set elsewhere in this panel.</p>
+                    <p className="qr-faint">A lit button lets the search choose that setting. A dark one pins it to the value the plain symbol has.</p>
 
                     <p className="ctl-sec-h" style=${{ marginTop: 12 }}>Means</p>
-                    <${Field} label="Junk tail" info=${html`
+                    <${Field} label="Junk tail" htmlFor="qr-tail-limit" info=${html`
                       <${Info} label="the junk tail">
-                        <p>The tail is extra text appended to your payload, ${tailAllowed ? (preset === 'url' ? 'behind a # so no server ever sees it' : 'behind a space') : 'which this payload kind has no harmless place for'}. It is visible in the encoded text. Without a tail there are no free bits to solve with.</p>
-                        <p>Tail characters run from @ to _, which gives five free bits per byte. Using all eight bits would make the text invalid UTF-8, and decoders would return an empty string.</p>
+                        <p>The tail is extra text appended to your payload, ${tailAllowed ? (preset === 'url' ? 'behind a # so no server ever sees it' : 'behind a space') : (hasFragment ? 'which would change the # part your address already has' : 'which this payload kind has no harmless place for')}. It is visible in the encoded text. Without a tail there are no free bits to solve with.</p>
+                        <p>The tail consists of 32 different letters, which gives five free bits per byte. Every one of them is allowed in a link. Using all eight bits would make the text invalid UTF-8, and decoders would return an empty string.</p>
                       <//>`}>
-                      <select className="qr-in" value=${String(motifTail)} disabled=${!tailAllowed}
+                      <select id="qr-tail-limit" className="qr-in" value=${String(motifTail)} disabled=${!tailAllowed}
                               onChange=${(e) => setMotifTail(+e.target.value)}>
                         ${TAIL_CHOICES.map((c) => html`<option key=${c.v} value=${String(c.v)}>${c.label}</option>`)}
                       </select>
                     <//>
                     ${!tailAllowed && html`<p className="qr-note">
-                      This payload kind has no place for a junk tail, so there are no free bits. The figure can only come out of the correction budget. That works for small figures and fails for words.
+                      ${hasFragment
+                        ? 'This address already has a # part. A tail would change it, and the link could lead to a different place. So there are no free bits.'
+                        : 'This payload kind has no place for a junk tail, so there are no free bits.'}
+                      ${' '}The figure can only come out of the correction budget. That works for small figures and fails for words.
                     </p>`}
                     ${urlFormsAvailable && html`
                       <${React.Fragment}>
@@ -6459,17 +6645,17 @@
                                 onClick=${() => setAnimPlay((p) => !p)}>${animPlay ? '❚❚ Pause' : '▶ Play'}</button>
                         <span className="qr-note">frame ${animFrame + 1} of ${frameCount}</span>
                       </div>
-                      <${Field} label="Speed">
+                      <${Field} label="Speed" group=${true}>
                         <div className="seg-row">
                           ${ANIM_SPEEDS.map((s, i) => html`
-                            <button key=${s.label} className=${'lang-seg' + (speedIdx === i ? ' active' : '')}
+                            <button key=${s.label} className=${'lang-seg' + (speedIdx === i ? ' active' : '')} aria-pressed=${speedIdx === i}
                                     onClick=${() => setSpeedIdx(i)}>${s.label}</button>`)}
                         </div>
                       <//>
-                      <${Field} label="Snakes">
+                      <${Field} label="Snakes" group=${true}>
                         <div className="seg-row">
                           ${SNAKE_DENSITY.map((s, i) => html`
-                            <button key=${s.label} className=${'lang-seg' + (densityIdx === i ? ' active' : '')}
+                            <button key=${s.label} className=${'lang-seg' + (densityIdx === i ? ' active' : '')} aria-pressed=${densityIdx === i}
                                     onClick=${() => setDensityIdx(i)}>${s.label}</button>`)}
                         </div>
                       <//>
@@ -6539,7 +6725,7 @@
                     <input className="qr-range" type="range" min="0" max="100" step="1" value=${Math.round(bgAlpha * 100)}
                            onInput=${(e) => setBgAlpha(+e.target.value / 100)}/>
                   <//>
-                  <div className="qr-chips">
+                  <div className="qr-chips" role="group" aria-label="Color presets">
                     <button className="lang-seg" onClick=${() => { setFg(null); setBgColor(null); setBgAlpha(0); }}>Follow the skin</button>
                     <button className="lang-seg" onClick=${() => { setFg('#000000'); setBgColor('#ffffff'); setBgAlpha(1); }}>Black on white</button>
                     <button className="lang-seg" onClick=${() => { setFg('#ffffff'); setBgColor('#000000'); setBgAlpha(1); }}>White on black</button>
@@ -6604,12 +6790,12 @@
                           <option key=${k} value=${String(k)}>${k}${ok && sym.maskScores ? ' - penalty ' + sym.maskScores[k] : ''}</option>`)}
                       </select>
                     <//>
-                    <${Field} label="Encoding mode" info=${html`
+                    <${Field} label="Encoding mode" htmlFor="qr-encoding-mode" info=${html`
                       <${Info} label="the encoding mode">
                         <p>Byte mode is written as UTF-8 without an ECI header, as almost every generator does and almost every reader assumes. Non-ASCII text therefore works with almost every reader, but the standard does not guarantee it.</p>
                         <p>Numeric and alphanumeric are cheaper per character but cannot represent every text. A forced mode that does not fit leaves the symbol empty and says so.</p>
                       <//>`}>
-                      <select className="qr-in" value=${forceMode} onChange=${(e) => setForceMode(e.target.value)}>
+                      <select id="qr-encoding-mode" className="qr-in" value=${forceMode} onChange=${(e) => setForceMode(e.target.value)}>
                         <option value="auto">Automatic</option>
                         <option value="num">Numeric</option>
                         <option value="alnum">Alphanumeric</option>
@@ -6650,12 +6836,12 @@
                   ${anatomy && html`
                     <${React.Fragment}>
                       <div className="qr-anat">
-                        <div className="qr-chips" style=${{ marginBottom: 8 }}>
+                        <div className="qr-chips" role="group" aria-label="What the colors show" style=${{ marginBottom: 8 }}>
                           ${[['role', 'Data vs correction'], ['block', 'Blocks'], ['function', 'Fixed patterns']].map(([id, label]) => html`
                             <button key=${id} className=${'lang-seg' + (ovMode === id ? ' active' : '')}
                                     onClick=${() => setOvMode(id)}>${label}</button>`)}
                         </div>
-                        <div className="qr-chips" style=${{ marginBottom: 8 }}>
+                        <div className="qr-chips" role="group" aria-label="Simulated damage" style=${{ marginBottom: 8 }}>
                           ${[['none', 'No damage'], ['patch', 'Center patch'], ['free', 'Paint by hand']].map(([id, label]) => html`
                             <button key=${id} className=${'lang-seg' + (occMode === id ? ' active' : '')}
                                     onClick=${() => setOccMode(id)}>${label}</button>`)}
@@ -6705,7 +6891,7 @@
 
                   ${view === 'motif' && html`
                     <${React.Fragment}>
-                      ${!motifLive && html`<p className="qr-note">
+                      ${!motifLive && !(corridorMode && !tailAllowed) && html`<p className="qr-note">
                         ${corridorMode
                           ? 'Press "Search". The tool looks for a junk tail whose symbol contains one long connected run of dark modules and hands that run to the animated Snake shape.'
                           : (wholeMode
@@ -6801,12 +6987,17 @@
                                 ? 'All ' + motifLive.cells + ' cells solved exactly. No error correction spent: this is an ordinary, undamaged QR code that contains the figure.'
                                 : (motifLive.wrong
                                   ? motifLive.wrong + ' of ' + motifLive.cells + ' cells differ from the design because overwriting modules is switched off.'
-                                  : motifLive.forced + ' of ' + motifLive.cells + ' cells were forced as deliberate errors. Worst block uses ' + motifLive.cost.worst + ' of ' + motifLive.cost.capacity + ' correctable codewords' + (motifLive.cost.ok ? '.' : ', which is over budget: this symbol no longer decodes.'))}
+                                  : (motifLive.cost.ok
+                                    ? motifLive.forced + ' of ' + motifLive.cells + ' cells were forced as deliberate errors. Worst block uses ' + motifLive.cost.worst + ' of ' + motifLive.cost.capacity + ' correctable codewords.'
+                                    : html`<b>${motifRun ? 'No readable code found yet.' : 'No readable code found.'}</b>
+                                      ${' '}The closest attempt is shown, and it no longer decodes. ${motifLive.forced} of ${motifLive.cells} cells were forced as deliberate errors.
+                                      ${' '}Its worst block needs ${motifLive.cost.worst} correctable codewords and has ${motifLive.cost.capacity}.
+                                      ${' '}${motifRun ? '' : motifHelp}`))}
                             </span>
                             <${Info} label="what these numbers mean">
                               <p>A cell is one module of the figure. <b>Solved</b>: the junk tail was chosen so the module comes out right on its own. <b>Forced</b>: no tail could reach it, so it was written over the top as a deliberate error.</p>
                               <p><b>Worst block</b> counts those errors per block. Reed-Solomon corrects each block separately, so a few forced modules in one block can break a code whose total looks harmless.</p>
-                              <p>A cell is unreachable when it sits on a bit of your own payload or on one of the three fixed bits of a junk byte.</p>
+                              <p>A cell is unreachable when it sits on a bit of your own payload or on a bit of a junk character that is not free.</p>
                             <//>
                           </div>
                           <div className="qr-stats">
@@ -6888,12 +7079,13 @@
                       ${damage && html`
                         <div className=${'qr-verdict ' + (damage.verdict === 'decodes' ? 'ok' : (damage.verdict === 'marginal' ? 'warn' : 'bad'))}>
                           ${damage.verdict === 'unlocatable' && html`<span>
-                            The damage reaches a ${damage.functionHits.finder ? 'finder' : (damage.functionHits.timing ? 'timing' : 'format')} pattern.
-                            A scanner cannot locate the grid, so the correction budget never comes into play.
+                            ${UNREADABLE_TEXT[damage.reason]}
+                            ${' '}The correction budget never comes into play.
                           </span>`}
                           ${damage.verdict !== 'unlocatable' && html`<span>
                             Worst block: <b>${damage.worst} of ${damage.budget}</b> correctable codewords used${damage.verdict === 'fails' ? ', which is over budget' : ''}.
                             ${' '}${damage.verdict === 'decodes' ? 'Still has margin.' : (damage.verdict === 'marginal' ? 'Exactly at the limit, with nothing left for print and camera.' : ' This symbol no longer decodes.')}
+                            ${damage.verdict !== 'fails' && damage.functionHits.separator > 0 && ' The damage also touches the light border around a corner square. Most scanners cope with one dark module there and fewer with several.'}
                           </span>`}
                           <${Info} label="what this verdict covers">
                             <p>"Decodes" means the correction budget holds. It does not mean your phone will manage: blur, glare, angle and print bleed are not modeled.</p>
@@ -6906,13 +7098,13 @@
                     <p className="ctl-sec-h">Export
                       <${Info} label="the export sizes">
                         <p>The list offers whole pixels per module only. A fractional scale puts soft seams between the modules, and scanners dislike them.</p>
-                        <p>Every entry is the finished file, ${total} modules across including the quiet zone. The largest is the biggest canvas browsers still allocate. The SVG carries the same width and scales freely past it.</p>
+                        <p>Every entry is the finished file, ${total} modules across including the quiet zone. The largest sizes need a lot of memory and can fail, above all on phones. The page tells you when that happens. The SVG carries the same width and scales freely past it.</p>
                         <p>Exports render the plain symbol, never the anatomy colors. Windows clipboards tend to flatten PNG transparency to black, so use the download when you need the alpha channel.</p>
                       <//>
                     </p>
                     <${Field} label="Size">
                       <select className="qr-in" value=${sizePick ? String(sizePick.target) : ''}
-                              onChange=${(e) => setSizeTarget(+e.target.value)}>
+                              onChange=${(e) => { setSizeTarget(+e.target.value); setExportMsg(''); }}>
                         ${sizeChoices.map((c) => html`
                           <option key=${c.target} value=${String(c.target)}>
                             ${c.px} x ${c.px} px, ${c.scale} px per module
@@ -6927,13 +7119,17 @@
                         ${copied || 'Copy PNG'}
                       </button>
                     </div>
+                    ${exportMsg && html`<p className="qr-verdict bad" role="alert">${exportMsg}</p>`}
+                    ${overBudget && html`<p className="qr-verdict bad">
+                      The symbol above does not decode. Do not print it.
+                    </p>`}
                     ${animated && html`
                       <${React.Fragment}>
                         <p className="ctl-sec-h qr-anim-export">The moving version
                           <${Info} label="the two animated formats">
                             <p>Both hold one loop of ${frameCount} frames and repeat forever. Every frame is the same symbol, so both scan while they play.</p>
                             <p>The GIF is capped at ${gifPx} x ${gifPx} px, well below the sizes above. A GIF stores every frame whole, and at the largest size the file would run to hundreds of megabytes.</p>
-                            <p>The SVG is a fraction of the size and sharp at any scale. It animates in browsers, including as the <code>src</code> of an <code>img</code>. Drawing programs show a single frame, and most chat apps do not accept it. Use the GIF there.</p>
+                            <p>The SVG is a fraction of the size and sharp at any scale. It animates in browsers, including as the <code>src</code> of an <code>img</code>. Programs without CSS animation show the first frame, and most chat apps do not accept it. Use the GIF there.</p>
                             <p>A GIF has one fully transparent color and no partial transparency. Most viewers paint that color white, so a transparent GIF with light modules opens as a blank white square. The SVG has real alpha and does not have this problem.</p>
                           <//>
                         </p>
