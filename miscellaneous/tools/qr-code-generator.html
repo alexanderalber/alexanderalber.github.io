@@ -271,6 +271,8 @@
     .qr-mrow{display:flex;gap:2px}
     .qr-mcell{width:14px;height:14px;border-radius:3px;padding:0;margin:0;border:none;flex:0 0 auto}
     button.qr-mcell{cursor:pointer}
+    /* a finger on the drawing paints and does not scroll the page */
+    .qr-mgrid-edit{touch-action:none;user-select:none;-webkit-user-select:none}
     .qr-mcell.on{background:var(--tool-emph)}
     .qr-mcell.off{background:var(--tool-hairline)}
     .qr-mcell.free{background:transparent;box-shadow:inset 0 0 0 1px var(--tool-hairline)}
@@ -2623,10 +2625,12 @@
         out.push('<path d="' + frames[0] + '" fill="' + fg + '"/>');
       } else {
         for (i = 0; i < n; i++) {
-          /* step-end plus a negative delay of -(i*delayCs/100)s puts frame i's
-             opaque window exactly on its own slot. An empty frame string still
-             gets a path, so the slot arithmetic stays a plain multiplication. */
-          var delayS = (i * delayCs) / 100;
+          /* A negative delay starts a frame that far INTO its cycle. Frame i has
+             to be opaque i slots after the start, so it begins n - i slots in.
+             With -i slots, as it was until 2026-12-23, the frames came in
+             reverse and the snakes crawled tail first. An empty frame string
+             still gets a path, so every slot keeps its place. */
+          var delayS = (((n - i) % n) * delayCs) / 100;
           out.push('<path d="' + frames[i] + '" fill="' + fg + '" class="qf"' + (i ? ' opacity="0"' : '') +
                    ' style="animation-delay:' + (delayS === 0 ? '0' : '-' + qrNum(delayS, 2)) + 's"/>');
         }
@@ -3119,14 +3123,32 @@
       ] }
     ];
 
-    /* One click of the brush. A cell that already has the brush's value goes
-       back to light, which is what an empty grid is made of, so a second click
-       takes the first one back. */
-    function gridPaint(rows, r, c, brush) {
-      return rows.map(function (row, i) {
-        return i !== r ? row
-          : row.slice(0, c) + (row.charAt(c) === brush ? '.' : brush) + row.slice(c + 1);
+    /* What a stroke of the brush writes, decided by the cell it starts on. A cell
+       that already has the brush's value goes back to light, which is what an
+       empty grid is made of, so a second click takes the first one back. The
+       whole stroke keeps that value: dragging never flickers cells on and off. */
+    function gridStroke(rows, r, c, brush) {
+      return rows[r].charAt(c) === brush ? '.' : brush;
+    }
+    // cells: [[row, column], ...], all set to the same value
+    function gridSet(rows, cells, value) {
+      var out = rows.slice();
+      cells.forEach(function (p) {
+        var row = out[p[0]];
+        if (row === undefined || p[1] < 0 || p[1] >= row.length) return;
+        out[p[0]] = row.slice(0, p[1]) + value + row.slice(p[1] + 1);
       });
+      return out;
+    }
+    /* The cells on the straight line between two cells, both included. A fast
+       drag reports only some of the cells it crosses. */
+    function gridLine(r0, c0, r1, c1) {
+      var n = Math.max(Math.abs(r1 - r0), Math.abs(c1 - c0)), out = [];
+      for (var i = 0; i <= n; i++) {
+        var t = n ? i / n : 0;
+        out.push([Math.round(r0 + (r1 - r0) * t), Math.round(c0 + (c1 - c0) * t)]);
+      }
+      return out;
     }
 
     /* Swap the two wishes and leave everything else alone. A free cell stays
@@ -4624,7 +4646,7 @@
       FONTS: FONTS, FONT3: FONT3, FONT5: FONT5,
       JUNK_BASE: JUNK_BASE, JUNK_BITS: JUNK_BITS, JUNK_FLIP: JUNK_FLIP, tailSeparator: tailSeparator,
       emptyTarget: emptyTarget, textTarget: textTarget, gridTarget: gridTarget,
-      GRID_PRESETS: GRID_PRESETS, gridInvert: gridInvert, gridPaint: gridPaint,
+      GRID_PRESETS: GRID_PRESETS, gridInvert: gridInvert, gridStroke: gridStroke, gridSet: gridSet, gridLine: gridLine,
       hangulTarget: hangulTarget, hangulSyllable: hangulSyllable,
       hangulDecompose: hangulDecompose, consGlyph: consGlyph,
       HANGUL_CHO: CHO, HANGUL_JUNG: JUNG_CHARS, HANGUL_JONG: JONG, SYL_GAP: SYL_GAP,
@@ -5225,8 +5247,11 @@
     const BRUSHES = [['#', 'Dark'], ['.', 'Light'], ['-', 'Free']];
 
     /* The figure, drawn as itself. In grid mode the same cells are the editor,
-       which is the whole point: what you paint is what the solver is handed. */
+       which is the whole point: what you paint is what the solver is handed.
+       onPaint(cells, start) gets the cells a stroke has reached; start is true
+       for its first cell. */
     function MotifCells({ target, onPaint }) {
+      const last = useRef(null);                     // last cell of the running stroke
       if (!target || !target.w) {
         return html`<p className="qr-faint">Nothing to place yet.</p>`;
       }
@@ -5238,13 +5263,39 @@
           const cls = 'qr-mcell' + (v === 1 ? ' on' : (v === 0 ? ' off' : ' free'));
           cells.push(onPaint
             ? html`<button key=${c} type="button" className=${cls}
+                     data-cell=${r + ',' + c}
                      aria-label=${'row ' + (r + 1) + ', column ' + (c + 1)}
-                     onClick=${() => onPaint(r, c)}/>`
+                     onClick=${(e) => { if (!e.detail) onPaint([[r, c]], true); }}/>`
             : html`<span key=${c} className=${cls}/>`);
         }
         rows.push(html`<div key=${r} className="qr-mrow">${cells}</div>`);
       }
-      return html`<div className="qr-mgrid">${rows}</div>`;
+      if (!onPaint) return html`<div className="qr-mgrid">${rows}</div>`;
+      /* The pointer paints on the way down and along the drag. The click that
+         follows it is ignored above by its detail, which is 0 only when the
+         click comes from the keyboard. */
+      const cellAt = (e) => {
+        const el = document.elementFromPoint(e.clientX, e.clientY);
+        const hit = el && el.closest('[data-cell]');
+        return hit && e.currentTarget.contains(hit) ? hit.getAttribute('data-cell').split(',').map(Number) : null;
+      };
+      const down = (e) => {
+        const at = e.isPrimary && e.button === 0 ? cellAt(e) : null;
+        if (!at) return;
+        e.currentTarget.setPointerCapture(e.pointerId);   // a release outside still ends the stroke
+        last.current = at;
+        onPaint([at], true);
+      };
+      const move = (e) => {
+        if (!last.current || !e.isPrimary) return;
+        const at = cellAt(e), from = last.current;
+        if (!at || (at[0] === from[0] && at[1] === from[1])) return;
+        last.current = at;
+        onPaint(QRP.gridLine(from[0], from[1], at[0], at[1]), false);
+      };
+      const end = () => { last.current = null; };
+      return html`<div className="qr-mgrid qr-mgrid-edit" onPointerDown=${down} onPointerMove=${move}
+        onPointerUp=${end} onPointerCancel=${end}>${rows}</div>`;
     }
 
     function App() {
@@ -5444,7 +5495,12 @@
 
       const pinnedVersion = Math.max(motifVMin, baseSym.error ? minVersion : baseSym.version);
 
-      const paintGrid = (r, c) => setMotifGrid((g) => QRP.gridPaint(g, r, c, motifBrush));
+      const strokeRef = useRef('#');                       // what the running stroke writes
+      const paintGrid = (cells, start) => {
+        if (start) strokeRef.current = QRP.gridStroke(motifGrid, cells[0][0], cells[0][1], motifBrush);
+        const value = strokeRef.current;
+        setMotifGrid((g) => QRP.gridSet(g, cells, value));
+      };
 
       const fitRef = useRef(null);
       const stopSearch = useCallback(() => {
@@ -6359,7 +6415,7 @@
                           <button className="lang-seg" onClick=${() => setMotifGrid(QRP.gridInvert(motifGrid))}>Invert</button>
                           <button className="lang-seg" onClick=${() => setMotifGrid(blankGrid(motifGrid.length))}>Clear</button>
                         </div>
-                        <p className="qr-faint">Click a cell to paint it. Click it again to clear it.</p>
+                        <p className="qr-faint">Click a cell or drag across several to paint them. Start on a painted cell to clear instead.</p>
                         <p className="qr-faint">"Light" cells are wishes too and cost the same as "Dark" ones. "Free" cells cost nothing and take whatever the code gives them.</p>
                         <p className="qr-faint">"Invert" swaps dark and light and leaves free cells free. An inverted figure is expensive: every background cell becomes a wish for dark, and the search can rarely grant that many.</p>
                       <//>`}
