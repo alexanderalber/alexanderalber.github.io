@@ -2302,11 +2302,19 @@ function bgFloorFor(opts, spec) {
            does not appear in the readout as a small number that looks like a
            finding.
 
-   'fade'  "absent fades". Data at the bottom of the scale is SUPPOSED to
-           disappear into the page, everything above it is not. So the required
-           distance ramps in over the map: entry 0 is excused entirely and the
-           requirement reaches the full bgFloor at the top. This is the mode for
-           a heatmap where the low end means nothing happened.
+   'fade'  "absent fades". One end of the scale is SUPPOSED to disappear into the
+           page, everything beyond it is not. So the required distance ramps in
+           over the map: the entry at that end is excused entirely and the
+           requirement reaches the full bgFloor at the other. This is the mode
+           for a heatmap where one end means nothing happened.
+
+           WHICH end is decided by the background: the one closer to it, that is
+           the dark end on a dark page and the light end on a white one. Computed
+           as the smaller of the two readings, which is the same thing and has no
+           jump where both ends are equally close. A map and its flipped twin
+           therefore score the same. Until 2026-12-23 it was always the first
+           entry, the dark end of a sequential map, and on a white page the mode
+           punished exactly the end that was meant to fade.
 
    'floor' "nothing disappears". Every entry, the first included, owes the full
            bgFloor. This is the mode for a map whose low end carries real data.
@@ -2329,20 +2337,21 @@ function bgTerm(rgb, bgHex, bgMode, bgFloor, closed) {
   ColorCore.rgbToOklab(bg[0], bg[1], bg[2], blab, 0);
   var n = rgb.length / 3;
   var tmp = new Float64Array(3);
-  var acc = 0;
+  var fade = bgMode === 'fade' && !closed;
+  var acc = 0, accLast = 0;                  // excusing the first entry, the last entry
   for (var i = 0; i < n; i++) {
     ColorCore.rgbToOklab(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2], tmp, 0);
     var dL = tmp[0] - blab[0], da = tmp[1] - blab[1], db = tmp[2] - blab[2];
     var d = Math.sqrt(dL * dL + da * da + db * db);
-    var need = floor;
-    if (bgMode === 'fade' && !closed) {
-      need = floor * (n > 1 ? i / (n - 1) : 1);
-    }
-    if (d < need) {
-      var s = need - d;
-      acc += s * s;
+    var u = fade && n > 1 ? i / (n - 1) : 1;
+    var s = floor * u - d;
+    if (s > 0) acc += s * s;
+    if (fade) {
+      s = floor * (n > 1 ? 1 - u : 1) - d;
+      if (s > 0) accLast += s * s;
     }
   }
+  if (fade && accLast < acc) acc = accLast;
   return (acc / n) / ENERGY_SCALE.bg;
 }
 
@@ -4579,11 +4588,10 @@ function suggestColormaps(anchors, family, opts) {
      per orientation, forward first, and the ramp of the reversed one is the
      reversal of the forward one: the spec, the anchor distances, the verdict
      and the cv are all shared, because none of them can tell the two apart (see
-     SUGGEST_ORIENTATIONS). The terms are shared too, with one exception: under
-     bgMode 'fade' the background term excuses the FIRST entries, so it does see
-     the direction and is computed again for the flipped ramp. The SEARCH still
-     runs on the forward ramp only. A closed family yields one orientation only,
-     since reversing a cyclic map produces the same map.
+     SUGGEST_ORIENTATIONS). The terms are shared too: bgMode 'fade' excuses the
+     end closer to the background, wherever it sits, see bgTerm. A closed family
+     yields one orientation only, since reversing a cyclic map produces the same
+     map.
 
      Expanding after the cut, not before, is what makes `count` mean tiles: the
      caller asks for twelve tiles and gets twelve tiles, not six designs. */
@@ -4595,16 +4603,14 @@ function suggestColormaps(anchors, family, opts) {
       var d = designs[i];
       var rev = orientations[j];
       var shownRamp = rev ? reverseRamp(d.ramp) : d.ramp;
-      var shownTerms = rev && ctx.bgMode === 'fade'
-        ? energyTerms(shownRamp.lab, shownRamp.rgb, d.spec, ctx) : d.terms;
       var c = {
         combo: d.combo,
         key: d.key + (rev ? ',reversed' : ''),
         spec: d.spec,
         reversed: rev,
         ramp: shownRamp,
-        terms: shownTerms,
-        energy: shownTerms === d.terms ? d.energy : energy(shownTerms, w),
+        terms: d.terms,
+        energy: d.energy,
         dists: d.dists,
         hit: d.hit,
         verdict: d.verdict,
@@ -5798,10 +5804,8 @@ globalThis.CmapCore = {
                 ${both && html`
                   <!-- The flip. Outside the rung head, because a button inside
                       a button is invalid HTML and the browser unnests it
-                      silently. Both directions carry identical numbers, except
-                      for the background term under "Low end may fade", which
-                      excuses the first entries. A diverging map has the same
-                      lightness at both ends, so naming an end by its lightness
+                      silently. Both directions carry identical numbers. A
+                      diverging map has the same lightness at both ends, so naming an end by its lightness
                       says nothing there: its button names what it does. -->
                   <button type="button" className="cmap-flip"
                     onClick=${() => onOpen(c.reversed ? g.forward.key : g.reversed.key)}
@@ -6657,11 +6661,12 @@ globalThis.CmapCore = {
                           carry real data.
                         </p>
                         <p>
-                          "Low end may fade" lets the first entry melt into the background. The
-                          distance it asks for grows from 0 at the first entry to
-                          ${' ' + fmt(C.BG_MIN, 2)} at the last. Use it for heatmaps where the low
-                          end means "nothing happened". The search takes the unflipped map, so a
-                          sequential map fades at its dark end. That suits a dark background.
+                          "One end may fade" lets the end that is closer to the background melt into
+                          it. On a white page that is the light end, on a dark page the dark one. The
+                          distance it asks for grows from 0 at that end to
+                          ${' ' + fmt(C.BG_MIN, 2)} at the other. Use it for heatmaps where one end
+                          means "nothing happened". Flip the map if your low values should sit at
+                          that end.
                         </p>
                         <p>
                           <b>Both are penalties and not guarantees.</b> If one of your colors is
@@ -6669,14 +6674,14 @@ globalThis.CmapCore = {
                           under "The map on ${bgHex}" counts them.
                         </p>
                         <p>
-                          The two modes differ in which part of the scale must stand clear. A ramp
-                          and its flipped twin therefore score differently under fade. Measured on
-                          one ramp against white: 2.78 and 0.00 under "Low end may fade", 3.09
-                          for both under "Nothing may disappear".
+                          The two modes differ in which part of the scale must stand clear.
+                          Measured on one ramp from dark to near white, on a white page:
+                          0.00 under "One end may fade", 3.09 under "Nothing may disappear".
+                          Flipping the ramp changes neither.
                         </p>
                         <p>
-                          On a cyclic map, "Low end may fade" behaves like "Nothing may
-                          disappear". A closed ramp has no low end.
+                          On a cyclic map, "One end may fade" behaves like "Nothing may
+                          disappear". A closed ramp has no ends.
                         </p>
                       <//>
                     `}
@@ -6690,7 +6695,7 @@ globalThis.CmapCore = {
                       <${Seg}
                         options=${[
                           { id: 'free', label: 'Ignore' },
-                          { id: 'fade', label: 'Low end may fade' },
+                          { id: 'fade', label: 'One end may fade' },
                           { id: 'floor', label: 'Nothing may disappear' }
                         ]}
                         value=${bgMode} onChange=${setBgMode} ariaLabel="Background constraint" />
