@@ -42,6 +42,7 @@
   <style>
     .ero-drop{border:2px dashed var(--pico-muted-border-color);border-radius:12px;padding:2rem 1rem;text-align:center;cursor:pointer;transition:border-color .15s,background .15s}
     .ero-drop:hover,.ero-drop.drag{border-color:var(--pico-primary);background:var(--pico-card-background-color)}
+    .ero-dragover{outline:2px dashed var(--pico-primary);outline-offset:6px;border-radius:8px}
     .ero-drop p{margin:0}
     .ero-drop .ero-hint{color:var(--pico-muted-color);font-size:.85em;margin-top:.4rem}
     .ero-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.7rem 1rem}
@@ -312,14 +313,17 @@
             map[i00 + W] += amount * (1 - fx) * fy;
             map[i00 + W + 1] += amount * fx * fy;
           } else {
-            /* erode with a weighted brush around the droplet, never more than the drop in height */
+            /* erode with a weighted brush around the droplet, never more than the drop
+               in height, and no cell below the droplet's next height: a brush reaching over
+               lower ground would dig pits without a floor, mostly at the map edge */
             var take = Math.min((capacity - sediment) * p.erode, -dh);
             var cx = Math.round(x), cy = Math.round(y);
             for (var b = 0; b < bn; b++) {
               var px = cx + bx[b], py = cy + by[b];
               if (px < 0 || px >= W || py < 0 || py >= H) continue;
-              var delta = take * bw[b];
-              map[py * W + px] -= delta;
+              var pi = py * W + px;
+              var delta = Math.min(take * bw[b], Math.max(0, map[pi] - hNew));
+              map[pi] -= delta;
               sediment += delta;
             }
           }
@@ -339,15 +343,13 @@
        checks that). acc: {erosion, deposition, flow}, Float32Arrays of W*H
        that the run adds to: material the brush takes per cell, material
        dropped per cell (bilinear, like the map), and the droplet's water per
-       step (bilinear at its position before the step). The loop only notes
-       each brush's total at its centre; one pass with the brush weights at
-       the end spreads it, which gives the same sums at a fraction of the cost. */
+       step (bilinear at its position before the step). */
     function hydraulicErodeMasked(map, W, H, p, onProgress, acc) {
       var rand = mulberry32(p.seed >>> 0);
       var radius = Math.max(1, Math.round(p.radius));
       var brush = brushTemplate(radius);
       var bx = brush.x, by = brush.y, bw = brush.w, bn = brush.n;
-      var ec = new Float32Array(W * H), ad = acc.deposition, af = acc.flow;
+      var ae = acc.erosion, ad = acc.deposition, af = acc.flow;
 
       for (var d = 0; d < p.droplets; d++) {
         if (onProgress && (d & 2047) === 0) onProgress(d);
@@ -405,15 +407,16 @@
             ad[i00 + W] += amount * (1 - fx) * fy;
             ad[i00 + W + 1] += amount * fx * fy;
           } else {
-            /* erode with a weighted brush around the droplet, never more than the drop in height */
+            /* erode, with the same limits as in hydraulicErode */
             var take = Math.min((capacity - sediment) * p.erode, -dh);
             var cx = Math.round(x), cy = Math.round(y);
-            ec[cy * W + cx] += take;
             for (var b = 0; b < bn; b++) {
               var px = cx + bx[b], py = cy + by[b];
               if (px < 0 || px >= W || py < 0 || py >= H) continue;
-              var delta = take * bw[b];
-              map[py * W + px] -= delta;
+              var pi = py * W + px;
+              var delta = Math.min(take * bw[b], Math.max(0, map[pi] - hNew));
+              map[pi] -= delta;
+              ae[pi] += delta;
               sediment += delta;
             }
           }
@@ -423,18 +426,6 @@
           water *= (1 - p.evaporate);
           if (water < 0.005) break;
           x = nx; y = ny;
-        }
-      }
-      var ae = acc.erosion;
-      for (cy = 0; cy < H; cy++) {
-        for (cx = 0; cx < W; cx++) {
-          var t = ec[cy * W + cx];
-          if (t === 0) continue;
-          for (b = 0; b < bn; b++) {
-            px = cx + bx[b]; py = cy + by[b];
-            if (px < 0 || px >= W || py < 0 || py >= H) continue;
-            ae[py * W + px] += t * bw[b];
-          }
         }
       }
       if (onProgress) onProgress(p.droplets);
@@ -820,9 +811,17 @@
       return fillTransparent(data, function (i) { return rgba[i * 4 + 3] === 0; });
     }
 
-    /* img: result of UPNG.decode
+    /* UPNG.decode does not throw for a PNG that breaks off before its end, it
+       returns no pixel data (or too little), which would read as a flat map */
+    function pixelsComplete(img) {
+      var bits = [1, 0, 3, 1, 2, 0, 4][img.ctype] * img.depth;
+      return !!img.data && img.data.byteLength >= img.height * Math.ceil(img.width * bits / 8);
+    }
+
+    /* img: result of UPNG.decode; throws {code: 'decode'} when pixels are missing
        -> {data Float32Array, width, height, bitDepth, transparent: pixel count} */
     function heightmapFromUPNG(img, toRGBA8) {
+      if (!pixelsComplete(img)) throw { code: 'decode' };
       var hm = heightsFromUPNG(img, toRGBA8), d = new Uint8Array(img.data);
       var key = img.tabs ? img.tabs.tRNS : null;     // PNG transparency by color key, 0 is a valid key
       var t = null, src = null;
@@ -899,6 +898,8 @@
     };
     var RES_FACTORS = [1, 2, 4, 8];
     var DROPLETS_PER_CELL = 0.75;
+    var MIN_SIDE = 16;                 /* px; the solver needs some room, 1 px wide maps give NaN */
+    var AUTO_MAX_SIDE = 1024;
     /* [setting, url name, min, max, integer], or [setting, url name, [allowed strings]] */
     var PARAMS = [
       ['strength', 'strength', 0.1, 3, false],
@@ -922,6 +923,35 @@
       ['outSize', 'size', ['work', 'unity', 'unreal']]
     ];
 
+    /* The resolution factors a W x H map can use: full, and every coarser one that
+       leaves at least MIN_SIDE px on both sides. */
+    function resFactors(W, H) {
+      return RES_FACTORS.filter(function (f) { return f === 1 || Math.ceil(Math.min(W, H) / f) >= MIN_SIDE; });
+    }
+
+    /* the factor a newly loaded map starts with: the finest that keeps the larger
+       side within AUTO_MAX_SIDE, else the coarsest possible */
+    function autoFactor(W, H) {
+      var list = resFactors(W, H);
+      for (var i = 0; i < list.length; i++) if (Math.max(W, H) / list[i] <= AUTO_MAX_SIDE) return list[i];
+      return list[list.length - 1];
+    }
+
+    function paramSpec(key) {
+      for (var i = 0; i < PARAMS.length; i++) if (PARAMS[i][0] === key) return PARAMS[i];
+      return null;
+    }
+
+    /* A typed or URL value for a numeric setting -> a number inside its range, whole
+       or with the 4 decimals buildQuery writes, so that a run's link repeats the run.
+       null for an empty or unreadable value. */
+    function clampSetting(key, raw) {
+      var spec = paramSpec(key), v = String(raw).trim() === '' ? NaN : +raw;
+      if (!isFinite(v)) return null;
+      v = Math.min(spec[3], Math.max(spec[2], v));
+      return spec[4] ? Math.round(v) : +v.toFixed(4);
+    }
+
     function parseSeed(s) {
       if (s == null || !/^\s*\d{1,10}\s*$/.test(s)) return null;
       var n = +s;
@@ -941,10 +971,8 @@
           if (spec[2].indexOf(raw.trim()) >= 0) settings[spec[0]] = raw.trim();
           continue;
         }
-        var v = +raw;
-        if (!isFinite(v)) continue;
-        if (spec[4]) v = Math.round(v);
-        v = Math.min(spec[3], Math.max(spec[2], v));
+        var v = clampSetting(spec[0], raw);
+        if (v === null) continue;
         if (spec[0] === 'thermalOn') v = v === 1;
         if (spec[0] === 'factor' && RES_FACTORS.indexOf(v) < 0) continue;
         settings[spec[0]] = v;
@@ -1034,7 +1062,7 @@
        'r16' (always 16 bit, outDepth does not apply), settings.outSize 'work' |
        'unity' | 'unreal' (resampleBilinear to exportSize).
        -> {file: the bytes to download, ext: 'png' | 'r16', png: a PNG of the
-       same heights and size (the hand-off to Heightmap to STL takes it),
+       same heights and size,
        export: {lo, hi, mode: exact|shift|scale|full, shift, depth, format, W, H}} */
     function exportHeightmap(map, W, H, range, inUnit, inDepth, settings) {
       var s = Object.assign({}, DEFAULTS, settings);
@@ -1049,6 +1077,15 @@
       er.depth = depth; er.format = r16 ? 'r16' : 'png'; er.W = sz.W; er.H = sz.H;
       var png = encodePNGGray(data, sz.W, sz.H, er.lo, er.hi, depth);
       return { file: r16 ? encodeR16(data, sz.W, sz.H, er.lo, er.hi) : png, ext: er.format, png: png, export: er };
+    }
+
+    /* PNG for the hand-off to Heightmap to STL: same heights, but always at the working
+       size. An engine size is square and would distort a map that is not. */
+    function stlPng(map, W, H, range, inUnit, inDepth, settings) {
+      var s = Object.assign({}, DEFAULTS, settings);
+      if (s.outFormat === 'r16') s.outDepth = '16';
+      s.outFormat = 'png'; s.outSize = 'work';
+      return exportHeightmap(map, W, H, range, inUnit, inDepth, s).png;
     }
 
     /* masks in [0,1] (normalizeMasks) -> 16 bit grayscale PNGs at the export
@@ -1078,11 +1115,13 @@
        deposition, flow} Float32Arrays in [0,1] at W x H, masksRaw: the same
        before normalizing (height units in [0,1] terms; flow in droplet water),
        maskPng: {erosion, deposition, flow} 16 bit PNG bytes at the export size,
-       as the page's mask downloads} or null for a flat map. Same seed +
+       as the page's mask downloads} or null for a flat map and for one with less
+       than MIN_SIDE (16) px on a side at the working resolution. Same seed +
        settings + input = same output. */
     function simulate(heights, W, H, settings, seed, unit) {
       var s = Object.assign({}, DEFAULTS, settings);
       var ds = downsample(new Float32Array(heights), W, H, s.factor);
+      if (Math.min(ds.W, ds.H) < MIN_SIDE) return null;
       var map = new Float32Array(ds.data);
       var range = normalize01(map);
       if (!range) return null;
@@ -1106,6 +1145,11 @@
       PARAMS: PARAMS,
       RES_FACTORS: RES_FACTORS,
       DROPLETS_PER_CELL: DROPLETS_PER_CELL,
+      MIN_SIDE: MIN_SIDE,
+      resFactors: resFactors,
+      autoFactor: autoFactor,
+      paramSpec: paramSpec,
+      clampSetting: clampSetting,
       parseSeed: parseSeed,
       parseQuery: parseQuery,
       buildQuery: buildQuery,
@@ -1113,6 +1157,7 @@
       simulate: simulate,
       exportRange: exportRange,
       exportHeightmap: exportHeightmap,
+      stlPng: stlPng,
       encodePNGGray: encodePNGGray,
       encodeR16: encodeR16,
       ENGINE_SIZES: ENGINE_SIZES,
@@ -1180,7 +1225,11 @@
         try {
           const img = UPNG.decode(buf);
           return ERO.heightmapFromUPNG(img, UPNG.toRGBA8);
-        } catch (e) { /* fall through to canvas (8 bit) */ }
+        } catch (e) {
+          /* A file that breaks off is an error: the canvas would show the part that
+             arrived. Anything else UPNG cannot read falls through to it (8 bit). */
+          if (e && e.code === 'decode') throw e;
+        }
       }
       const url = URL.createObjectURL(file);
       try {
@@ -1269,9 +1318,9 @@
       }
     },
 
-    /* Stores the exported PNG in IndexedDB (via the shared handoff module) so
-       heightmap-to-stl.html (opened with ?from=erosion) can pick it up; the
-       reader deletes the entry. */
+    /* Stores the eroded map as PNG (ERO.stlPng) in IndexedDB (via the shared
+       handoff module) so heightmap-to-stl.html (opened with ?from=erosion) can
+       pick it up; the reader deletes the entry. */
     handoffToStl: function (blob, name) {
       return AlberHandoff.put('eroded-heightmap', blob, name);
     }
@@ -1367,6 +1416,7 @@
         toStl: 'Open Heightmap to STL',
         doneNote: 'The exported heightmap has the working resolution, which can be smaller than the input, unless you choose an engine size. By default it is a 16 bit PNG and keeps the height scale and the orientation of the input: a spot the erosion did not touch has the same height level as before, so the tile still fits next to its uneroded neighbours. A note appears when the erosion digs below the lowest or builds above the highest level and the export has to shift the map. Bit depth, height scale, file format (PNG, or RAW for Unity and Unreal) and export size can be changed under "Advanced parameters" without simulating again. "Open Heightmap to STL" opens the STL tool with the eroded terrain already loaded, for 3D printing.',
         errFlat: 'This image is completely flat: all pixels have the same value. There is nothing to erode.',
+        errSmall: 'This image is too small. The simulation needs at least 16 pixels on each side.',
         errHuge: 'Too many cells for the simulation. Choose a coarser working resolution.',
         warnSlow: 'That is a lot of cells. The simulation may take a while. A coarser working resolution is much faster.',
         errFormat: (fmt) => fmt === 'tiff' || fmt === 'exr'
@@ -1472,6 +1522,7 @@
         toStl: 'Heightmap zu STL öffnen',
         doneNote: 'Die exportierte Heightmap hat die Arbeitsauflösung, die kleiner als die Eingabe sein kann, außer du wählst eine Engine-Größe. Standardmäßig ist sie ein 16-bit-PNG und behält Höhenmaßstab und Orientierung der Eingabe: Eine Stelle, die die Erosion nicht berührt hat, hat dieselbe Höhenstufe wie vorher. Die Kachel passt also weiter neben ihre unerodierten Nachbarn. Gräbt die Erosion unter die tiefste oder baut über die höchste Stufe hinaus, muss der Export die Karte verschieben; dann erscheint ein Hinweis. Bittiefe, Höhenmaßstab, Dateiformat (PNG oder RAW für Unity und Unreal) und Exportgröße lassen sich unter "Erweiterte Parameter" ändern, ohne neu zu simulieren. "Heightmap zu STL öffnen" öffnet das STL-Tool mit dem erodierten Gelände, für den 3D-Druck.',
         errFlat: 'Dieses Bild ist komplett flach: Alle Pixel haben denselben Wert. Es gibt nichts zu erodieren.',
+        errSmall: 'Dieses Bild ist zu klein. Die Simulation braucht mindestens 16 Pixel auf jeder Seite.',
         errHuge: 'Zu viele Zellen für die Simulation. Wähle eine gröbere Arbeitsauflösung.',
         warnSlow: 'Das sind sehr viele Zellen. Die Simulation kann dauern. Eine gröbere Arbeitsauflösung ist deutlich schneller.',
         errFormat: (fmt) => fmt === 'tiff' || fmt === 'exr'
@@ -1521,7 +1572,8 @@
           const wpx = host.clientWidth || 600;
           /* The box spans the full content width now, so the 0.55 ratio alone
              would make it tower on a wide screen; 560 px is where it stops. */
-          const hpx = Math.max(300, Math.min(560, Math.round(wpx * 0.55)));
+          const heightFor = (w) => Math.max(300, Math.min(560, Math.round(w * 0.55)));
+          const hpx = heightFor(wpx);
           renderer.setSize(wpx, hpx);
           renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
           host.style.height = hpx + 'px';
@@ -1549,7 +1601,21 @@
             controls.update();
             renderer.render(scene, camera);
           })();
-          stateRef.current.stop = () => cancelAnimationFrame(raf);
+          // The frame follows the page width (window size, phone rotation).
+          let lastW = wpx;
+          const ro = new ResizeObserver(() => {
+            const w = host.clientWidth;
+            if (!w || w === lastW) return;
+            lastW = w;
+            const h = heightFor(w);
+            host.style.height = h + 'px';
+            renderer.setSize(w, h);
+            camera.aspect = w / h;
+            camera.updateProjectionMatrix();
+            renderer.render(scene, camera);
+          });
+          ro.observe(host);
+          stateRef.current.stop = () => { cancelAnimationFrame(raf); ro.disconnect(); };
           if (rebuildRef.current) rebuildRef.current();
         }
         if (window.THREE) init();
@@ -1581,8 +1647,15 @@
 
       const rebuild = useCallback(() => {
         const s = stateRef.current;
-        if (!s || !grid) return;
+        if (!s) return;
         const { THREE, group, material } = s;
+        const dropMesh = () => {
+          if (!s.mesh) return;
+          group.remove(s.mesh);
+          s.mesh.geometry.dispose();
+          s.mesh = null;
+        };
+        if (!grid) { dropMesh(); return; }   // flat or too small: nothing to show, not the previous terrain
         const maxDim = Math.max(grid.W, grid.H);
         const M = 200;
         const mx = Math.max(2, Math.round(M * grid.W / maxDim));
@@ -1593,11 +1666,7 @@
         if (s.mesh && s.mx === mx && s.my === my) {
           geo = s.mesh.geometry;
         } else {
-          if (s.mesh) {
-            group.remove(s.mesh);
-            s.mesh.geometry.dispose();
-            s.mesh = null;
-          }
+          dropMesh();
           geo = new THREE.BufferGeometry();
           geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(mx * my * 3), 3));
           const idx = new Uint32Array((mx - 1) * (my - 1) * 6);
@@ -1644,8 +1713,24 @@
       `;
     }
 
+    /* ---------- number field ---------- */
+    /* Shows the typed text as it is while the field has the focus, so it can be cleared
+       and retyped. The setting itself only ever gets values inside its range; an empty
+       field leaves it alone. On blur the field shows the setting again. */
+    function NumField({ name, step, value, onValue }) {
+      const [text, setText] = useState(null);
+      const spec = ERO.paramSpec(name);
+      return html`<input className="tool-input" type="number" min=${spec[2]} max=${spec[3]} step=${step}
+        value=${text == null ? value : text}
+        onChange=${e => {
+          setText(e.target.value);
+          const v = ERO.clampSetting(name, e.target.value);
+          if (v != null) onValue({ [name]: v });
+        }}
+        onBlur=${() => setText(null)} />`;
+    }
+
     /* ---------- main app ---------- */
-    const RES_FACTORS = ERO.RES_FACTORS;
     const WARN_CELLS = 1600000;      /* ~1265², noticeably slow */
     const MAX_CELLS = 4800000;       /* hard limit */
 
@@ -1699,6 +1784,7 @@
       const [seedText, setSeedText] = useState(INITIAL_Q.seed == null ? '' : String(INITIAL_Q.seed));
       const [copied, setCopied] = useState(false);
       const fileInput = useRef(null);
+      const loadNo = useRef(0);                          // counts loads; only the latest one may finish
 
       const resetRun = (r) => {
         EROApp.cancel();
@@ -1722,24 +1808,27 @@
           /* a ?res= from the URL wins once, for the first map, if it leaves at least 16 px */
           if (urlRes.current) {
             urlRes.current = false;
-            if (Math.ceil(Math.min(next.W, next.H) / prev.factor) >= 16) return prev;
+            if (ERO.resFactors(next.W, next.H).includes(prev.factor)) return prev;
           }
-          const f = RES_FACTORS.find(x => Math.max(next.W, next.H) / x <= 1024) || 8;
-          return { ...prev, factor: f };
+          return { ...prev, factor: ERO.autoFactor(next.W, next.H) };
         });
       }
 
       function onFile(file) {
+        const no = ++loadNo.current;
         setLoadErr(null);
         EROApp.decodeFile(file).then(decoded => {
+          if (no !== loadNo.current) return;
           applySource({ data: decoded.data, W: decoded.width, H: decoded.height, bitDepth: decoded.bitDepth, transparent: decoded.transparent, name: decoded.name, demo: false });
         }).catch(e => {
+          if (no !== loadNo.current) return;
           setLoadErr(e && e.code === 'format' ? { code: 'format', fmt: e.fmt }
             : { code: e && e.code === 'transparent' ? 'transparent' : 'decode' });
         });
       }
 
       function loadDemo(shape) {
+        loadNo.current++;
         const n = 512;
         const s = shape == null ? randomSeed() : shape;
         applySource({ data: ERO.demoTerrain(n, s), W: n, H: n, bitDepth: 16, name: null, demo: true, demoSeed: s });
@@ -1749,29 +1838,61 @@
         if (INITIAL_Q.demo != null) loadDemo(INITIAL_Q.demo === true ? null : INITIAL_Q.demo);
       }, []);
 
-      /* normalized working map at the chosen resolution */
+      /* Drops count anywhere on the page, as in heightmap-to-stl. Without this the
+         browser would open the dropped file and the settings would be gone. */
+      const onFileRef = useRef(null);
+      onFileRef.current = onFile;
+      useEffect(() => {
+        const hasFile = (e) => !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files');
+        const inField = (e) => /^(INPUT|TEXTAREA)$/.test(e.target.tagName || '');
+        const over = (e) => {
+          const file = hasFile(e);
+          if (!file && inField(e)) return;          // dragging text into a field stays possible
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = file ? 'copy' : 'none';
+          if (file) setDrag(true);
+        };
+        const leave = (e) => { if (!e.relatedTarget) setDrag(false); };
+        const drop = (e) => {
+          setDrag(false);
+          if (!hasFile(e) && inField(e)) return;
+          e.preventDefault();
+          if (e.dataTransfer && e.dataTransfer.files[0]) onFileRef.current(e.dataTransfer.files[0]);
+        };
+        window.addEventListener('dragover', over);
+        window.addEventListener('dragleave', leave);
+        window.addEventListener('drop', drop);
+        return () => {
+          window.removeEventListener('dragover', over);
+          window.removeEventListener('dragleave', leave);
+          window.removeEventListener('drop', drop);
+        };
+      }, []);
+
+      /* normalized working map at the chosen resolution, or {bad: message key} */
       const work = useMemo(() => {
         if (!src) return null;
+        if (Math.min(src.W, src.H) < ERO.MIN_SIDE) return { bad: 'errSmall' };
         const ds = ERO.downsample(src.data, src.W, src.H, p.factor);
         const data = new Float32Array(ds.data);
         const range = ERO.normalize01(data);
-        if (!range) return { flat: true };
+        if (!range) return { bad: 'errFlat' };
         return { data, W: ds.W, H: ds.H, range };
       }, [src, p.factor]);
 
-      const cells = work && !work.flat ? work.W * work.H : 0;
+      const cells = work && !work.bad ? work.W * work.H : 0;
       const droplets = Math.max(1000, Math.round(cells * ERO.DROPLETS_PER_CELL * p.strength));
 
       const problems = useMemo(() => {
         if (!work) return [];
         const out = [];
-        if (work.flat) out.push({ lvl: 'error', key: 'errFlat' });
+        if (work.bad) out.push({ lvl: 'error', key: work.bad });
         if (cells > MAX_CELLS) out.push({ lvl: 'error', key: 'errHuge' });
         else if (cells > WARN_CELLS) out.push({ lvl: 'warn', key: 'warnSlow' });
         return out;
       }, [work, cells]);
 
-      const canRun = work && !work.flat && cells <= MAX_CELLS && job.phase !== 'running';
+      const canRun = work && !work.bad && cells <= MAX_CELLS && job.phase !== 'running';
       const seedFixed = ERO.parseSeed(seedText);
       const seedBad = seedText.trim() !== '' && seedFixed == null;
 
@@ -1806,14 +1927,13 @@
 
       /* The download for a finished run (PNG or .r16). Back to the input's
          height scale by default: a 16 bit file counts 1 level per unit, an 8 bit
-         file 257, the demo's 0..1 floats span the 16 bit range. pngBlob is the
-         same heightmap as PNG, for the hand-off to the STL tool. */
+         file 257, the demo's 0..1 floats span the 16 bit range. */
+      const inUnit = !src || src.demo ? 65535 : src.bitDepth === 8 ? 257 : 1;
+      const inDepth = !src || src.demo ? 16 : src.bitDepth;
       function exportFile(map, W, H, range, settings) {
-        const ex = ERO.exportHeightmap(map, W, H, range,
-          src.demo ? 65535 : src.bitDepth === 8 ? 257 : 1, src.demo ? 16 : src.bitDepth, settings);
+        const ex = ERO.exportHeightmap(map, W, H, range, inUnit, inDepth, settings);
         const blob = new Blob([ex.file], { type: ex.ext === 'png' ? 'image/png' : 'application/octet-stream' });
-        const pngBlob = ex.ext === 'png' ? blob : new Blob([ex.png], { type: 'image/png' });
-        return { blob: pngBlob, blobUrl: URL.createObjectURL(blob), size: blob.size, export: ex.export };
+        return { blobUrl: URL.createObjectURL(blob), size: blob.size, export: ex.export };
       }
 
       /* changing the export options after a run re-encodes, no new simulation;
@@ -1831,7 +1951,7 @@
           maskPart = exportMaskFiles(result.masks, result.W, result.H, settings);
         }
         setResult({ ...result, settings, ...exportFile(result.data, result.W, result.H, result.range, settings), ...maskPart });
-      }, [p.outDepth, p.outScale, p.outFormat, p.outSize]);
+      }, [result, p.outDepth, p.outScale, p.outFormat, p.outSize]);   // result: options changed during the run
 
       function cancel() {
         EROApp.cancel();
@@ -1841,7 +1961,7 @@
       }
 
       const afterGrid = result || live;
-      const shownGrid = view === 'after' && afterGrid ? afterGrid : (work && !work.flat ? work : null);
+      const shownGrid = view === 'after' && afterGrid ? afterGrid : (work && !work.bad ? work : null);
       const fbase = (src && src.name ? 'eroded_' + src.name.replace(/\.(png|jpe?g)$/i, '') : 'eroded_terrain')
         + (result ? '_s' + result.seed : '');
       const ex = result && result.export;
@@ -1849,11 +1969,12 @@
       /* a RAW file carries no size, so the name does */
       const fname = fbase + (isR16 ? '_' + ex.W + 'x' + ex.H + '.r16' : '.png');
       const pngName = fbase + '.png';
-      const sizeOpts = work && !work.flat ? ['work', 'unity', 'unreal'].map(k => ({ k, ...ERO.exportSize(k, work.W, work.H) })) : [];
+      const sizeOpts = work && !work.bad ? ['work', 'unity', 'unreal'].map(k => ({ k, ...ERO.exportSize(k, work.W, work.H) })) : [];
       /* link that repeats the finished run: settings, seed and, for the demo, its shape */
       const runLink = result && src ? location.origin + location.pathname + '?'
         + ERO.buildQuery(result.settings || p, { demo: src.demo ? src.demoSeed : null, seed: result.seed })
         + (lang !== 'en' ? '&lang=' + lang : '') : null;
+      useEffect(() => { setCopied(false); }, [runLink]);   // "Copied" belongs to one link
 
       return html`
         <div className="container" style=${{ paddingBottom: '2rem' }}>
@@ -1864,10 +1985,7 @@
           ${!src ? (
             html`<div>
               <div className=${'ero-drop' + (drag ? ' drag' : '')}
-                   onClick=${() => fileInput.current.click()}
-                   onDragOver=${e => { e.preventDefault(); setDrag(true); }}
-                   onDragLeave=${() => setDrag(false)}
-                   onDrop=${e => { e.preventDefault(); setDrag(false); if (e.dataTransfer.files[0]) onFile(e.dataTransfer.files[0]); }}>
+                   onClick=${() => fileInput.current.click()}>
                 <p><b>${T.drop}</b></p>
                 <p className="ero-hint">${T.dropHint}</p>
               </div>
@@ -1877,7 +1995,7 @@
               </div>
             </div>`
           ) : (
-            html`<div className="ero-stats" style=${{ alignItems: 'center', gap: '.5rem .9rem' }}>
+            html`<div className=${'ero-stats' + (drag ? ' ero-dragover' : '')} style=${{ alignItems: 'center', gap: '.5rem .9rem' }}>
               <span><b>${src.demo ? T.demoLabel(src.demoSeed) : T.loaded(src)}</b></span>
               <button type="button" className="tool-btn tool-btn-sm" onClick=${() => fileInput.current.click()}>
                 ${ToolIcons.el("upload")}${T.replace}</button>
@@ -1906,9 +2024,8 @@
               </label>
               <label>${T.resolution}
                 <select className="tool-input" value=${p.factor} onChange=${e => set({ factor: +e.target.value })}>
-                  ${RES_FACTORS.map(f => {
+                  ${ERO.resFactors(src.W, src.H).map(f => {
                     const W = Math.ceil(src.W / f), H = Math.ceil(src.H / f);
-                    if (W < 16 || H < 16) return null;
                     return html`<option key=${f} value=${f}>
                       ${(f === 1 ? T.resFull : T.resNth(f)) + ` (${W} × ${H})`}
                     </option>`;
@@ -1938,16 +2055,13 @@
               <p className="ero-sub">${T.thermalHint}</p>
               <div className="ero-grid">
                 <label>${T.talus}
-                  <input className="tool-input" type="number" min="10" max="80" step="1" value=${p.talusDeg}
-                         onChange=${e => set({ talusDeg: +e.target.value })} />
+                  <${NumField} name="talusDeg" step="1" value=${p.talusDeg} onValue=${set} />
                 </label>
                 <label>${T.thermalIter}
-                  <input className="tool-input" type="number" min="1" max="200" step="5" value=${p.thermalIter}
-                         onChange=${e => set({ thermalIter: Math.round(+e.target.value) })} />
+                  <${NumField} name="thermalIter" step="5" value=${p.thermalIter} onValue=${set} />
                 </label>
                 <label>${T.thermalStrength}
-                  <input className="tool-input" type="number" min="0.05" max="1" step="0.05" value=${p.thermalStrength}
-                         onChange=${e => set({ thermalStrength: +e.target.value })} />
+                  <${NumField} name="thermalStrength" step="0.05" value=${p.thermalStrength} onValue=${set} />
                 </label>
               </div>
             </div>`}
@@ -1960,20 +2074,16 @@
                 <p className="ctl-group-h">${T.grpFlow}</p>
                 <div className="ero-grid">
                   <label>${T.inertia}
-                    <input className="tool-input" type="number" min="0" max="1" step="0.01" value=${p.inertia}
-                           onChange=${e => set({ inertia: +e.target.value })} />
+                    <${NumField} name="inertia" step="0.01" value=${p.inertia} onValue=${set} />
                   </label>
                   <label>${T.gravity}
-                    <input className="tool-input" type="number" min="0.5" max="10" step="0.5" value=${p.gravity}
-                           onChange=${e => set({ gravity: +e.target.value })} />
+                    <${NumField} name="gravity" step="0.5" value=${p.gravity} onValue=${set} />
                   </label>
                   <label>${T.maxSteps}
-                    <input className="tool-input" type="number" min="16" max="256" step="8" value=${p.maxSteps}
-                           onChange=${e => set({ maxSteps: Math.round(+e.target.value) })} />
+                    <${NumField} name="maxSteps" step="8" value=${p.maxSteps} onValue=${set} />
                   </label>
                   <label>${T.evaporate}
-                    <input className="tool-input" type="number" min="0" max="0.2" step="0.005" value=${p.evaporate}
-                           onChange=${e => set({ evaporate: +e.target.value })} />
+                    <${NumField} name="evaporate" step="0.005" value=${p.evaporate} onValue=${set} />
                   </label>
                 </div>
               </div>
@@ -1981,20 +2091,16 @@
                 <p className="ctl-group-h">${T.grpSed}</p>
                 <div className="ero-grid">
                   <label>${T.capacity}
-                    <input className="tool-input" type="number" min="0.5" max="16" step="0.5" value=${p.capacity}
-                           onChange=${e => set({ capacity: +e.target.value })} />
+                    <${NumField} name="capacity" step="0.5" value=${p.capacity} onValue=${set} />
                   </label>
                   <label>${T.erode}
-                    <input className="tool-input" type="number" min="0.05" max="1" step="0.05" value=${p.erode}
-                           onChange=${e => set({ erode: +e.target.value })} />
+                    <${NumField} name="erode" step="0.05" value=${p.erode} onValue=${set} />
                   </label>
                   <label>${T.deposit}
-                    <input className="tool-input" type="number" min="0.05" max="1" step="0.05" value=${p.deposit}
-                           onChange=${e => set({ deposit: +e.target.value })} />
+                    <${NumField} name="deposit" step="0.05" value=${p.deposit} onValue=${set} />
                   </label>
                   <label>${T.radius}
-                    <input className="tool-input" type="number" min="1" max="8" step="1" value=${p.radius}
-                           onChange=${e => set({ radius: Math.round(+e.target.value) })} />
+                    <${NumField} name="radius" step="1" value=${p.radius} onValue=${set} />
                   </label>
                 </div>
               </div>
@@ -2081,7 +2187,8 @@
                      const dest = e.currentTarget.href;
                      /* store first, navigate after; on failure navigate anyway
                         (the STL tool then simply starts empty, as before) */
-                     EROApp.handoffToStl(result.blob, pngName).then(
+                     const png = ERO.stlPng(result.data, result.W, result.H, result.range, inUnit, inDepth, result.settings);
+                     EROApp.handoffToStl(new Blob([png], { type: 'image/png' }), pngName).then(
                        () => { location.href = dest; },
                        () => { location.href = dest; }
                      );
