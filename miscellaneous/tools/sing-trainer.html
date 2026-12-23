@@ -84,7 +84,7 @@
         <p style="color:var(--tool-label);max-width:70ch">Notes scroll across a staff toward a hit line. Sing each note into the microphone when it reaches the line. A colored trace on the staff shows the pitch you sing, live. Exercises: hold single notes, sing scales and triads, or sing generated melodies. Every exercise stays inside the voice range you choose.</p>
       </div>
     </div>
-    <script>(function(){if((localStorage.getItem('lang')||'en')!=='de')return;var r=document.getElementById('root');r.querySelector('h1').textContent='Sing-Trainer';r.querySelector('p').textContent='Noten laufen auf einer Notenzeile zu einer Ziellinie. Jede Note ins Mikrofon singen, wenn sie die Linie erreicht. Eine farbige Spur auf der Notenzeile zeigt live, welchen Ton du singst. Übungen: Einzeltöne halten, Tonleitern und Dreiklänge singen oder generierte Melodien singen. Jede Übung bleibt im gewählten Stimmumfang.';})()</script>
+    <script>(function(){if((localStorage.getItem('lang')||'en')!=='de')return;var r=document.getElementById('root');r.querySelector('h1').textContent='Gesangstrainer';r.querySelector('p').textContent='Noten laufen auf einer Notenzeile zu einer Ziellinie. Jede Note ins Mikrofon singen, wenn sie die Linie erreicht. Eine farbige Spur auf der Notenzeile zeigt live, welchen Ton du singst. Übungen: Einzeltöne halten, Tonleitern und Dreiklänge singen oder generierte Melodien singen. Jede Übung bleibt im gewählten Stimmumfang.';})()</script>
   </main>
 
   <script id="singcore">
@@ -232,7 +232,9 @@
     // Melody: weighted random walk on scale degrees. Starts on the tonic
     // closest to the middle of the range, ends on the nearest tonic, mostly
     // steps, leaps larger than a third resolve stepwise in the other direction,
-    // bounces off the range limits.
+    // bounces off the range limits. No step is taken from which the tonic can no
+    // longer be reached, so the closing step is never larger than the difficulty
+    // allows (the leap rule wins over this at difficulty 3).
     var DIFF_WEIGHTS = {
       1: [[1, 1]],
       2: [[1, 0.65], [2, 0.35]],
@@ -252,6 +254,16 @@
       var seq = [idx];
       var weights = DIFF_WEIGHTS[opts.difficulty] || DIFF_WEIGHTS[2];
       var lastStep = 0;
+      var maxSize = weights[weights.length - 1][0];
+      function tonicDist(j) {
+        var d = Infinity;
+        tonicIdx.forEach(function (t) { d = Math.min(d, Math.abs(t - j)); });
+        return d;
+      }
+      function allowed(from, step, left) {
+        var to = from + step;
+        return to >= 0 && to < notes.length && tonicDist(to) <= left * maxSize;
+      }
       for (var k = 1; k < opts.length - 1; k++) {
         var step;
         if (Math.abs(lastStep) > 2) {
@@ -266,6 +278,14 @@
           if (idx + dir * size < 0 || idx + dir * size >= notes.length) dir = -dir;
           if (idx + dir * size < 0 || idx + dir * size >= notes.length) { size = 1; dir = idx < mid ? 1 : -1; }
           step = dir * size;
+          var left = opts.length - 1 - k; // steps still to come after this one
+          if (!allowed(idx, step, left)) {
+            var home = tonicIdx[0];
+            tonicIdx.forEach(function (t) { if (Math.abs(t - idx) < Math.abs(home - idx)) home = t; });
+            var back = Math.sign(home - idx) || -dir;
+            for (size = 1; size < maxSize && !allowed(idx, back * size, left); size++);
+            step = back * size;
+          }
         }
         idx = Math.max(0, Math.min(notes.length - 1, idx + step));
         lastStep = step;
@@ -315,16 +335,50 @@
       return notes[Math.floor(rand() * notes.length)];
     }
 
+    // One exercise: the notes of a mode ('hold' | 'pattern' | 'melody') in one
+    // key. With keyId 'random' only keys whose exercise fits the range are drawn.
+    // Returns {key, spell, midis} or null if nothing fits.
+    function pickExercise(mode, s, rand) {
+      var list = (KEYS[s.tonality] || KEYS.major).slice();
+      if (s.keyId !== 'random') {
+        var fixed = list.filter(function (k) { return k.id === s.keyId; });
+        list = [fixed[0] || list[0]];
+      }
+      while (list.length) {
+        var key = list.splice(Math.floor(rand() * list.length), 1)[0];
+        var spell = spellScale(key, s.tonality);
+        var midis = null;
+        if (mode === 'hold') {
+          var m = pickHoldNote({ spell: spell, low: s.low, high: s.high }, rand);
+          if (m !== null) midis = [m];
+        } else if (mode === 'pattern') {
+          midis = generatePattern(s.pattern, { spell: spell, low: s.low, high: s.high });
+        } else {
+          midis = generateMelody({ spell: spell, low: s.low, high: s.high, length: s.melodyLen, difficulty: s.difficulty }, rand);
+        }
+        if (midis) return { key: key, spell: spell, midis: midis };
+      }
+      return null;
+    }
+
     // ---- pitch detection (McLeod / NSDF autocorrelation) -------------------
     // buf: Float32Array time-domain samples. Returns {freq, clarity, rms} or
     // null (too quiet / no periodicity in [minHz, maxHz]).
+    // The search range is the same for every voice. A range cut to the voice
+    // reads a note above it an octave too low, which strict scoring then counts
+    // as a hit, and misses a note sung an octave below altogether.
+    var PITCH_MIN = 53, PITCH_MAX = 2200;
+    // Lowest and highest note a custom range may contain (A1 = 55 Hz, C7 = 2093 Hz).
+    var RANGE_MIN = 33, RANGE_MAX = 96;
     function detectPitch(buf, sampleRate, minHz, maxHz) {
       var n = buf.length, i;
       var rms = 0;
       for (i = 0; i < n; i++) rms += buf[i] * buf[i];
       rms = Math.sqrt(rms / n);
       if (rms < 0.005) return null;
-      var minTau = Math.max(2, Math.floor(sampleRate / maxHz));
+      // Lags start near zero, not at maxHz: starting later can land inside the
+      // first real peak, which would then be skipped as part of the zero lobe.
+      var minTau = 2;
       var maxTau = Math.min(n - 2, Math.ceil(sampleRate / minHz));
       if (maxTau <= minTau + 2) return null;
       var nsdf = new Float32Array(maxTau + 1);
@@ -336,6 +390,14 @@
           m += a * a + b * b;
         }
         nsdf[tau] = m > 0 ? (2 * acf) / m : 0;
+      }
+      // Parabola through a peak: at high notes the true maximum lies between two
+      // samples, and the sampled value alone would favour a multiple of the period.
+      function refine(t) {
+        var y1 = nsdf[t - 1], y2 = nsdf[t], y3 = nsdf[t + 1];
+        var den = 2 * (2 * y2 - y1 - y3);
+        var shift = den !== 0 ? Math.max(-0.5, Math.min(0.5, (y3 - y1) / den)) : 0;
+        return { tau: t + shift, val: Math.min(1, y2 + 0.25 * (y3 - y1) * shift) };
       }
       // Key maxima between positive zero crossings, after the zero-lag lobe.
       var peaks = [], maxVal = 0;
@@ -349,20 +411,48 @@
           i++;
         }
         if (bestTau > minTau && bestTau < maxTau) {
-          peaks.push([bestTau, best]);
-          if (best > maxVal) maxVal = best;
+          var pk = refine(bestTau);
+          peaks.push(pk);
+          if (pk.val > maxVal) maxVal = pk.val;
         }
       }
       if (!peaks.length || maxVal < 0.5) return null;
       var pick = peaks[0];
-      for (i = 0; i < peaks.length; i++) if (peaks[i][1] >= 0.9 * maxVal) { pick = peaks[i]; break; }
-      var t = pick[0];
-      var y1 = nsdf[t - 1], y2 = nsdf[t], y3 = nsdf[t + 1];
-      var den = 2 * (2 * y2 - y1 - y3);
-      var shift = den !== 0 ? (y3 - y1) / den : 0;
-      if (shift > 0.5) shift = 0.5;
-      if (shift < -0.5) shift = -0.5;
-      return { freq: sampleRate / (t + shift), clarity: y2, rms: rms };
+      for (i = 0; i < peaks.length; i++) if (peaks[i].val >= 0.9 * maxVal) { pick = peaks[i]; break; }
+      var freq = sampleRate / pick.tau;
+      if (freq > maxHz) return null;
+      return { freq: freq, clarity: pick.val, rms: rms };
+    }
+
+    // ---- stored data --------------------------------------------------------
+    // localStorage may hold anything (older versions, other scripts, edits by
+    // hand). Both functions always return something the page can render.
+    function cleanHistory(raw) {
+      if (!Array.isArray(raw)) return [];
+      return raw.filter(function (e) { return e && typeof e === 'object' && typeof e.hit === 'number' && isFinite(e.hit); });
+    }
+
+    function cleanSettings(raw, defaults) {
+      var out = {};
+      var src = raw && typeof raw === 'object' ? raw : {};
+      Object.keys(defaults).forEach(function (k) {
+        var v = src[k];
+        out[k] = typeof v === typeof defaults[k] && (typeof v !== 'number' || isFinite(v)) ? v : defaults[k];
+      });
+      out.low = Math.max(RANGE_MIN, Math.min(RANGE_MAX - 7, Math.round(out.low)));
+      out.high = Math.max(out.low + 7, Math.min(RANGE_MAX, Math.round(out.high)));
+      return out;
+    }
+
+    // Splits a list with gaps into runs of consecutive indices that have a value.
+    function valueRuns(values) {
+      var runs = [], cur = null;
+      values.forEach(function (v, i) {
+        if (typeof v !== 'number' || !isFinite(v)) { cur = null; return; }
+        if (!cur) { cur = []; runs.push(cur); }
+        cur.push(i);
+      });
+      return runs;
     }
 
     // ---- scoring ------------------------------------------------------------
@@ -375,6 +465,12 @@
         if (d < -600) d += 1200;
       }
       return d;
+    }
+
+    // Colour class of a deviation. Good means inside the tolerance, so it counts.
+    function centsClass(absCents, tolCents) {
+      if (absCents <= tolCents) return 'good';
+      return absCents <= 2 * tolCents ? 'mid' : 'bad';
     }
 
     // frameCents: one entry per analysis frame after the onset grace period,
@@ -408,6 +504,15 @@
       PATTERNS: PATTERNS,
       generatePattern: generatePattern,
       pickHoldNote: pickHoldNote,
+      pickExercise: pickExercise,
+      PITCH_MIN: PITCH_MIN,
+      PITCH_MAX: PITCH_MAX,
+      RANGE_MIN: RANGE_MIN,
+      RANGE_MAX: RANGE_MAX,
+      cleanHistory: cleanHistory,
+      cleanSettings: cleanSettings,
+      valueRuns: valueRuns,
+      centsClass: centsClass,
       detectPitch: detectPitch,
       centsDiff: centsDiff,
       scoreNote: scoreNote
@@ -425,7 +530,7 @@
 
   const STRINGS = {
     de: {
-      title: 'Sing-Trainer',
+      title: 'Gesangstrainer',
       intro: 'Noten laufen auf einer Notenzeile zu einer Ziellinie. Jede Note ins Mikrofon singen, wenn sie die Linie erreicht. Eine farbige Spur auf der Notenzeile zeigt live, welchen Ton du singst. Übungen: Einzeltöne halten, Tonleitern und Dreiklänge singen oder generierte Melodien singen. Jede Übung bleibt im gewählten Stimmumfang.',
       tabHold: 'Töne halten', tabPattern: 'Tonleitern & Dreiklänge', tabMelody: 'Melodien', tabHistory: 'Verlauf',
       groupVoice: 'Stimme', groupExercise: 'Übung', groupOptions: 'Optionen',
@@ -441,10 +546,12 @@
       diffs: { 1: 'Nur Sekunden', 2: 'Mit Terzen', 3: 'Mit Sprüngen' },
       lengthLbl: 'Länge', notesWord: 'Töne',
       optPreview: 'Übung vorspielen', optPlayAlong: 'Zieltöne leise mitspielen', optStrictOct: 'Oktavlage streng werten', optNames: 'Notennamen anzeigen',
-      optNote: 'Toleranz und Abweichung sind in Cent (ct) angegeben. 100 Cent sind ein Halbton. Mit „Oktavlage streng werten“ zählt ein Ton eine Oktave zu hoch oder zu tief als nicht getroffen. Die Spur zeichnet ihn trotzdem auf der Zielnote, aber rot. Ohne die Option zählt jede Oktave.',
+      optNote: 'Toleranz und Abweichung sind in Cent (ct) angegeben. 100 Cent sind ein Halbton. Mit „Oktavlage streng werten“ zählt ein Ton eine Oktave zu hoch oder zu tief als nicht getroffen. Die Spur zeichnet ihn trotzdem auf der Zielnote, aber rot. Ohne die Option zählt jede Oktave. Spur und Nadel sind innerhalb der Toleranz grün, bis zum Doppelten gelb und darüber rot.',
       headphones: 'Tipp: Mit Kopfhörern üben. Ohne Kopfhörer hört das Mikrofon die Referenztöne mit.',
-      micEnable: 'Mikrofon aktivieren', micPending: 'Warte auf Mikrofon-Freigabe …', micOn: 'Mikrofon aktiv',
-      micErr: 'Erlaube den Zugriff auf das Mikrofon in den Browsereinstellungen und lade die Seite neu.',
+      micEnable: 'Mikrofon aktivieren', micPending: 'Warte auf Mikrofon-Freigabe …', micOn: 'Mikrofon aktiv', micStop: 'Mikrofon ausschalten',
+      micErr: 'Das Mikrofon ließ sich nicht starten. Prüfe, ob ein Mikrofon angeschlossen oder eingebaut ist und ob die Seite darauf zugreifen darf.',
+      micLost: 'Die Verbindung zum Mikrofon ist abgebrochen. Prüfe das Mikrofon und aktiviere es neu.',
+      hiddenStop: 'Übung abgebrochen, weil die Seite nicht mehr sichtbar war. Dieser Durchlauf wurde nicht gespeichert.',
       micUnsupported: 'Dieser Browser unterstützt keine Mikrofonaufnahme (getUserMedia).',
       privacy: 'Dein Gesang verlässt dieses Gerät nicht. Der Ton wird nur live analysiert, nichts aufgenommen.',
       start: 'Übung starten', again: 'Nochmal', newEx: 'Neue Übung', stop: 'Abbrechen',
@@ -458,6 +565,7 @@
       histMode: 'Modus', histMetric: 'Metrik',
       allModes: 'Alle', metricHit: 'Trefferquote', metricCents: 'Abweichung (Cent)',
       exTooSmall: 'Diese Übung passt nicht in den eingestellten Tonumfang. Bitte den Umfang vergrößern.',
+      exKeyTooSmall: 'Diese Übung passt in dieser Tonart nicht in den eingestellten Tonumfang. Bitte den Umfang vergrößern oder eine andere Tonart wählen.',
       srcNote: 'Dein Gesang wird live im Browser analysiert. Der Ton wird weder gespeichert noch übertragen. Tonhöhenerkennung per Autokorrelation (McLeod/NSDF), Referenz A4 = 440 Hz. Der Ergebnis-Verlauf liegt nur in diesem Browser (localStorage).',
       modeNames: { hold: 'Töne halten', pattern: 'Tonleitern & Dreiklänge', melody: 'Melodien' }
     },
@@ -478,10 +586,12 @@
       diffs: { 1: 'Steps only', 2: 'With thirds', 3: 'With leaps' },
       lengthLbl: 'Length', notesWord: 'notes',
       optPreview: 'Play the exercise first', optPlayAlong: 'Play target notes softly along', optStrictOct: 'Strict octave scoring', optNames: 'Show note names',
-      optNote: 'Tolerance and deviation are in cents (ct). 100 cents make one semitone. With "Strict octave scoring" on, a note sung an octave too high or too low counts as missed. The trace still draws it on the target note, but in red. With the option off, any octave counts.',
+      optNote: 'Tolerance and deviation are in cents (ct). 100 cents make one semitone. With "Strict octave scoring" on, a note sung an octave too high or too low counts as missed. The trace still draws it on the target note, but in red. With the option off, any octave counts. The trace and the needle are green within the tolerance, yellow up to twice the tolerance and red beyond that.',
       headphones: 'Tip: practice with headphones. Without them, the microphone also picks up the reference tones.',
-      micEnable: 'Enable microphone', micPending: 'Waiting for microphone permission …', micOn: 'Microphone active',
-      micErr: 'No microphone access. Allow microphone access in your browser settings, then reload the page.',
+      micEnable: 'Enable microphone', micPending: 'Waiting for microphone permission …', micOn: 'Microphone active', micStop: 'Turn microphone off',
+      micErr: 'Could not start the microphone. Check that a microphone is available and that this page has permission to use it.',
+      micLost: 'The connection to the microphone was lost. Check the microphone and enable it again.',
+      hiddenStop: 'Exercise stopped because the page was no longer visible. This run was not saved.',
       micUnsupported: 'This browser does not support microphone capture (getUserMedia).',
       privacy: 'Your singing never leaves this device. Audio is analyzed live, nothing is recorded.',
       start: 'Start exercise', again: 'Again', newEx: 'New exercise', stop: 'Stop',
@@ -495,6 +605,7 @@
       histMode: 'Mode', histMetric: 'Metric',
       allModes: 'All', metricHit: 'Hit rate', metricCents: 'Deviation (cents)',
       exTooSmall: 'This exercise does not fit into the voice range you set. Widen the range.',
+      exKeyTooSmall: 'In this key, the exercise does not fit into the voice range you set. Widen the range or choose another key.',
       srcNote: 'Your singing is analyzed live in your browser. No audio is saved or transmitted. Pitch detection via autocorrelation (McLeod/NSDF), reference A4 = 440 Hz. The progress history lives only in this browser (localStorage).',
       modeNames: { hold: 'Hold notes', pattern: 'Scales & triads', melody: 'Melodies' }
     }
@@ -570,11 +681,10 @@
     });
   }
   readPalette();
-  function colorForCents(absCents) {
+  // Green means the note counts: the bands follow the chosen tolerance.
+  function colorForCents(absCents, tol) {
     if (absCents === null || absCents === undefined) return COL.faint;
-    if (absCents <= 25) return COL.good;
-    if (absCents <= 50) return COL.mid;
-    return COL.bad;
+    return COL[C.centsClass(absCents, tol)];
   }
   function colorForScore(score) {
     if (!score) return COL.faint;
@@ -585,7 +695,8 @@
 
   // ---- audio engine (outside React) -----------------------------------------
   const AudioEngine = {
-    ctx: null, analyser: null, stream: null, buf: null, ready: false,
+    ctx: null, analyser: null, stream: null, src: null, buf: null, ready: false,
+    onLost: null, // called when the device disappears or the permission is withdrawn
     ensureCtx() {
       if (!this.ctx) {
         const AC = window.AudioContext || window.webkitAudioContext;
@@ -606,14 +717,32 @@
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
       }).then(function (stream) {
         self.stream = stream;
-        const src = ctx.createMediaStreamSource(stream);
+        // 'ended' fires when the device is unplugged or the permission withdrawn,
+        // but not for the stop() in release().
+        stream.getAudioTracks().forEach(function (tr) {
+          tr.addEventListener('ended', function () {
+            if (self.stream !== stream) return;
+            self.release();
+            if (self.onLost) self.onLost();
+          });
+        });
+        const src = self.src = ctx.createMediaStreamSource(stream);
         self.analyser = ctx.createAnalyser();
         self.analyser.fftSize = 2048;
         src.connect(self.analyser);
         self.buf = new Float32Array(self.analyser.fftSize);
         self.ready = true;
         onOk();
-      }).catch(onErr);
+      }).catch(function (e) { self.release(); onErr(e); });
+    },
+    // Switches the microphone off. The context stays, it also plays the tones.
+    release() {
+      const stream = this.stream;
+      this.ready = false;
+      this.stream = null;
+      if (this.src) { try { this.src.disconnect(); } catch (e) {} this.src = null; }
+      this.analyser = null;
+      if (stream) stream.getTracks().forEach(function (tr) { tr.stop(); });
     },
     setWindow(lowMidi) {
       if (!this.analyser) return;
@@ -774,7 +903,8 @@
     const xOf = (i) => (n <= 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW);
     const yOf = (v) => padT + plotH - (Math.max(0, Math.min(yMax, v)) / yMax) * plotH;
     const gridVals = [0, 0.25, 0.5, 0.75, 1].map((f) => Math.round(yMax * f));
-    const linePts = entries.map((e, i) => xOf(i) + ',' + yOf(metric === 'hit' ? e.hit : (e.cents || 0))).join(' ');
+    // A run without a detected voice has no deviation: no point, and the line breaks.
+    const runs = C.valueRuns(vals);
     const xLabelIdx = n <= 1 ? [0] : n <= 7 ? entries.map((_, i) => i) : [0, Math.floor((n - 1) / 2), n - 1];
 
     return html`
@@ -813,9 +943,11 @@
                   </text>
                 </g>
               `)}
-              ${n > 1 && html`<polyline points=${linePts} fill="none" stroke=${COL.accent} strokeWidth="2" strokeLinejoin="round" />`}
-              ${entries.map((e, i) => html`
-                <circle key=${i} cx=${xOf(i)} cy=${yOf(metric === 'hit' ? e.hit : (e.cents || 0))} r="3.5"
+              ${runs.filter((r) => r.length > 1).map((r) => html`
+                <polyline key=${'r' + r[0]} points=${r.map((i) => xOf(i) + ',' + yOf(vals[i])).join(' ')} fill="none" stroke=${COL.accent} strokeWidth="2" strokeLinejoin="round" />
+              `)}
+              ${[].concat(...runs).map((i) => [entries[i], i]).map(([e, i]) => html`
+                <circle key=${i} cx=${xOf(i)} cy=${yOf(vals[i])} r="3.5"
                   fill=${COL.accent} stroke="rgba(0,0,0,0.45)" strokeWidth="1.5">
                   <title>${fmtDate(e.d) + ' · ' + (T.modeNames[e.m] || e.m) + ' · ' + e.hit + '% · ' + (e.cents !== null && e.cents !== undefined ? Math.round(e.cents) + ' ct' : '')}</title>
                 </circle>
@@ -846,12 +978,12 @@
     }, []);
 
     const [tab, setTab] = useState('melody');
-    const [settings, setSettings] = useState(() => Object.assign({}, DEFAULT_SETTINGS, loadJSON(LS_SETTINGS, {})));
+    const [settings, setSettings] = useState(() => C.cleanSettings(loadJSON(LS_SETTINGS, null), DEFAULT_SETTINGS));
     const [mic, setMic] = useState('off'); // off | pending | on | error | unsupported
     const [phase, setPhase] = useState('idle'); // idle | pregame | sing | done
     const [result, setResult] = useState(null);
-    const [err, setErr] = useState(null);
-    const [history, setHistory] = useState(() => loadJSON(LS_HISTORY, []));
+    const [err, setErr] = useState(null); // key into T, so it follows the language
+    const [history, setHistory] = useState(() => C.cleanHistory(loadJSON(LS_HISTORY, [])));
 
     const canvasRef = useRef(null);
     const wrapRef = useRef(null);
@@ -866,13 +998,39 @@
     const settingsRef = useRef(settings);
     const phaseStateRef = useRef(phase);
     const tabRef = useRef(tab);
+    const startReq = useRef(0); // invalidates a start that waits for the microphone
     settingsRef.current = settings;
     phaseStateRef.current = phase;
     tabRef.current = tab;
 
     useEffect(() => { saveJSON(LS_SETTINGS, settings); }, [settings]);
     useEffect(() => { saveJSON(LS_HISTORY, history); }, [history]);
-    useEffect(() => { AudioEngine.setWindow(settings.low); }, [settings.low]);
+    // Another open tab saved a run or cleared the history.
+    useEffect(() => {
+      const on = (e) => { if (e.key === LS_HISTORY) setHistory(C.cleanHistory(loadJSON(LS_HISTORY, []))); };
+      window.addEventListener('storage', on);
+      return () => window.removeEventListener('storage', on);
+    }, []);
+    useEffect(() => {
+      const run = runRef.current;
+      if (!run || run.finished) AudioEngine.setWindow(settings.low);
+    }, [settings.low]);
+
+    // In a hidden tab the frame loop stands still while the audio clock runs on.
+    // Every note missed that way would count as wrong, so the run is dropped.
+    useEffect(() => {
+      const on = () => {
+        const run = runRef.current;
+        if (document.hidden && run && !run.finished) { handleStop(); setErr('hiddenStop'); }
+      };
+      document.addEventListener('visibilitychange', on);
+      return () => document.removeEventListener('visibilitychange', on);
+    }, []);
+
+    useEffect(() => {
+      AudioEngine.onLost = () => { abortRun(); setMic('lost'); };
+      return () => { AudioEngine.onLost = null; };
+    }, []);
 
     const [, themeBump] = useState(0);
     useEffect(() => {
@@ -890,8 +1048,8 @@
     function bumpRange(which, delta) {
       setSettings((s) => {
         let low = s.low, high = s.high;
-        if (which === 'low') low = Math.max(24, Math.min(high - 7, low + delta));
-        else high = Math.max(low + 7, Math.min(96, high + delta));
+        if (which === 'low') low = Math.max(C.RANGE_MIN, Math.min(high - 7, low + delta));
+        else high = Math.max(low + 7, Math.min(C.RANGE_MAX, high + delta));
         return Object.assign({}, s, { voice: 'custom', low, high });
       });
     }
@@ -902,27 +1060,11 @@
       return mid >= 59 ? 'treble' : mid >= 52 ? 'treble8' : 'bass';
     }
 
-    function pickKey(s) {
-      const list = C.KEYS[s.tonality] || C.KEYS.major;
-      if (s.keyId === 'random') return list[Math.floor(Math.random() * list.length)];
-      return list.find((k) => k.id === s.keyId) || list[0];
-    }
-
     function buildExercise(mode, s) {
-      const key = pickKey(s);
-      const spell = C.spellScale(key, s.tonality);
-      let midis = null, bpm = s.bpm;
-      if (mode === 'hold') {
-        const m = C.pickHoldNote({ spell, low: s.low, high: s.high }, Math.random);
-        if (m === null) return null;
-        bpm = 60;
-        midis = [m];
-      } else if (mode === 'pattern') {
-        midis = C.generatePattern(s.pattern, { spell, low: s.low, high: s.high });
-      } else {
-        midis = C.generateMelody({ spell, low: s.low, high: s.high, length: s.melodyLen, difficulty: s.difficulty }, Math.random);
-      }
-      if (!midis) return null;
+      const picked = C.pickExercise(mode, s, Math.random);
+      if (!picked) return null;
+      const { key, spell, midis } = picked;
+      const bpm = mode === 'hold' ? 60 : s.bpm;
       const diaMap = C.makeDiaMapper(spell);
       const clef = clefFor(s);
       const bottomDia = CLEF_BOTTOM_DIA[clef];
@@ -941,6 +1083,7 @@
       notes.forEach((nt) => { nt.startBeat = beatAcc; beatAcc += nt.durBeats; });
       return {
         mode, key, spell, notes, bpm, clef, bottomDia, diaMap,
+        low: s.low, // the detection window follows the exercise, not later settings
         tonality: s.tonality,
         totalBeats: beatAcc,
         keyLabel: keyName(key.id, s.tonality)
@@ -967,7 +1110,8 @@
     function startRun(ex) {
       const s = settingsRef.current;
       const ctx = AudioEngine.ensureCtx();
-      AudioEngine.setWindow(s.low);
+      AudioEngine.setWindow(ex.low);
+      if (ex.mode !== 'hold') ex.bpm = s.bpm; // "Again": same notes, current tempo
       const b = 60 / ex.bpm;
       const nodes = [];
       let t = ctx.currentTime + 0.15;
@@ -1012,11 +1156,16 @@
 
     function handleStart(reuse) {
       setErr(null);
+      const req = ++startReq.current;
       const go = () => {
+        // The permission dialog can stay open for long: the visitor may have
+        // changed the tab in the tool or left the page by now.
+        if (req !== startReq.current) return;
+        if (document.hidden) { setErr('hiddenStop'); return; }
         let ex = reuse ? exerciseRef.current : null;
         if (!ex) {
           ex = buildExercise(tabRef.current, settingsRef.current);
-          if (!ex) { setErr(T.exTooSmall); return; }
+          if (!ex) { setErr(settingsRef.current.keyId === 'random' ? 'exTooSmall' : 'exKeyTooSmall'); return; }
           exerciseRef.current = ex;
         }
         startRun(ex);
@@ -1029,6 +1178,19 @@
       runRef.current = null;
       setPhase('idle');
       setResult(null);
+    }
+
+    // Drops a run in progress; a finished one keeps its result on screen.
+    function abortRun() {
+      startReq.current++;
+      const run = runRef.current;
+      if (run && !run.finished) handleStop();
+    }
+
+    function micOff() {
+      abortRun();
+      AudioEngine.release();
+      setMic('off');
     }
 
     function finishRun(run) {
@@ -1046,7 +1208,9 @@
       const res = { hits, total: ex.notes.length, hitPct, avgCents };
       setResult(res);
       setPhase('done');
-      setHistory((h) => h.concat([{
+      // Start from the stored list: another tab may have added runs meanwhile.
+      const stored = loadJSON(LS_HISTORY, null);
+      setHistory((h) => (stored ? C.cleanHistory(stored) : h).concat([{
         d: new Date().toISOString(),
         m: ex.mode,
         k: ex.key.id + '/' + ex.tonality,
@@ -1065,9 +1229,7 @@
       // 1) read + smooth pitch
       let smoothed = null;
       if (AudioEngine.ready) {
-        const minHz = Math.max(55, C.midiToHz(s.low - 5));
-        const maxHz = Math.min(1600, C.midiToHz(s.high + 7));
-        const raw = AudioEngine.readPitch(minHz, maxHz);
+        const raw = AudioEngine.readPitch(C.PITCH_MIN, C.PITCH_MAX);
         const buf = smoothRef.current;
         buf.push(raw ? C.hzToMidi(raw.freq) : null);
         if (buf.length > 5) buf.shift();
@@ -1141,6 +1303,7 @@
     function updateTuner(smoothed, target, run) {
       const tEl = tunerTargetRef.current, xEl = tunerTextRef.current, nEl = needleRef.current;
       if (!tEl || !xEl || !nEl) return;
+      const tol = target ? run.tol : settingsRef.current.tol;
       let targetTxt = '', sungTxt = '', cents = null;
       if (target) {
         targetTxt = T.target + ': ' + target.name;
@@ -1157,8 +1320,8 @@
         sungTxt = (cents >= 0 ? '+' : '') + Math.round(cents) + ' ct';
         nEl.style.left = 'calc(' + (50 + (cl / 60) * 50) + '% - 1.5px)';
         nEl.style.opacity = '1';
-        nEl.style.background = colorForCents(Math.abs(cents));
-        xEl.style.color = colorForCents(Math.abs(cents));
+        nEl.style.background = colorForCents(Math.abs(cents), tol);
+        xEl.style.color = colorForCents(Math.abs(cents), tol);
       } else {
         nEl.style.opacity = '0.15';
         sungTxt = '···';
@@ -1360,7 +1523,7 @@
           const x0 = beatToX(p0.beat), x1 = beatToX(p1.beat);
           if (x1 < leftEdge || x0 > cssW) continue;
           const clampPos = (d) => Math.max(minPos - 1.5, Math.min(maxPos + 1.5, d - bottomDia));
-          g.strokeStyle = colorForCents(p1.c);
+          g.strokeStyle = colorForCents(p1.c, run.tol);
           g.beginPath();
           g.moveTo(x0, yOfPos(clampPos(p0.dia)));
           g.lineTo(x1, yOfPos(clampPos(p1.dia)));
@@ -1396,6 +1559,7 @@
 
     const isRun = phase === 'pregame';
     function resetForTab(id) {
+      startReq.current++;
       stopRunAudio();
       runRef.current = null;
       exerciseRef.current = null;
@@ -1537,6 +1701,7 @@
                   <span style=${{ width: 8, height: 8, borderRadius: 4, background: COL.good, display: 'inline-block' }}></span>
                   ${T.micOn}
                 </span>
+                <button type="button" className="tool-btn" onClick=${micOff}>${T.micStop}</button>
               `}
               ${!isRun && phase !== 'done' && html`
                 <button type="button" className="tool-btn tool-btn-primary"
@@ -1558,8 +1723,9 @@
               `}
             </div>
             ${mic === 'error' && html`<p style=${{ color: COL.bad, fontSize: 13 }}>${T.micErr}</p>`}
+            ${mic === 'lost' && html`<p style=${{ color: COL.bad, fontSize: 13 }}>${T.micLost}</p>`}
             ${mic === 'unsupported' && html`<p style=${{ color: COL.bad, fontSize: 13 }}>${T.micUnsupported}</p>`}
-            ${err && html`<p style=${{ color: COL.bad, fontSize: 13 }}>${err}</p>`}
+            ${err && html`<p style=${{ color: COL.bad, fontSize: 13 }}>${T[err]}</p>`}
 
             <div ref=${statusRef} style=${{ minHeight: 24, color: COL.text, fontSize: 15, fontWeight: 600 }}></div>
 
@@ -1585,7 +1751,7 @@
                 <div style=${{ fontSize: 14, color: COL.label, marginBottom: 6 }}>${T.result}</div>
                 <div style=${{ display: 'flex', gap: 28, flexWrap: 'wrap', alignItems: 'baseline' }}>
                   <div>
-                    <span style=${{ fontSize: 28, fontWeight: 700, color: colorForCents(result.hitPct >= 80 ? 10 : result.hitPct >= 50 ? 40 : 80) }}>${result.hitPct}%</span>
+                    <span style=${{ fontSize: 28, fontWeight: 700, color: result.hitPct >= 80 ? COL.good : result.hitPct >= 50 ? COL.mid : COL.bad }}>${result.hitPct}%</span>
                     <span style=${{ fontSize: 13, color: COL.foot, marginLeft: 8 }}>${result.hits} ${T.ofNotes} ${result.total} ${result.total === 1 ? T.noteHit : T.notesHit}</span>
                   </div>
                   ${result.avgCents !== null && html`
