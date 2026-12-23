@@ -123,7 +123,7 @@
     <div id="root" style="padding-top:var(--pico-spacing)">
       <div class="container">
         <h1 style="font-size:1.5rem;color:var(--tool-text);margin-bottom:8px">Grabby Aliens Simulator</h1>
-        <p style="color:var(--tool-label);max-width:70ch">A playable version of the grabby aliens model of Robin Hanson, Daniel Martin, Calvin McCarter and Jonathan Paulson (2021). Loud civilizations appear at a rate that rises as a power of time (the hard-steps law). Each one expands as a sphere at a fixed fraction of light speed. No later civilization can appear inside a sphere that has already passed. The universe here is simplified: a static box with periodic boundaries, no cosmological expansion, no curvature. In this box the closed-form nucleation theory that checks the simulation holds exactly.</p>
+        <p style="color:var(--tool-label);max-width:70ch">A playable version of the grabby aliens model of Robin Hanson, Daniel Martin, Calvin McCarter and Jonathan Paulson (2021). Loud civilizations appear at a rate that rises as a power of time (the hard-steps law). Each one expands as a sphere at a fixed fraction of light speed. No later civilization can appear inside a sphere that has already passed. The universe here is simplified: a static box with periodic boundaries, no cosmological expansion, no curvature. In this box the closed-form nucleation theory that checks the simulation holds almost exactly.</p>
       </div>
     </div>
   </main>
@@ -1324,7 +1324,7 @@
       const hostRef = useRef(null);
       const stateRef = useRef(null);
       const rebuildRef = useRef(null);
-      const [webgl, setWebgl] = useState(true);
+      const [problem, setProblem] = useState(null);   // null | 'webgl' | 'load'
 
       useEffect(() => {
         let disposed = false;
@@ -1334,7 +1334,7 @@
           let renderer;
           try {
             renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-          } catch (e) { setWebgl(false); return; }
+          } catch (e) { setProblem('webgl'); return; }
           const host = hostRef.current;
           /* The subject is a sphere, so it fits the SMALLER of the two canvas
              dimensions: a wide short canvas wastes everything to the left and
@@ -1548,6 +1548,11 @@
 
         if (window.THREE) init();
         else window.addEventListener('ga-three-ready', init, { once: true });
+        /* Module scripts run before the window's load event. If three.js is
+           still missing by then, it failed to load and will not come. */
+        const checkLoaded = () => { if (!disposed && !window.THREE) setProblem('load'); };
+        if (document.readyState === 'complete') checkLoaded();
+        else window.addEventListener('load', checkLoaded, { once: true });
 
         /* The render loop keeps running; a theme switch only has to repaint the
            wireframe, the graticule, the observer marker and the per-instance
@@ -1578,6 +1583,7 @@
         return () => {
           disposed = true;
           window.removeEventListener('ga-three-ready', init);
+          window.removeEventListener('load', checkLoaded);
           window.removeEventListener('themechange', onTheme);
           const st = stateRef.current;
           if (st) {
@@ -1772,8 +1778,10 @@
 
       return html`
         <div className="ga-preview" ref=${hostRef} style=${{ height: 480 }}>
-          ${!webgl && html`<div className="ga-nogl">
-            The 3D box needs WebGL, and this browser has WebGL switched off. The statistics, the sky view
+          ${problem && html`<div className="ga-nogl">
+            ${problem === 'load'
+              ? 'The 3D library did not load. Reloading the page may help.'
+              : 'The 3D box needs WebGL, and this browser has WebGL switched off.'}${' '}The statistics, the sky view
             and the volume chart work without it.
           </div>`}
         </div>
@@ -1961,9 +1969,15 @@
 
     /* ---------- app ------------------------------------------------------- */
     const SPEEDS = [{ id: 0.5, label: '0.5' }, { id: 1, label: '1' }, { id: 4, label: '4' }];
-    const N_MIN = 1, N_MAX = 2000;
-    const abundanceToSlider = (v) => Math.log(v / N_MIN) / Math.log(N_MAX / N_MIN);
-    const sliderToAbundance = (u) => Math.max(N_MIN, Math.round(N_MIN * Math.pow(N_MAX / N_MIN, u)));
+    /* The abundance slider runs over a list of whole numbers: every integer at
+       the low end, then steps of 3 %. Every slider step is therefore a different
+       number. A continuous log scale rounded to integers got stuck under the
+       arrow keys, because one step was often too small to change the number. */
+    const ABUNDANCES = [1];
+    while (ABUNDANCES[ABUNDANCES.length - 1] < 2000) {
+      const v = ABUNDANCES[ABUNDANCES.length - 1];
+      ABUNDANCES.push(Math.min(2000, Math.max(v + 1, Math.round(v * 1.03))));
+    }
 
     function App() {
       const [p, setP] = useState({ n: 6, s: 0.8, Ntarget: 50, L: 40, cap: 6000, seed: 1, mc: 1200, fieldRes: 64 });
@@ -2067,6 +2081,11 @@
 
       const set = (patch) => setP((prev) => Object.assign({}, prev, patch));
 
+      /* A run that stops before the box is fully grabbed lacks the civilizations
+         born after tMax. They can change anything that is predicted to happen
+         after tMax, and nothing before it. */
+      const pastEnd = (when) => model.truncated && (when == null || when > model.tMax);
+
       /* observer sentence */
       let obsLine = null, obsNote = null;
       if (view && view.stats) {
@@ -2076,6 +2095,7 @@
           obsNote = 'The observer sits inside a grabby volume. No new civilization can appear there.';
         } else if (st.firstArrival == null) {
           obsLine = 'Safe. This box contains no grabby civilization at all.';
+          if (pastEnd(null)) obsNote = 'This run ends before the box is fully grabbed. Civilizations born later are not counted.';
         } else {
           const c = model.byId.get(st.firstArrivalCiv);
           const mp = model.p;
@@ -2085,6 +2105,9 @@
           obsNote = 'It becomes visible ' + fmtT(gap) + ' before it arrives, from ' +
             d.toFixed(1) + ' Gly away. Visible now: ' + st.visible.length +
             ' of ' + view.born + ' born.';
+          if (pastEnd(st.firstArrival)) {
+            obsNote += ' This run ends before the box is fully grabbed. A civilization born later could arrive sooner.';
+          }
         }
       }
 
@@ -2101,7 +2124,9 @@
           skyLine = nv + ' of ' + view.born + ' civilizations born so far are visible from here.';
         } else if (view.nextVis != null) {
           skyLine = 'Nothing is visible from here yet. The first light from any grabby civilization arrives in ' +
-            fmtT(view.nextVis - tq) + '.';
+            fmtT(view.nextVis - tq) + (pastEnd(view.nextVis) ? ' at the latest.' : '.');
+        } else if (pastEnd(null)) {
+          skyLine = 'Nothing is visible from here up to the end of this run.';
         } else {
           skyLine = 'Nothing is visible from here. In this box, nothing ever will be.';
         }
@@ -2116,7 +2141,7 @@
             law). Each one expands as a sphere at a fixed fraction of light speed. No later civilization can appear
             inside a sphere that has already passed. The universe here is simplified: a static box with periodic
             boundaries, no cosmological expansion, no curvature. In this box the closed-form nucleation theory that
-            checks the simulation holds exactly.
+            checks the simulation holds almost exactly.
           </p>
 
           <${Preview} version=${version} t=${tq} showObs=${obsOn} obs=${obs}
@@ -2174,7 +2199,8 @@
                                         : 'This run: ' + fmtPct(model.earlyRun) + '.') : null} />
             <${Chip} label="First contact"
                      value=${contact && contact.median != null ? 'median ' + fmtT(contact.median) + ' after birth' : 'no second civilization'}
-                     note=${contact && contact.median != null ? "Time from a civilization's birth until its front first meets another civilization's front. 10th to 90th percentile " + fmtT(contact.q10) + ' to ' + fmtT(contact.q90) : null} />
+                     note=${contact && contact.median != null ? "Time from a civilization's birth until its front first meets another civilization's front. 10th to 90th percentile " + fmtT(contact.q10) + ' to ' + fmtT(contact.q90) + '.' +
+                       (model.truncated ? ' This run ends before the box is fully grabbed. Civilizations born later are not counted, so these times may be too long.' : '') : null} />
             ${obsOn && obsLine && html`<${Chip} label="Observer" value=${obsLine} note=${obsNote} />`}
           </div>
 
@@ -2187,7 +2213,9 @@
             its apparent size. Let d be the distance from a bubble's origin to the observer. Units are Gly and Gyr,
             so the speed of light c = 1. Light from the origin needs time d to reach the observer. The front itself
             needs d/s. The warning time is d(1/s - 1): a quarter of the light travel time at s = 0.80, about one
-            percent at s = 0.99. The sky stays empty until shortly before contact and then fills completely.
+            percent at s = 0.99. At s = 0.80 a bubble is about 22 degrees across halfway through the warning time and
+            about 70 degrees just before its front arrives. At s = 0.99 it is about 5 and 16 degrees. When the front
+            arrives, it fills the whole sky.
           </p>
 
           <h2 style=${{ fontSize: '1rem', color: 'var(--tool-emph)', margin: '18px 0 8px' }}>Parameters</h2>
@@ -2206,8 +2234,9 @@
                   <span className="ga-sub">Fraction of light speed the front travels at.</span>
                 </label>
                 <label>Expected grabby civilizations in the box by now <span className="ga-val">${p.Ntarget}</span>
-                  <input type="range" min="0" max="1" step="0.001" value=${abundanceToSlider(p.Ntarget)}
-                         onChange=${(e) => set({ Ntarget: sliderToAbundance(+e.target.value) })} />
+                  <input type="range" min="0" max=${ABUNDANCES.length - 1} step="1"
+                         value=${ABUNDANCES.indexOf(p.Ntarget)} aria-valuetext=${String(p.Ntarget)}
+                         onChange=${(e) => set({ Ntarget: ABUNDANCES[+e.target.value] })} />
                   <span className="ga-sub">Sets the origin rate k so that on average this many civilizations exist by 13.8 Gyr.</span>
                 </label>
               </div>
@@ -2279,7 +2308,7 @@
                   <label>Box side L (Gly)
                     <${NumField} value=${p.L} min=${20} max=${100} step=${5}
                                  onChange=${(v) => set({ L: v })} />
-                    <span className="ga-sub">Periodic cube. A bigger box holds more civilizations at the same density.</span>
+                    <span className="ga-sub">Periodic cube. A bigger box holds more civilizations at the same density. In a small box, bubbles reach around the edges and meet themselves. The grabbed volume then falls slightly short of the closed form.</span>
                   </label>
                   <label>Candidate cap
                     <${NumField} value=${p.cap} min=${500} max=${40000} step=${500}
@@ -2352,8 +2381,9 @@
                 look safe for a reason outside the model.
               </p>
               <p>
-                <b>Sky.</b> A bubble at distance d is visible for only d(1/s - 1) before its front arrives. Most of that time it is
-                a disc a fraction of a degree across. An empty sky is weak evidence for an empty universe.
+                <b>Sky.</b> A bubble at distance d is visible for only d(1/s - 1) before its front arrives. At
+                s = 0.99 that is only one percent of the time its light took to get here. A bubble in the sky is large,
+                but it does not stay there for long. An empty sky is therefore weak evidence for an empty universe.
               </p>
             </div>
           </details>
