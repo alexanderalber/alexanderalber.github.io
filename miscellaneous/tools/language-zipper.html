@@ -98,12 +98,69 @@
     <div id="root" style="padding-top:var(--pico-spacing)">
       <div class="container">
         <h1 style="font-size:1.5rem;color:var(--tool-text);margin-bottom:8px">Language Zipper</h1>
-        <p style="color:var(--tool-label);max-width:70ch">Paste a sentence in any language. The tool has one small character model for each of 87 languages. Each model measures how many bits it needs to encode your text. The language whose model needs the fewest bits is the guess. The same measurement between the languages themselves builds a family tree and a map. Nobody tells the models which languages are related. The “Programming languages” switch above the text box does the same for 28 programming languages.</p>
+        <p style="color:var(--tool-label);max-width:70ch">Paste a sentence in any language. The tool has one small character model for each of 87 languages. Each model measures how many bits it needs to encode your text. The language whose model needs the fewest bits is the guess. If no model fits well, the tool says so. The same measurement between the languages themselves builds a family tree and a map. Nobody tells the models which languages are related. The “Programming languages” switch above the text box does the same for 28 programming languages.</p>
       </div>
     </div>
   </main>
 
   <script src="/assets/js/ncd-core.js"></script>
+
+  <script id="lzcore">
+  /* Decisions of the tool itself, kept apart from the model in ncd-core.js,
+     which the e-book converter shares. Pure functions, tested in
+     notes/dev/langzip.test.mjs. */
+  var LZCore = (function () {
+    'use strict';
+
+    var TIER_RANK = { common: 0, extended: 1, exotic: 2 };
+
+    // The languages a view draws: those of the chosen scope, plus the winner
+    // even when the scope would hide it. Without that the headline named the
+    // best visible language, and Irish came out as "Galician, 0.0 %".
+    function visibleCodes(langs, scope, winnerCode) {
+      return new Set(langs
+        .filter(function (l) { return TIER_RANK[l.tier] <= TIER_RANK[scope] || l.code === winnerCode; })
+        .map(function (l) { return l.code; }));
+    }
+
+    // Only the winner itself was let in by the exception above.
+    function winnerIsExtra(langs, scope, winnerCode) {
+      return langs.some(function (l) { return l.code === winnerCode && TIER_RANK[l.tier] > TIER_RANK[scope]; });
+    }
+
+    // What the prose models get to read. Text from PDFs and macOS file names
+    // arrives decomposed (NFD), and the training text was composed. The models
+    // are byte level and saw almost no capitals, so a text in capitals is
+    // lowercased first. The odd small letter (STRAßE) does not prevent that.
+    function prepareProse(text) {
+      var t = text.normalize('NFC');
+      var small = (t.match(/\p{Ll}/gu) || []).length;
+      var capital = (t.match(/\p{Lu}/gu) || []).length;
+      return capital > 10 * small ? t.toLowerCase() : t;
+    }
+
+    // Measured: fitting text costs 1.6 to 3.2 bits per byte, dense legal
+    // English 4.6. Languages outside the corpus (Albanian, Welsh, Tamil) and
+    // rows of digits start at 5.7.
+    var NO_FIT_BPB = 5;
+    function noFit(result) { return result.ranked[0].bpb >= NO_FIT_BPB; }
+
+    // Zoom in fractions of the map plane, keeping the point (px, py) in place.
+    var MIN_ZOOM = 1, MAX_ZOOM = 12;
+    function zoomView(v, factor, px, py) {
+      var next = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, factor / v.w));
+      var w = 1 / next, h = 1 / next;
+      return {
+        x: Math.min(Math.max(0, v.x + (v.w - w) * px), 1 - w),
+        y: Math.min(Math.max(0, v.y + (v.h - h) * py), 1 - h),
+        w: w, h: h
+      };
+    }
+
+    return { visibleCodes: visibleCodes, winnerIsExtra: winnerIsExtra, prepareProse: prepareProse,
+      noFit: noFit, zoomView: zoomView, MAX_ZOOM: MAX_ZOOM };
+  })();
+  </script>
 
   <script id="app">
     const { useState, useEffect, useMemo, useRef, useCallback, useContext } = React;
@@ -123,7 +180,7 @@
     const STRINGS = {
       en: {
         title: 'Language Zipper',
-        intro: 'Paste a sentence in any language. The tool has one small character model for each of 87 languages. Each model measures how many bits it needs to encode your text. The language whose model needs the fewest bits is the guess. The same measurement between the languages themselves builds a family tree and a map. Nobody tells the models which languages are related. The “Programming languages” switch above the text box does the same for 28 programming languages.',
+        intro: 'Paste a sentence in any language. The tool has one small character model for each of 87 languages. Each model measures how many bits it needs to encode your text. The language whose model needs the fewest bits is the guess. If no model fits well, the tool says so. The same measurement between the languages themselves builds a family tree and a map. Nobody tells the models which languages are related. The “Programming languages” switch above the text box does the same for 28 programming languages.',
         corpusNatural: 'Natural languages',
         corpusCode: 'Programming languages',
         placeholder: 'Paste text in any language…',
@@ -136,20 +193,23 @@
         bytes: 'bytes',
         clear: 'Clear',
         examples: 'Try:',
-        tooShort: n => `Characters entered: ${n}. The ranking starts at 20 characters because shorter samples give unreliable results. From about 100 characters on the answer is reliable.`,
+        tooShort: n => `Characters entered: ${n}. The ranking starts at 20 characters because shorter samples give unreliable results. From about 100 characters on the answer is reliable, provided the language is one of the 87.`,
         tooShortCode: n => `Characters entered: ${n}. The ranking starts at 20 characters because shorter samples give unreliable results. Source code needs about 300 characters for a reliable answer.`,
         shortWarn: 'Short sample. Treat the ranking below as a rough guess.',
         scopeLabel: 'Show',
         scopeCommon: 'Common',
         scopeExtended: 'Extended',
         scopeExotic: 'All',
-        scopeHint: '"Show" only filters what is drawn. The tree and the map are always computed over all languages. Their layout stays the same when you switch.',
+        scopeHint: '"Show" only filters what is drawn. The tree and the map are always computed over all languages. Their layout stays the same when you switch. The best match for your text is always shown, even when the selection would hide it.',
         viewRanking: 'Ranking',
         viewTree: 'Family tree',
         viewMap: 'Map',
         viewMethod: 'How it works',
         rankHeadline: 'Best explained by',
         rankNoText: 'Type or paste something above and the ranking appears here.',
+        rankHeadlineNoFit: 'Nearest of the models, but not a good fit',
+        noFit: n => `None of the ${n} languages fits this text well. It may be in a language the tool does not know. It may also be a list, digits or a mixture. The nearest match is still shown below, but it says little.`,
+        winnerExtra: name => `${name} is not part of the current selection. It is shown because it is the best match.`,
         bitsPerByte: 'bits per byte',
         confidence: 'confidence',
         relativeAxis: 'bits per byte, relative to the average across all languages',
@@ -163,10 +223,12 @@
         treeYours: 'your text',
         treeGrafted: 'Your sample is attached to the existing tree. The tree itself is not rebuilt, so the corpus branches stay in place while you type.',
         mapTitle: 'The corpus as a map',
-        mapBody: 'The map shows the same distances, squeezed into two dimensions by stress majorization (SMACOF). Two languages close together are cheap to encode with each other\'s model.',
-        mapStress: (s, n) => `Stress ${s}. Two dimensions cannot hold ${n} languages faithfully. Trust neighborhoods more than exact positions. The layout shown is the best of many restarts, chosen for keeping the most true neighbors. The layout with the lowest stress may be a different one.`,
+        mapBody: 'The map shows the same distances, squeezed into two dimensions by stress majorization (SMACOF). Two languages close together are usually cheap to encode with each other\'s model.',
+        mapStress: (s, n) => `Stress ${s}. Two dimensions cannot hold ${n} languages faithfully. Only about half of a language's five nearest neighbors on the map are also among its five nearest in the data. The layout shown is the best of many restarts, chosen for keeping the most true neighbors. The layout with the lowest stress may be a different one.`,
         mapYours: 'Your text',
-        mapZoomHint: 'Scroll to zoom, drag to pan.',
+        mapZoomHint: 'Zoom with the buttons or the mouse wheel, drag to pan.',
+        mapZoomIn: 'Zoom in',
+        mapZoomOut: 'Zoom out',
         mapReset: 'Reset view',
         mapLinksOn: 'Show links',
         mapLinksOff: 'Hide links',
@@ -176,14 +238,14 @@
         selfEntropy: 'own entropy',
         family: 'Family',
         script: 'Script',
-        srcNote: 'Training text from Tatoeba (tatoeba.org), CC BY 2.0. 50 KB per language, held-out probe text of equal length for the distances. Nothing is uploaded: the models are downloaded once and everything runs in this browser tab.',
+        srcNote: 'Training text from Tatoeba (tatoeba.org), CC BY 2.0. 50 KB per language, plus 20 KB of held-out probe text each for the distances. Nothing is uploaded: the models are downloaded once and everything runs in this browser tab.',
         srcNoteCode: 'Training snippets written by hand for this tool rather than taken from a corpus, which keeps the licensing simple. That also makes them small, so the models here are weaker than the natural-language ones: measured on held-out halves, 76.5% correct at 40 characters, 89.1% at 100, 97.3% at 300.',
         autoSwitched: 'That looks like source code. The tool switched to "Programming languages".',
         disclaimer: 'Private hobby project, non-commercial.'
       },
       de: {
         title: 'Language Zipper',
-        intro: 'Einen Satz in einer beliebigen Sprache einfügen. Das Tool hat für jede von 87 Sprachen ein kleines Zeichenmodell. Jedes Modell misst, wie viele Bits es braucht, um den Text zu kodieren. Die Sprache, deren Modell die wenigsten Bits braucht, ist der Tipp. Dieselbe Messung zwischen den Sprachen selbst ergibt einen Stammbaum und eine Karte. Niemand sagt den Modellen, welche Sprachen verwandt sind. Der Schalter „Programmiersprachen“ über dem Textfeld macht dasselbe für 28 Programmiersprachen.',
+        intro: 'Einen Satz in einer beliebigen Sprache einfügen. Das Tool hat für jede von 87 Sprachen ein kleines Zeichenmodell. Jedes Modell misst, wie viele Bits es braucht, um den Text zu kodieren. Die Sprache, deren Modell die wenigsten Bits braucht, ist der Tipp. Passt kein Modell gut, sagt das Tool es. Dieselbe Messung zwischen den Sprachen selbst ergibt einen Stammbaum und eine Karte. Niemand sagt den Modellen, welche Sprachen verwandt sind. Der Schalter „Programmiersprachen“ über dem Textfeld macht dasselbe für 28 Programmiersprachen.',
         corpusNatural: 'Natürliche Sprachen',
         corpusCode: 'Programmiersprachen',
         placeholder: 'Text in einer beliebigen Sprache einfügen…',
@@ -196,20 +258,23 @@
         bytes: 'Bytes',
         clear: 'Leeren',
         examples: 'Beispiele:',
-        tooShort: n => `Eingegebene Zeichen: ${n}. Die Rangliste erscheint ab 20 Zeichen. Kürzere Texte lassen sich kaum zuverlässig zuordnen. Ab etwa 100 Zeichen ist die Antwort verlässlich.`,
+        tooShort: n => `Eingegebene Zeichen: ${n}. Die Rangliste erscheint ab 20 Zeichen. Kürzere Texte lassen sich kaum zuverlässig zuordnen. Ab etwa 100 Zeichen ist die Antwort verlässlich, sofern die Sprache zu den 87 gehört.`,
         tooShortCode: n => `Eingegebene Zeichen: ${n}. Die Rangliste erscheint ab 20 Zeichen. Kürzere Texte lassen sich kaum zuverlässig zuordnen. Quelltext braucht etwa 300 Zeichen für eine verlässliche Antwort.`,
         shortWarn: 'Kurze Probe. Das Ranking unten ist nur ein grober Tipp.',
         scopeLabel: 'Zeigen',
         scopeCommon: 'Häufige',
         scopeExtended: 'Erweitert',
         scopeExotic: 'Alle',
-        scopeHint: '„Zeigen“ filtert nur die Darstellung. Baum und Karte werden immer über alle Sprachen gerechnet. Ihr Aufbau bleibt beim Umschalten gleich.',
+        scopeHint: '„Zeigen“ filtert nur die Darstellung. Baum und Karte werden immer über alle Sprachen gerechnet. Ihr Aufbau bleibt beim Umschalten gleich. Der beste Treffer für deinen Text ist immer zu sehen, auch wenn die Auswahl ihn ausblenden würde.',
         viewRanking: 'Ranking',
         viewTree: 'Stammbaum',
         viewMap: 'Karte',
         viewMethod: 'Methode',
         rankHeadline: 'Am besten erklärt durch',
         rankNoText: 'Oben etwas eintippen oder einfügen, dann erscheint hier das Ranking.',
+        rankHeadlineNoFit: 'Am nächsten dran, passt aber nicht gut',
+        noFit: n => `Keine der ${n} Sprachen passt gut zu diesem Text. Vielleicht kennt das Tool die Sprache nicht. Es kann auch eine Liste, eine Zahlenreihe oder eine Mischung sein. Der nächste Treffer steht trotzdem unten, sagt aber wenig.`,
+        winnerExtra: name => `${name} gehört nicht zur aktuellen Auswahl. Die Sprache wird gezeigt, weil sie am besten passt.`,
         bitsPerByte: 'Bit pro Byte',
         confidence: 'Sicherheit',
         relativeAxis: 'Bit pro Byte, relativ zum Mittel über alle Sprachen',
@@ -223,10 +288,12 @@
         treeYours: 'dein Text',
         treeGrafted: 'Deine Probe wird in den vorhandenen Baum eingehängt. Der Baum selbst wird nicht neu gebaut. Die Äste des Korpus bleiben beim Tippen also stehen.',
         mapTitle: 'Der Korpus als Karte',
-        mapBody: 'Die Karte zeigt dieselben Abstände, per Stress-Majorisierung (SMACOF) in zwei Dimensionen gepresst. Zwei Sprachen nah beieinander lassen sich gut mit dem Modell der jeweils anderen kodieren.',
-        mapStress: (s, n) => `Stress ${s}. Zwei Dimensionen können ${n} Sprachen nicht treu abbilden. Nachbarschaften sind verlässlicher als exakte Positionen. Die gezeigte Anordnung ist die beste aus vielen Durchläufen, ausgewählt nach den meisten erhaltenen echten Nachbarn. Die Anordnung mit dem niedrigsten Stress kann eine andere sein.`,
+        mapBody: 'Die Karte zeigt dieselben Abstände, per Stress-Majorisierung (SMACOF) in zwei Dimensionen gepresst. Zwei Sprachen nah beieinander lassen sich meist gut mit dem Modell der jeweils anderen kodieren.',
+        mapStress: (s, n) => `Stress ${s}. Zwei Dimensionen können ${n} Sprachen nicht treu abbilden. Von den fünf nächsten Nachbarn einer Sprache auf der Karte gehört nur etwa die Hälfte auch in den Daten zu ihren fünf nächsten. Die gezeigte Anordnung ist die beste aus vielen Durchläufen, ausgewählt nach den meisten erhaltenen echten Nachbarn. Die Anordnung mit dem niedrigsten Stress kann eine andere sein.`,
         mapYours: 'Dein Text',
-        mapZoomHint: 'Mausrad zum Zoomen, ziehen zum Verschieben.',
+        mapZoomHint: 'Zoomen mit den Knöpfen oder dem Mausrad, ziehen zum Verschieben.',
+        mapZoomIn: 'Vergrößern',
+        mapZoomOut: 'Verkleinern',
         mapReset: 'Ansicht zurücksetzen',
         mapLinksOn: 'Verbindungen zeigen',
         mapLinksOff: 'Verbindungen ausblenden',
@@ -236,7 +303,7 @@
         selfEntropy: 'Eigenentropie',
         family: 'Familie',
         script: 'Schrift',
-        srcNote: 'Trainingstext von Tatoeba (tatoeba.org), CC BY 2.0. 50 KB je Sprache, für die Abstände ein gleich langer zurückgehaltener Probetext. Nichts wird hochgeladen: die Modelle werden einmal geladen, alles Weitere läuft in diesem Browser-Tab.',
+        srcNote: 'Trainingstext von Tatoeba (tatoeba.org), CC BY 2.0. 50 KB je Sprache, für die Abstände dazu je 20 KB zurückgehaltener Probetext. Nichts wird hochgeladen: die Modelle werden einmal geladen, alles Weitere läuft in diesem Browser-Tab.',
         srcNoteCode: 'Die Trainings-Snippets sind für dieses Tool von Hand geschrieben statt aus einem Korpus genommen, das hält die Lizenzfrage einfach. Sie sind dadurch aber klein, und die Modelle hier entsprechend schwächer als die für natürliche Sprachen: an zurückgehaltenen Hälften gemessen 76,5 % bei 40 Zeichen, 89,1 % bei 100, 97,3 % bei 300.',
         autoSwitched: 'Das sieht nach Quelltext aus. Das Tool hat auf „Programmiersprachen“ umgeschaltet.',
         disclaimer: 'Privates Hobbyprojekt, unkommerziell.'
@@ -310,16 +377,25 @@
       const t = text.slice(0, 4000);
       let score = 0;
       if (/[;{}]\s*\n/.test(t)) score += 2;
-      if (/^\s*(def|function|class|public|private|const|let|var|import|package|using|fn|func)\b/mi.test(t)) score += 2;
-      if (/\w+\s*\([^)]*\)\s*[{:;]/.test(t)) score += 2;
+      // Keywords count only together with what follows them in code. "Let me
+      // know", "import taxes" and "class starts at nine" are prose.
+      if (/^\s*(def\s+(\w+[^\n]*[:(]|[\w.]+[?!=]?\s*$)|\((def\w*|let|lambda|setq)\s|export\s+(default|interface|class|const|function|type)\b|function\b[^\n]*\(|(public|private)\s+[^\n]*[({;]|class\s+[A-Z]\w*\s*($|[{(:<]|extends\b|implements\b)|(const|let|var)\s+(mut\s+)?([\w$]+\s*[=:;]|[{[])|import\s+([{*"'<(]|static\b|type\s*\{|[A-Z][\w.]*\s*\(|[\w.*]+\s*(;|$|,|as\b))|from\s+[\w.]+\s+import\b|package\s+[\w.]+\s*(;|$)|using\s+(namespace\b|\(|[\w.]+\s*[;=])|(fn|func)\b)/m.test(t)) score += 2;
+      // A call has no space before its bracket. "Flour (for 4 people):" does.
+      if (/\w\([^)]*\)\s*[{:;]|\)\s*\{/.test(t)) score += 2;
       if (/^\s*(#|\/\/|--|;;)/m.test(t)) score += 1;
       if (/[=!<>]=|=>|->|::|\+\+|&&|\|\|/.test(t)) score += 1;
       if (/^[ \t]+\S/m.test(t)) score += 1;
       // SQL and markup are the hard cases: prose-like word order, few of the
-      // brackets and operators that give everything else away.
-      if (/^\s*(SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|WITH)\b/mi.test(t) &&
-          /\b(FROM|WHERE|GROUP\s+BY|ORDER\s+BY|JOIN|VALUES|SET)\b/i.test(t)) score += 4;
-      if (/<\/[a-z][\w-]*>|<[a-z][\w-]*(\s+[\w-]+\s*=\s*"[^"]*")+\s*\/?>/i.test(t)) score += 4;
+      // brackets and operators that give everything else away. "Update from the
+      // hospital" has the words too, so they need capitals among small letters
+      // or a second trait (a comparison, a star, a name_with_underscore, a
+      // semicolon at the end).
+      const sql = f => new RegExp('^\\s*(SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|WITH)\\b', 'm' + f).test(t) &&
+        new RegExp('\\b(FROM|WHERE|GROUP\\s+BY|ORDER\\s+BY|JOIN|VALUES|SET)\\b', f).test(t);
+      if ((sql('') && /[a-z]{2}/.test(t)) || (sql('i') && /[=*]|\w_\w|;\s*$/.test(t))) score += 4;
+      // Formatting tags and links inside a sentence do not make it source code.
+      const markup = t.replace(/<\/?(a|b|i|u|em|strong|span|small|sub|sup|br|mark)\b[^>]*>/gi, '');
+      if (/<\/[a-z][\w-]*>|<[a-z][\w-]*(\s+[\w-]+\s*=\s*"[^"]*")+\s*\/?>/i.test(markup)) score += 4;
       if (/^[.#]?[\w-]+\s*\{[^}]*:[^}]*(;|\})/m.test(t)) score += 3;
       // A type signature. The ML family writes whole modules with no braces and
       // no semicolons, so without this Haskell reads as prose.
@@ -327,7 +403,6 @@
       return score >= 4;
     }
 
-    const TIER_RANK = { common: 0, extended: 1, exotic: 2 };
     const fmt = (v, d) => v.toFixed(d === undefined ? 2 : d);
 
     /* ---------- data loading ---------------------------------------------
@@ -455,7 +530,7 @@
 
     const RANK_COLLAPSED = 14;
 
-    function RankingView({ index, result, scope }) {
+    function RankingView({ index, result, scope, isCode }) {
       const T = useT(), lang = useLang();
       const [expanded, setExpanded] = useState(false);
       // Collapse again when the scope changes, so switching to "All" does not
@@ -467,7 +542,10 @@
       }
       const byCode = {};
       index.langs.forEach(l => { byCode[l.code] = l; });
-      const shown = result.ranked.filter(r => TIER_RANK[byCode[r.code].tier] <= TIER_RANK[scope]);
+      // The winner always comes from the full ranking, whatever the scope hides.
+      const winner = result.ranked[0];
+      const visible = LZCore.visibleCodes(index.langs, scope, winner.code);
+      const shown = result.ranked.filter(r => visible.has(r.code));
       const top = expanded ? shown : shown.slice(0, RANK_COLLAPSED);
       if (!top.length) return null;
 
@@ -479,29 +557,35 @@
       const worst = Math.max(...shown.map(r => r.relative));
       const best = Math.min(...shown.map(r => r.relative));
       const span = Math.max(1e-6, worst - best);
-      const winner = shown[0];
       const wl = byCode[winner.code];
 
       // Group anything the model genuinely cannot separate from the winner:
       // either within a whisker on the bit scale, or a known confusable pair.
+      // Taken from all languages: a hidden rival is still a rival.
       const named = new Set(wl.confusable || []);
-      const close = shown.slice(1).filter(r =>
+      const close = result.ranked.slice(1).filter(r =>
         named.has(r.code) || (r.bits - winner.bits) / Math.max(1, result.nbytes) < 0.06
       ).slice(0, 4);
+      // A share of the probability means nothing when no model fits.
+      const noFit = !isCode && LZCore.noFit(result);
 
       return html`
         <div>
-          <div style=${{ fontSize: 12.5, color: 'var(--tool-label)', marginBottom: 2 }}>${T.rankHeadline}</div>
+          <div style=${{ fontSize: 12.5, color: 'var(--tool-label)', marginBottom: 2 }}>${noFit ? T.rankHeadlineNoFit : T.rankHeadline}</div>
           <div style=${{ display: 'flex', alignItems: 'baseline', gap: 12, flexWrap: 'wrap', marginBottom: 4 }}>
             <div style=${{ fontSize: 26, color: famHeadColor(wl.family), fontWeight: 600 }}>
               ${wl.name[lang] || wl.name.en}
             </div>
             <div style=${{ fontSize: 13, color: 'var(--tool-note)' }}>
-              ${(winner.posterior * 100).toFixed(1)}% ${T.confidence} · ${fmt(winner.bpb)} ${T.bitsPerByte}
+              ${noFit ? '' : `${(winner.posterior * 100).toFixed(1)}% ${T.confidence} · `}${fmt(winner.bpb)} ${T.bitsPerByte}
             </div>
           </div>
 
-          ${close.length > 0 && html`
+          ${LZCore.winnerIsExtra(index.langs, scope, winner.code) && html`
+            <div style=${{ fontSize: 12, color: 'var(--tool-note)', marginBottom: 4 }}>${T.winnerExtra(wl.name[lang] || wl.name.en)}</div>
+          `}
+
+          ${close.length > 0 && !noFit && html`
             <div className="lz-card" style=${{ margin: '10px 0 14px', borderColor: 'var(--tool-hairline)' }}>
               <div style=${{ fontSize: 13, color: 'var(--tool-text)', marginBottom: 4 }}>
                 ${T.tooClose}: ${close.map(r => (byCode[r.code].name[lang] || byCode[r.code].name.en)).join(', ')}
@@ -573,7 +657,8 @@
       index.langs.forEach((l, i) => { byCode[l.code] = { ...l, i }; });
 
       const tree = useMemo(() => {
-        const inScope = c => TIER_RANK[byCode[c].tier] <= TIER_RANK[scope];
+        const visible = LZCore.visibleCodes(index.langs, scope, result && result.ranked[0].code);
+        const inScope = c => visible.has(c);
         // Prune to the scope. This drops leaves; it never re-clusters, so the
         // remaining structure is identical to the full tree's.
         const prune = n => {
@@ -722,7 +807,6 @@
       const svgRef = useRef(null);
       const drag = useRef(null);
       const zoom = 1 / view.w;
-      const MIN_ZOOM = 1, MAX_ZOOM = 12;
 
       // Nearest-neighbour links, drawn from the distance matrix rather than
       // from the map coordinates: they show what the projection had to leave
@@ -749,10 +833,12 @@
       // because Kotlin and Scala are hidden there, and then got drawn with an
       // isolate ring, which claims something false. Computing within the
       // visible set keeps "its 2 nearest of the ones shown" true everywhere.
+      const winnerCode = result ? result.ranked[0].code : null;
+      const visible = useMemo(() => LZCore.visibleCodes(index.langs, scope, winnerCode), [index, scope, winnerCode]);
       const links = useMemo(() => {
         const vis = [];
         index.langs.forEach((l, i) => {
-          if (TIER_RANK[l.tier] <= TIER_RANK[scope]) vis.push(i);
+          if (visible.has(l.code)) vis.push(i);
         });
         const seen = new Set(), out = [];
         for (const i of vis) {
@@ -768,7 +854,7 @@
           }
         }
         return out;
-      }, [index, D, scope]);
+      }, [index, D, visible]);
 
       const resetView = useCallback(() => setView({ x: 0, y: 0, w: 1, h: 1 }), []);
       // A new corpus has a different layout, so start over rather than leaving
@@ -786,17 +872,8 @@
           // Keep the point under the cursor fixed while scaling around it.
           const px = (e.clientX - rect.left) / rect.width;
           const py = (e.clientY - rect.top) / rect.height;
-          setView(v => {
-            const factor = Math.exp(-e.deltaY * 0.0015);
-            const current = 1 / v.w;
-            const next = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, current * factor));
-            const w = 1 / next, h = 1 / next;
-            let x = v.x + (v.w - w) * px;
-            let y = v.y + (v.h - h) * py;
-            x = Math.min(Math.max(0, x), 1 - w);
-            y = Math.min(Math.max(0, y), 1 - h);
-            return { x, y, w, h };
-          });
+          const factor = Math.exp(-e.deltaY * 0.0015);
+          setView(v => LZCore.zoomView(v, factor, px, py));
         };
         svg.addEventListener('wheel', onWheel, { passive: false });
         return () => svg.removeEventListener('wheel', onWheel);
@@ -847,7 +924,7 @@
       const sx = v => M.l + (W - M.l - M.r) * (x1 > x0 ? (v - x0) / (x1 - x0) : 0.5);
       const sy = v => M.t + (H - M.t - M.b) * (y1 > y0 ? (v - y0) / (y1 - y0) : 0.5);
 
-      const shown = pts.filter(p => TIER_RANK[p.l.tier] <= TIER_RANK[scope]);
+      const shown = pts.filter(p => visible.has(p.l.code));
 
       // Only links whose both ends are visible at this scope. Nearer pairs are
       // drawn brighter and thicker, so the eye reads strength without needing
@@ -879,7 +956,7 @@
               viewBox=${`${view.x * W} ${view.y * H} ${view.w * W} ${view.h * H}`}
               onPointerDown=${onPointerDown} onPointerMove=${onPointerMove}
               onPointerUp=${endDrag} onPointerCancel=${endDrag}
-              style=${{ display: 'block', touchAction: 'none',
+              style=${{ display: 'block', touchAction: zoom > 1 ? 'none' : 'auto',
                 cursor: zoom > 1 ? (dragging ? 'grabbing' : 'grab') : 'default' }}>
               <!-- Links first, so dots and labels stay on top of them. -->
               ${showLinks && vlinks.map(e => html`
@@ -916,6 +993,12 @@
             </svg>
           </div>
           <div style=${{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', marginTop: 6 }}>
+            <span style=${{ display: 'inline-flex', gap: 6 }}>
+              <button type="button" className="tool-btn tool-btn-sm" aria-label=${T.mapZoomOut} title=${T.mapZoomOut}
+                disabled=${zoom <= 1} onClick=${() => setView(v => LZCore.zoomView(v, 1 / 1.6, 0.5, 0.5))}>−</button>
+              <button type="button" className="tool-btn tool-btn-sm" aria-label=${T.mapZoomIn} title=${T.mapZoomIn}
+                disabled=${zoom >= LZCore.MAX_ZOOM - 1e-9} onClick=${() => setView(v => LZCore.zoomView(v, 1.6, 0.5, 0.5))}>+</button>
+            </span>
             <span style=${{ fontSize: 11, color: 'var(--tool-note)' }}>${T.mapZoomHint}</span>
             <button className="lz-ex" onClick=${() => setShowLinks(v => !v)}>
               ${showLinks ? T.mapLinksOff : T.mapLinksOn}
@@ -1064,7 +1147,7 @@
         // Source code gets its indentation normalised first, exactly as the
         // training snippets did. Without it the model keys on tabs-versus-spaces
         // and reads tab-indented Python as Go.
-        return C.scoreAll(st.models, isCode ? C.normalizeIndent(text) : text);
+        return C.scoreAll(st.models, isCode ? C.normalizeIndent(text) : LZCore.prepareProse(text));
       }, [ready, enough, text, st.models, isCode]);
 
       const views = [
@@ -1091,11 +1174,12 @@
           ${st.phase !== 'ready' && st.phase !== 'idle' &&
             html`<${LoadingBar} progress=${st.progress} failed=${st.phase === 'error'} isCode=${isCode} />`}
 
+          <!-- Never disabled while models load: the switch between the two corpora
+               happens mid-typing, and a disabled field swallows the keystrokes. -->
           <textarea className="lz-ta" value=${text} spellCheck=${false}
             onChange=${e => setText(e.target.value)}
-            disabled=${!ready}
             style=${isCode ? { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 13 } : null}
-            placeholder=${ready ? (isCode ? T.placeholderCode : T.placeholder) : T.loading + '…'}></textarea>
+            placeholder=${isCode ? T.placeholderCode : T.placeholder}></textarea>
 
           ${autoSwitched && html`
             <div style=${{ fontSize: 12, color: 'var(--tool-sig-info)', marginBottom: 6 }}>${T.autoSwitched}</div>
@@ -1110,7 +1194,7 @@
           <div style=${{ marginBottom: 14, fontSize: 12.5, color: 'var(--tool-note)' }}>
             <span style=${{ marginRight: 8 }}>${T.examples}</span>
             ${(isCode ? CODE_EXAMPLES : EXAMPLES).map(e => html`
-              <button key=${e.label} className="lz-ex" onClick=${() => setText(e.text)} disabled=${!ready}>${e.label}</button>
+              <button key=${e.label} className="lz-ex" onClick=${() => setText(e.text)}>${e.label}</button>
             `)}
           </div>
 
@@ -1119,6 +1203,9 @@
           `}
           ${result && text.trim().length < (isCode ? CODE_RELIABLE_CHARS : C.RELIABLE_CHARS) && html`
             <div style=${{ fontSize: 12, color: 'var(--tool-warn-text)', marginBottom: 12 }}>${T.shortWarn}</div>
+          `}
+          ${result && !isCode && LZCore.noFit(result) && html`
+            <div className="lz-note" style=${{ marginBottom: 14 }}>${T.noFit(st.index.langs.length)}</div>
           `}
 
           <!-- View above, setting below: the tab strip decides what the page is,
@@ -1134,7 +1221,7 @@
             ${view !== 'method' && html`<${Seg} options=${scopes} value=${scope} onChange=${setScope} label=${T.scopeLabel} />`}
           </div>
 
-          ${ready && view === 'ranking' && html`<${RankingView} index=${st.index} result=${result} scope=${scope} />`}
+          ${ready && view === 'ranking' && html`<${RankingView} index=${st.index} result=${result} scope=${scope} isCode=${isCode} />`}
           ${ready && view === 'tree' && html`<${TreeView} index=${st.index} scope=${scope} result=${result} D=${st.D} />`}
           ${ready && view === 'map' && html`<${MapView} index=${st.index} scope=${scope} result=${result} D=${st.D} />`}
           ${view === 'method' && html`<${Methodology} index=${st.index} />`}
