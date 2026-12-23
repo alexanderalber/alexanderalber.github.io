@@ -315,6 +315,53 @@
       };
     }
 
+    // Half-width of the displayed 90% range: calibrated and capped at ±2 stars.
+    function bandHalf(meta, v) { return Math.min(1.6449 * meta.c90 * Math.sqrt(v), 2); }
+
+    // The scoring rule behind the two ranking dials, shared by the Recommendations list
+    // and the Top-pick map so that both always name the same #1. Everything is a
+    // percentile within `pool`, so the unbounded match score and the stars share a scale:
+    //   score = (1 - blend)·pct(match) + blend·pct(stars + risk · bandHalf)
+    // The risk-adjusted stars are deliberately NOT clipped to 1..5: clipping tied half the
+    // catalog at 5.0 and the popularity tie-break then decided the whole moonshot ranking.
+    // Only books with a positive co-reading signal get a match percentile, the others stay
+    // at 0. Before the first rating, popularity stands in for the match signal.
+    function buildRanker(prep, comp, pool) {
+      const books = prep.books, n = prep.n;
+      const tie = new Float64Array(n), hw = new Float64Array(n), key = new Float64Array(n);
+      for (const j of pool) { tie[j] = books[j].n; hw[j] = bandHalf(prep.meta, comp.va[j]); }
+      function pct(order, out) {                 // key[] -> percentile in [0,1]; sorts order in place
+        order.sort(function (a, b) { return key[a] - key[b] || tie[a] - tie[b]; });
+        for (let i = 0; i < order.length; i++) out[order[i]] = order.length > 1 ? i / (order.length - 1) : 0.5;
+        return out;
+      }
+      const personal = comp.nRated > 0;
+      const matchPool = personal ? pool.filter(function (j) { return comp.ease[j] > 0; }) : pool.slice();
+      for (const j of matchPool) key[j] = personal ? comp.ease[j] : books[j].n;
+      const mp = pct(matchPool, new Float64Array(n));
+      // `order` is any array holding the pool; passing the same one back keeps re-sorts cheap.
+      function ratingPct(risk, order, out) {
+        for (const j of pool) key[j] = comp.m[j] + risk * hw[j];
+        return pct(order, out);
+      }
+      return { mp: mp, tie: tie, ratingPct: ratingPct };
+    }
+
+    function rankBooks(prep, comp, pool, blend, risk) {
+      const R = buildRanker(prep, comp, pool);
+      const rp = R.ratingPct(risk, pool.slice(), new Float64Array(prep.n));
+      const score = function (j) { return (1 - blend) * R.mp[j] + blend * rp[j]; };
+      return pool.slice().sort(function (a, b) { return score(b) - score(a) || R.tie[b] - R.tie[a]; });
+    }
+
+    // Length of a series for the "series > n vols" filter. `vols` holds only volumes with
+    // rating counts, so the highest known volume number counts as well.
+    function seriesLength(b) {
+      let len = b.vols ? b.vols.length : 0;
+      for (const v of b.vt || []) if (v[0] > len) len = v[0];
+      return len;
+    }
+
     // Top-pick map, one risk row: at fixed risk every book's score is LINEAR in the blend
     // dial, s_j(bl) = mp[j] + bl·(rp[j] − mp[j]), so the rank-#1 book across the whole blend
     // axis is the upper envelope of those lines. Building it costs one sort plus a linear
@@ -452,7 +499,11 @@
           if (ch === '"') {
             if (text[i + 1] === '"') { field += '"'; i++; } else inQ = false;
           } else field += ch;
-        } else if (ch === '"') inQ = true;
+        } else if (ch === '"' && (field.trim() === '' || field === '=')) {
+          // A quote opens a field only at its start (or as ="..."); elsewhere it is a
+          // plain character, or one 12" would swallow every row after it.
+          inQ = true; field = '';
+        }
         else if (ch === delim) { row.push(field); field = ''; }
         else if (ch === '\n' || ch === '\r') {
           if (ch === '\r' && text[i + 1] === '\n') i++;
@@ -493,65 +544,165 @@
         .replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim();
     }
 
+    // "Title (Series, #1)" is how library exports write series volumes. Returns the bare
+    // title plus the series named in the bracket; other brackets belong to the title.
+    function splitSeries(title) {
+      const m = String(title).match(/^(.*\S)\s*\(([^()]*#\s*\d[^()]*)\)\s*$/);
+      if (!m) return { bare: String(title), series: [] };
+      const series = m[2].split(';').map(function (part) {
+        const h = part.indexOf('#');
+        return h < 0 ? null : { key: seriesKey(part.slice(0, h)), num: part.slice(h + 1).trim() };
+      }).filter(function (x) { return x && x.key; });
+      return { bare: m[1], series: series };
+    }
+    function seriesKey(s) { return normKey(s).replace(/^the /, ''); }
+
     function buildMatchIndex(prep) {
-      const byTA = new Map(), byT = new Map(), byShort = new Map();
+      const byT = new Map(), byShort = new Map(), byVol = new Map(), bySeries = new Map();
       function put(map, key, i) {
         if (!key) return;
-        if (map.has(key) && map.get(key) !== i) map.set(key, -1);   // ambiguous
-        else map.set(key, i);
+        const list = map.get(key);
+        if (!list) map.set(key, [i]);
+        else if (!list.includes(i)) list.push(i);
       }
       prep.books.forEach(function (b, i) {
-        const t = String(b.t), a = String(b.a);
-        const kt = normKey(t), ka = normKey(a);
-        put(byTA, kt + '|' + ka, i);
-        const last = ka.split(' ').pop();
-        if (last && last !== ka) put(byTA, kt + '|' + last, i);
+        const t = String(b.t), kt = normKey(t);
         put(byT, kt, i);
         const short = normKey(t.split(':')[0]);
-        if (short && short !== kt) put(byShort, short, i);
+        if (short !== kt) put(byShort, short, i);
+        for (const v of b.vt || []) put(byVol, normKey(v[1]), i);
+        if (b.s) put(bySeries, seriesKey(b.s), i);
       });
-      return { byTA: byTA, byT: byT, byShort: byShort };
+      return { byT: byT, byShort: byShort, byVol: byVol, bySeries: bySeries };
     }
+
+    // Search key: like normKey, but "Ender's" and "Enders" are the same word.
+    function searchKey(s) { return normKey(String(s).replace(/['\u2019\u2018`\u00b4]/g, '')); }
 
     // v5 search corpus: title + author + series name as one key per book; the
     // volume titles (vt) are kept separate so the UI can say WHY a series card
     // matched ("vol. 3 · …") instead of silently surfacing an unrelated-looking name.
     function buildSearchIndex(books) {
       const base = books.map(function (b) {
-        return normKey(b.t + ' ' + b.a + (b.s ? ' ' + b.s : ''));
+        return searchKey(b.t + ' ' + b.a + (b.s ? ' ' + b.s : ''));
+      });
+      const names = books.map(function (b) {
+        return b.s ? [searchKey(b.t), searchKey(b.s)] : [searchKey(b.t)];
       });
       const vols = books.map(function (b) {
-        return b.vt ? b.vt.map(function (v) { return normKey(v[1]); }) : null;
+        return b.vt ? b.vt.map(function (v) { return searchKey(v[1]); }) : null;
       });
-      return { base: base, vols: vols };
+      // Everything in one string, to rule out most of the catalog cheaply per keystroke.
+      const all = base.map(function (k, i) { return k + ' ' + (vols[i] || []).join(' '); });
+      return { base: base, names: names, vols: vols, all: all };
     }
 
-    // Substring search over the index. Returns up to `limit` hits as
-    // [{ i, vol }] where vol is the matching [num, title] pair when the hit came
-    // only through a volume title (null for direct title/author/series matches).
+    // How well a key matches the query, 0 = identical … 4 = every word occurs somewhere.
+    const NO_MATCH = 9;
+    function matchTier(key, q, words) {
+      if (key === q) return 0;
+      if (key.startsWith(q + ' ')) return 1;
+      const k = ' ' + key;
+      if (k.includes(' ' + q)) return 2;
+      if (words.every(function (w) { return k.includes(' ' + w); })) return 3;
+      return words.every(function (w) { return key.includes(w); }) ? 4 : NO_MATCH;
+    }
+
+    // Word search over the index: the words may come in any order. Returns up to `limit`
+    // hits as [{ i, vol }], best match first, then the more popular book. `vol` is the
+    // matching [num, title] pair when a volume title matched better than title, author
+    // and series did (null otherwise).
     function searchCatalog(books, sidx, query, limit) {
-      const q = normKey(query);
-      const out = [];
-      if (q.length < 2) return out;
-      for (let i = 0; i < books.length && out.length < limit; i++) {
-        if (sidx.base[i].includes(q)) out.push({ i: i, vol: null });
-        else if (sidx.vols[i]) {
-          const k = sidx.vols[i].findIndex(function (t) { return t.includes(q); });
-          if (k >= 0) out.push({ i: i, vol: books[i].vt[k] });
+      const q = searchKey(query);
+      if (q.length < 2) return [];
+      const words = q.split(' '), hits = [];
+      for (let i = 0; i < books.length; i++) {
+        if (!words.every(function (w) { return sidx.all[i].includes(w); })) continue;
+        let tier = Math.max(matchTier(sidx.base[i], q, words), 2), vol = null;
+        for (const name of sidx.names[i]) tier = Math.min(tier, matchTier(name, q, words));
+        const vols = sidx.vols[i] || [];
+        for (let k = 0; k < vols.length; k++) {
+          const tv = matchTier(vols[k], q, words) + 0.5;
+          if (tv < tier) { tier = tv; vol = books[i].vt[k]; }
         }
+        if (tier >= NO_MATCH) {                  // "wheel of time shadow": words from both
+          const k = vols.findIndex(function (v) {
+            return matchTier(sidx.base[i] + ' ' + v, q, words) < NO_MATCH;
+          });
+          if (k < 0) continue;
+          tier = 5; vol = books[i].vt[k];
+        }
+        hits.push({ i: i, vol: vol, tier: tier });
       }
-      return out;
+      hits.sort(function (a, b) {
+        return a.tier - b.tier || (books[b.i].n || 0) - (books[a.i].n || 0) || a.i - b.i;
+      });
+      return hits.slice(0, limit).map(function (h) { return { i: h.i, vol: h.vol }; });
     }
 
-    // Resolve a catalog index from a normalized (title, author) pair: exact match first,
-    // then author-lastname, then title-only / short-title when unique. null = no safe match.
-    function resolveByName(prep, index, title, author) {
-      const kt = normKey(title), ka = normKey(author || '');
-      let idx = index.byTA.get(kt + '|' + ka);
-      if (idx == null && ka) idx = index.byTA.get(kt + '|' + ka.split(' ').pop());
-      if (idx == null || idx === -1) { const c = index.byT.get(kt); idx = (c != null && c !== -1) ? c : null; }
-      if (idx == null || idx === -1) { const c = index.byShort.get(normKey(String(title).split(':')[0])); idx = (c != null && c !== -1) ? c : null; }
-      return (idx == null || idx === -1) ? null : idx;
+    // Author comparison. `names` may list several people; a shared surname is enough,
+    // because exports spell first names differently and put co-authors in another order.
+    function authorNames(names) {
+      return String(names || '').split(/[,;&]|\band\b/i).map(normKey).filter(Boolean);
+    }
+    function surname(name) {
+      const w = name.split(' ').filter(function (x) { return x.length > 1 && !/^(jr|sr|ii|iii|phd)$/.test(x); });
+      return w.length ? w[w.length - 1] : name.includes(' ') ? '' : name;
+    }
+    function sameAuthor(a, b) {
+      const na = authorNames(a), nb = authorNames(b);
+      const has = function (xs, ys) {
+        const words = new Set(ys.join(' ').split(' '));
+        return xs.some(function (x) { const s = surname(x); return s && words.has(s); });
+      };
+      return has(na, nb) || has(nb, na);
+    }
+
+    // Resolve a catalog index from (title, author). A given author has to match, or "Inferno"
+    // by one writer becomes "Inferno" by another. Two editions of one book in the catalog
+    // resolve to the one with more ratings. null = no safe match.
+    // `lenient` (catalog migration only): a unique title is enough even if the author differs.
+    function resolveByName(prep, index, title, author, lenient) {
+      const books = prep.books, names = authorNames(author);
+      const pick = function (list) {
+        if (!list) return null;
+        let c = list;
+        if (names.length) {
+          c = list.filter(function (i) { return sameAuthor(books[i].a, author); });
+          const exact = c.filter(function (i) { return names.includes(normKey(books[i].a)); });
+          if (exact.length) c = exact;
+          if (!c.length && lenient && list.length === 1) c = list;
+        }
+        if (c.length < 2) return c.length ? c[0] : null;
+        const kt = normKey(books[c[0]].t);
+        if (!c.every(function (i) { return normKey(books[i].t) === kt && sameAuthor(books[i].a, books[c[0]].a); })) return null;
+        return c.reduce(function (x, y) { return (books[y].n || 0) > (books[x].n || 0) ? y : x; });
+      };
+      const sp = splitSeries(title);
+      for (const t of sp.series.length ? [title, sp.bare] : [title]) {
+        const kt = normKey(t);
+        let idx = pick(index.byT.get(kt));
+        // Catalog "Title: Subtitle", row "Title". Two different subtitles are two books.
+        if (idx == null && !String(t).includes(':')) idx = pick(index.byShort.get(kt));
+        if (idx != null) return idx;
+      }
+      // "#1" of a known series is the first volume, whatever the title is in that country.
+      for (const x of sp.series) {
+        if (x.num !== '1' || !names.length) continue;
+        const c = (index.bySeries.get(x.key) || []).filter(function (i) {
+          return sameAuthor(books[i].a, author) && (books[i].vt || []).some(function (v) { return v[0] === 1; });
+        });
+        if (c.length === 1) return c[0];
+      }
+      return null;
+    }
+
+    // True when an unresolved row is another volume of a series the catalog does list.
+    function isOtherVolume(prep, index, title, author) {
+      const ok = function (i) { return !normKey(author || '') || sameAuthor(prep.books[i].a, author); };
+      const sp = splitSeries(title);
+      return (index.byVol.get(normKey(sp.bare)) || []).some(ok) ||
+        sp.series.some(function (x) { return (index.bySeries.get(x.key) || []).some(ok); });
     }
 
     // Remap stored entries ({t, a, ...}) onto the current catalog after a catalog_version
@@ -560,77 +711,147 @@
     function remapEntries(prep, index, entries) {
       const mapped = [], lost = [], seen = new Set();
       for (const e of entries) {
-        const idx = resolveByName(prep, index, e.t || '', e.a || '');
+        const idx = resolveByName(prep, index, e.t || '', e.a || '', true);
         if (idx == null || seen.has(idx)) lost.push(e);
         else { seen.add(idx); mapped.push([idx, e]); }
       }
       return { mapped: mapped, lost: lost };
     }
 
+    // Reconcile a persisted store with the loaded catalog. Store schema v2:
+    //   { v: <catalog_version the ids were saved against>,
+    //     r: { "<id>": {s, t, a} }, u: [ids], h: [skipped ids],
+    //     ni: { "<id>": {t, a} }, sh: <showTerrain bool> }
+    // ids are only valid within one catalog_version. On mismatch, rated and
+    // not-interested entries are remapped by (title, author); that's why titles are
+    // stored per entry; unmatched ratings are reported (lost). u/h carry only ids, so
+    // on mismatch they are dropped (costs re-asked questions, no data). The legacy v1
+    // schema ({r: {id: stars}, u, h: bool}) predates versioning and is trusted as-is.
+    // Valid JSON of the wrong shape must not throw: unusable entries are skipped.
+    function hydrateStore(prep, matchIndex, store) {
+      const isObj = function (x) { return x != null && typeof x === 'object' && !Array.isArray(x); };
+      const obj = function (x) { return isObj(x) ? x : {}; };
+      const list = function (x) { return Array.isArray(x) ? x : []; };
+      const s = obj(store);
+      const out = { ratings: new Map(), unknown: new Set(), skipped: new Set(),
+        ni: new Set(), showTerrain: true, lost: [] };
+      const inRange = function (j) { return Number.isInteger(j) && j >= 0 && j < prep.n; };
+      const rate = function (j, v) {
+        if (inRange(j) && typeof v === 'number' && Number.isFinite(v)) out.ratings.set(j, clip(v, 1, 5));
+      };
+      if (!('v' in s)) {                          // legacy schema (or empty store)
+        out.showTerrain = s.h !== false;
+        for (const [k, v] of Object.entries(obj(s.r))) rate(+k, v);
+        for (const j of list(s.u)) if (inRange(j)) out.unknown.add(j);
+        for (const j of out.ratings.keys()) out.unknown.delete(j);
+        return out;
+      }
+      out.showTerrain = s.sh !== false;
+      if ((s.v || null) === (prep.meta.catalog_version || null)) {   // same catalog: ids are valid
+        for (const [k, e] of Object.entries(obj(s.r))) rate(+k, obj(e).s);
+        for (const j of list(s.u)) if (inRange(j)) out.unknown.add(j);
+        for (const j of list(s.h)) if (inRange(j)) out.skipped.add(j);
+        for (const k of Object.keys(obj(s.ni))) if (inRange(+k)) out.ni.add(+k);
+      } else {                                    // catalog changed: remap by title
+        const entries = Object.values(obj(s.r))
+          .filter(function (e) { return isObj(e) && Number.isFinite(e.s); })
+          .map(function (e) { return { t: e.t, a: e.a, s: e.s }; });
+        const rm = remapEntries(prep, matchIndex, entries);
+        for (const [idx, e] of rm.mapped) rate(idx, e.s);
+        out.lost = rm.lost;
+        const niRm = remapEntries(prep, matchIndex, Object.values(obj(s.ni)).filter(isObj));
+        for (const [idx] of niRm.mapped) out.ni.add(idx);
+      }
+      // Ratings win every collision (a store written by the old import bug could hold a
+      // book as rated AND unknown, which double-counts in the exposure model).
+      for (const j of out.ratings.keys()) { out.unknown.delete(j); out.skipped.delete(j); out.ni.delete(j); }
+      return out;
+    }
+
+    // Column holding the reader's own stars. Exact names win over looser ones, so that
+    // "Community Rating" or "Number of Ratings" never beats "My Rating".
+    function findRatingColumn(head) {
+      const tests = [/^my (star )?rating$/, /^(your|user|star) rating$/, /^(rating|stars|score)$/,
+        /^(my|your|user|star)\b.*\b(rating|stars|score)\b/, /^(rating|stars|score)\b/, /(rating|stars|score)/];
+      const foreign = /average|avg|mean|community|global|overall|count|number|total|^num|^no of|\bratings\b/;
+      for (const re of tests) {
+        const i = head.findIndex(function (h) { return re.test(h) && !foreign.test(h); });
+        if (i >= 0) return i;
+      }
+      return head.findIndex(function (h) { return /^(my |your )?ratings$/.test(h); });
+    }
+
     // Tolerant import: header detection (title / author / rating, incl. "My Rating" and
-    // suffixed forms like "Rating (out of 10)"), headerless fallback (columns 0,1,2). A
+    // suffixed forms like "Rating (out of 10)", whose values are halved), headerless
+    // fallback (columns 0,1,2). Rows that name another volume of a listed series go to
+    // otherVolumes[] instead of notFound[]: the catalog rates a series as one entry. A
     // "status" column (our own export) routes rows to unknown[] / notInterested[].
-    // book_ids are NEVER trusted blindly: they are used directly only when the file's
-    // catalog_version comment matches the loaded catalog AND the row title matches the
-    // catalog title (cheap spot-check against hand-edits); otherwise rows resolve by
-    // normalized name with the (title-verified) book_id as tiebreaker for ambiguities.
+    // book_ids are NEVER trusted blindly: one counts only when the catalog book behind it
+    // has the row's title and author. Then it also separates two editions of one book.
+    // All other rows resolve by name.
     function importRatings(prep, index, text) {
       text = String(text);
       if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);   // strip BOM
-      let fileVersion = null;                     // leading "# key: value" comment lines
-      while (text.startsWith('#')) {
+      while (text.startsWith('#')) {              // leading "# key: value" comment lines
         const nl = text.indexOf('\n');
-        const line = nl < 0 ? text : text.slice(0, nl);
-        const mv = line.match(/^#\s*catalog_version:\s*([0-9a-f]+)\s*$/i);
-        if (mv) fileVersion = mv[1].toLowerCase();
         text = nl < 0 ? '' : text.slice(nl + 1);
       }
-      const versionOk = fileVersion != null && prep.meta.catalog_version != null &&
-        fileVersion === String(prep.meta.catalog_version).toLowerCase();
       const rows = parseCSV(text);
-      if (!rows.length) return { matched: [], unknown: [], notInterested: [], notFound: [], skipped: 0, error: 'File is empty.' };
+      if (!rows.length) return { matched: [], unknown: [], notInterested: [], notFound: [], otherVolumes: [], skipped: 0, outOfRange: 0, duplicates: 0, error: 'File is empty.' };
       let start = 0, ct = 0, ca = 1, cr = 2, cid = -1, cst = -1;
       const head = rows[0].map(function (h) { return normKey(h); });
       const it = head.findIndex(function (h) { return /^(title|book title|book|name)$/.test(h); });
-      const ia = head.findIndex(function (h) { return /author/.test(h); });
-      const ir = head.findIndex(function (h) { return /(rating|stars|score)/.test(h) && !/average|avg/.test(h); });
+      let ia = head.findIndex(function (h) { return /^authors?$/.test(h); });
+      if (ia < 0) ia = head.findIndex(function (h) { return /author/.test(h); });
+      const ia2 = head.findIndex(function (h) { return /^additional authors?$/.test(h); });
+      const ir = findRatingColumn(head);
+      const perStar = ir >= 0 && /\b10\b/.test(head[ir]) ? 2 : 1;   // "out of 10", "1-10", "/10"
       const iid = head.findIndex(function (h) { return /^(book id|id)$/.test(h); });
       const ist = head.findIndex(function (h) { return /^status$/.test(h); });
       if (it >= 0 && ir >= 0) { start = 1; ct = it; ca = ia; cr = ir; cid = iid; cst = ist; }
-      else if (rows[0].length < 3) return { matched: [], unknown: [], notInterested: [], notFound: [], skipped: 0, error: 'Use a header row with title and rating columns. Without a header, put title, author and rating in the first three columns, in that order.' };
-      const matched = [], unknown = [], notInterested = [], notFound = [];
-      let skipped = 0;
+      else if (rows[0].length < 3) return { matched: [], unknown: [], notInterested: [], notFound: [], otherVolumes: [], skipped: 0, outOfRange: 0, duplicates: 0, error: 'Use a header row with title and rating columns. Without a header, put title, author and rating in the first three columns, in that order.' };
+      const stars = new Map(), unknown = new Set(), notInterested = new Set();
+      const notFound = [], otherVolumes = [];
+      let skipped = 0, outOfRange = 0, duplicates = 0;
       const resolve = function (title, author, bidRaw) {
         // A book_id is only ever a candidate if its catalog title matches the row title.
         let bid = null;
         if (cid >= 0 && bidRaw != null && String(bidRaw).trim() !== '') {
           const b = parseInt(String(bidRaw), 10);
-          if (Number.isInteger(b) && b >= 0 && b < prep.n && normKey(prep.books[b].t) === normKey(title)) bid = b;
+          if (Number.isInteger(b) && b >= 0 && b < prep.n && normKey(prep.books[b].t) === normKey(title) &&
+              (!normKey(author) || sameAuthor(prep.books[b].a, author))) bid = b;
         }
-        if (versionOk && bid != null) return bid;
-        const byName = resolveByName(prep, index, title, author);
-        return byName != null ? byName : bid;     // bid breaks name-ambiguity ties
+        // Verified by title and author, so it also picks between two editions.
+        return bid != null ? bid : resolveByName(prep, index, title, author);
+      };
+      const miss = function (title, author) {
+        (isOtherVolume(prep, index, title, author) ? otherVolumes : notFound).push(title);
       };
       for (let i = start; i < rows.length; i++) {
         const row = rows[i];
         const title = (row[ct] || '').trim();
         if (!title) continue;
-        const author = ca >= 0 ? (row[ca] || '').trim() : '';
+        const author = [ca, start ? ia2 : -1].map(function (c) { return c >= 0 ? (row[c] || '').trim() : ''; })
+          .filter(Boolean).join(', ');
         const bidRaw = cid >= 0 ? row[cid] : null;
         const status = cst >= 0 ? normKey(row[cst] || '') : '';
         if (status === 'unknown' || status === 'not interested') {   // markers from our own export
           const idx = resolve(title, author, bidRaw);
-          if (idx == null) notFound.push(title);
-          else (status === 'unknown' ? unknown : notInterested).push(idx);
+          if (idx == null) miss(title, author);
+          else (status === 'unknown' ? unknown : notInterested).add(idx);
           continue;
         }
-        const r = parseFloat(String(row[cr] || '').replace(',', '.'));
-        if (!(r >= 0.5 && r <= 5)) { skipped++; continue; }
+        const r = parseFloat(String(row[cr] || '').replace(',', '.')) / (start ? perStar : 1);
+        if (r > 5) { outOfRange++; continue; }
+        if (!(r >= 0.5)) { skipped++; continue; }
         const idx = resolve(title, author, bidRaw);
-        if (idx == null) notFound.push(title);
-        else matched.push([idx, clip(r, 1, 5)]);
+        if (idx == null) { miss(title, author); continue; }
+        if (stars.has(idx)) duplicates++;         // two editions: one book, the last row counts
+        stars.set(idx, clip(Math.round(r * 10) / 10, 1, 5));   // same 0.1 steps as slider and storage
       }
-      return { matched: matched, unknown: unknown, notInterested: notInterested, notFound: notFound, skipped: skipped, error: null };
+      return { matched: [...stars], unknown: [...unknown], notInterested: [...notInterested],
+        notFound: notFound, otherVolumes: otherVolumes, skipped: skipped, outOfRange: outOfRange,
+        duplicates: duplicates, error: null };
     }
 
     return {
@@ -641,7 +862,8 @@
       smoothGrid: smoothGrid, envelopeRow: envelopeRow, loo: loo, clusterRated: clusterRated,
       detectDelim: detectDelim, parseCSV: parseCSV, csvField: csvField, exportCSV: exportCSV,
       normKey: normKey, buildMatchIndex: buildMatchIndex, importRatings: importRatings,
-      resolveByName: resolveByName, remapEntries: remapEntries,
+      resolveByName: resolveByName, remapEntries: remapEntries, hydrateStore: hydrateStore,
+      bandHalf: bandHalf, buildRanker: buildRanker, rankBooks: rankBooks, seriesLength: seriesLength,
       buildSearchIndex: buildSearchIndex, searchCatalog: searchCatalog
     };
   })();
@@ -840,47 +1062,6 @@
       try { return JSON.parse(localStorage.getItem(STORE_KEY)) || {}; } catch (e) { return {}; }
     }
 
-    // Reconcile the persisted store with the loaded catalog. Store schema v2:
-    //   { v: <catalog_version the ids were saved against>,
-    //     r: { "<id>": {s, t, a} }, u: [ids], h: [skipped ids],
-    //     ni: { "<id>": {t, a} }, sh: <showTerrain bool> }
-    // ids are only valid within one catalog_version. On mismatch, rated and
-    // not-interested entries are remapped by (title, author); that's why titles are
-    // stored per entry; unmatched ratings are reported (lost). u/h carry only ids, so
-    // on mismatch they are dropped (costs re-asked questions, no data). The legacy v1
-    // schema ({r: {id: stars}, u, h: bool}) predates versioning and is trusted as-is.
-    function hydrateStore(prep, matchIndex) {
-      const s = loadStore();
-      const out = { ratings: new Map(), unknown: new Set(), skipped: new Set(),
-        ni: new Set(), showTerrain: true, lost: [] };
-      const inRange = j => Number.isInteger(j) && j >= 0 && j < prep.n;
-      if (!('v' in s)) {                          // legacy schema (or empty store)
-        out.showTerrain = s.h !== false;
-        for (const [k, v] of Object.entries(s.r || {})) if (inRange(+k)) out.ratings.set(+k, +v);
-        for (const j of s.u || []) if (inRange(j)) out.unknown.add(j);
-        return out;
-      }
-      out.showTerrain = s.sh !== false;
-      const metaV = prep.meta.catalog_version || null;
-      if ((s.v || null) === metaV) {              // same catalog: ids are valid
-        for (const [k, e] of Object.entries(s.r || {})) if (inRange(+k)) out.ratings.set(+k, +e.s);
-        for (const j of s.u || []) if (inRange(j)) out.unknown.add(j);
-        for (const j of s.h || []) if (inRange(j)) out.skipped.add(j);
-        for (const k of Object.keys(s.ni || {})) if (inRange(+k)) out.ni.add(+k);
-      } else {                                    // catalog changed: remap by title
-        const entries = Object.values(s.r || {}).map(e => ({ t: e.t, a: e.a, s: +e.s }));
-        const rm = M.remapEntries(prep, matchIndex, entries);
-        for (const [idx, e] of rm.mapped) out.ratings.set(idx, M.clip(e.s, 1, 5));
-        out.lost = rm.lost;
-        const niRm = M.remapEntries(prep, matchIndex, Object.values(s.ni || {}));
-        for (const [idx] of niRm.mapped) if (!out.ratings.has(idx)) out.ni.add(idx);
-      }
-      // Ratings win every collision (a store written by the old import bug could hold a
-      // book as rated AND unknown, which double-counts in the exposure model).
-      for (const j of out.ratings.keys()) { out.unknown.delete(j); out.skipped.delete(j); out.ni.delete(j); }
-      return out;
-    }
-
     /* ── Small shared components ───────────────────────────────────────── */
     // v5 series display (handoff §4): series entries show under their series name.
     // b.t stays the catalog/remap key (CSV export, localStorage); never dispTitle there.
@@ -931,21 +1112,28 @@
       const [val, setVal] = useState(initial != null ? initial : 3.5);
       // Commit only when the value actually changed since mount/last commit: a stray
       // pointerup over the slider (e.g. a text-selection drag released here) must not
-      // create a phantom 3.5★ rating. Any key that moves a range input (arrows, Home,
-      // End, PageUp/Down) sets the flag via onChange, so keyup can commit uniformly.
+      // create a phantom 3.5★ rating. A pointer commits on release. Keys move in steps of
+      // 0.1 and a commit removes the card, so they commit on Enter or on leaving the slider.
       const dirty = useRef(false);
-      useEffect(() => { setVal(initial != null ? initial : 3.5); dirty.current = false; }, [initial]);
-      const commit = v => { if (dirty.current) { dirty.current = false; onCommit(v); } };
+      const pointer = useRef(false);
+      const [pending, setPending] = useState(false);   // changed by key, not saved yet
+      useEffect(() => { setVal(initial != null ? initial : 3.5); dirty.current = false; setPending(false); }, [initial]);
+      const commit = v => { if (dirty.current) { dirty.current = false; setPending(false); onCommit(v); } };
       return html`
-        <div style=${{ display: 'flex', alignItems: 'center', gap: 10, width: width || '100%' }}>
-          <input type="range" min=${1} max=${5} step=${0.1} value=${val}
-            onChange=${e => { dirty.current = true; setVal(+e.target.value); }}
-            onPointerUp=${e => commit(+e.target.value)}
-            onKeyUp=${e => commit(+e.target.value)}
-            style=${{ flex: 1, margin: 0 }} />
-          <span style=${{ color: C.text, fontVariantNumeric: 'tabular-nums', fontSize: 14, minWidth: 40 }}>
-            ${val.toFixed(1)}★
-          </span>
+        <div style=${{ width: width || '100%' }}>
+          <div style=${{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <input type="range" aria-label="Your rating" min=${1} max=${5} step=${0.1} value=${val}
+              onChange=${e => { dirty.current = true; setVal(+e.target.value); if (!pointer.current) setPending(true); }}
+              onPointerDown=${() => { pointer.current = true; }}
+              onPointerUp=${e => { pointer.current = false; commit(+e.target.value); }}
+              onKeyDown=${e => { pointer.current = false; if (e.key === 'Enter') commit(+e.target.value); }}
+              onBlur=${e => { if (pending) commit(+e.target.value); }}
+              style=${{ flex: 1, margin: 0 }} />
+            <span style=${{ color: C.text, fontVariantNumeric: 'tabular-nums', fontSize: 14, minWidth: 40 }}>
+              ${val.toFixed(1)}★
+            </span>
+          </div>
+          ${pending && html`<div role="status" style=${{ fontSize: 11.5, color: C.foot, marginTop: 2 }}>Press Enter to save</div>`}
         </div>
       `;
     }
@@ -1383,8 +1571,7 @@
 
     function RecRow({ model, comp, idx, rank, nerd, explain, onRate, onNotInterested }) {
       const b = model.prep.books[idx];
-      const zc = 1.6449 * model.prep.meta.c90;
-      const hw = Math.min(zc * Math.sqrt(comp.va[idx]), 2);
+      const hw = M.bandHalf(model.prep.meta, comp.va[idx]);
       const stars = M.clip(comp.m[idx], 1, 5);
       // Top-3 contributors to this book's EASE score ("because you rated X and Y").
       // Only positive weights: since the 1-2★ down-weighting, contributions can be
@@ -1454,7 +1641,7 @@
           </div>
           <p style=${{ fontSize: 11.5, color: C.foot, margin: 0 }}>
             ${comp.nRated > 0
-              ? html`<${React.Fragment}><strong style=${{ color: C.label }}>Match</strong> ranks by what readers of your books also read. Books you rated 1-2★ count against similar books at half strength. <strong style=${{ color: C.label }}>Rating</strong> ranks by the stars you would probably give. <strong style=${{ color: C.label }}>Risk</strong> to the left favors books the model is sure about, to the right books that might be great.<//>`
+              ? html`<${React.Fragment}><strong style=${{ color: C.label }}>Match</strong> ranks by what readers of your books also read. Books you rated 2★ or lower count against similar books at half strength. <strong style=${{ color: C.label }}>Rating</strong> ranks by the stars you would probably give. <strong style=${{ color: C.label }}>Risk</strong> to the left favors books the model is sure about, to the right books that might be great.<//>`
               : html`<${React.Fragment}><strong style=${{ color: C.label }}>Popular</strong> ranks by overall popularity. <strong style=${{ color: C.label }}>Rating</strong> ranks by predicted stars. <strong style=${{ color: C.label }}>Risk</strong> to the left favors books the model is sure about, to the right books that might be great. Rate a few books to unlock a personalized Match.<//>`}
           </p>
         <//>
@@ -1466,31 +1653,12 @@
       // "Show 40 more" only makes sense for the list it extended: collapse back to 40
       // whenever filters, dials or ratings change the ranking.
       useEffect(() => setTopN(40), [filtered, comp, blend, risk]);
-      const zc = 1.6449 * model.prep.meta.c90;
 
-      // Two orthogonal dials combined on percentiles (over the filtered pool), so the
-      // unbounded Match score and the 1-5 rating share one scale:
-      //   score = (1-blend)·pct(match) + blend·pct(risk-adjusted rating)
-      // Endpoints reproduce the single-criterion sorts; risk shifts the rating estimate
-      // by up to one full band (-1 = lower bound / safe, +1 = upper bound / moonshot).
-      const sorted = useMemo(() => {
-        const n = filtered.length;
-        if (n === 0) return [];
-        const matchKey = comp.nRated > 0 ? (j => comp.ease[j]) : (j => model.prep.books[j].n);
-        const ratingKey = j => M.clip(comp.m[j] + risk * zc * Math.sqrt(comp.va[j]), 1, 5);
-        const pctMap = (pool, keyFn) => {
-          const order = pool.slice().sort((a, b) => keyFn(a) - keyFn(b) || model.prep.books[a].n - model.prep.books[b].n);
-          const p = new Float64Array(model.prep.n);   // books outside the pool stay 0
-          order.forEach((j, i) => { p[j] = order.length > 1 ? i / (order.length - 1) : 0.5; });
-          return p;
-        };
-        // Match percentile only over books with a positive co-reading signal; see the
-        // matchPct comment in App. No-signal books contribute 0 to the blend score.
-        const matchPool = comp.nRated > 0 ? filtered.filter(j => comp.ease[j] > 0) : filtered;
-        const mp = pctMap(matchPool, matchKey), rp = pctMap(filtered, ratingKey);
-        const score = j => (1 - blend) * mp[j] + blend * rp[j];
-        return filtered.slice().sort((a, b) => score(b) - score(a) || model.prep.books[b].n - model.prep.books[a].n);
-      }, [filtered, comp, blend, risk]);
+      // Two orthogonal dials, see RecMath.buildRanker. Endpoints reproduce the
+      // single-criterion sorts; risk shifts the rating estimate by up to one full
+      // displayed band (-1 = lower bound / safe, +1 = upper bound / moonshot).
+      const sorted = useMemo(() => M.rankBooks(model.prep, comp, filtered, blend, risk),
+        [filtered, comp, blend, risk]);
 
       return html`
         <div>
@@ -1573,7 +1741,7 @@
             (${comp.nRated > 0 ? 'co-reading signal, as a percentile' : 'popularity percentile until you rate books'}).
             Vertical: calibrated probability that you would rate it 4★ or higher. Dot size: how widely read.
             Color: the rating the model expects from you.
-            ${noSignal > 0 && html`<span style=${{ color: C.foot }}> ${fmtN(noSignal)} book${noSignal > 1 ? 's' : ''} ${noSignal > 1 ? 'are' : 'is'} not shown, because nothing you rated links to ${noSignal > 1 ? 'them' : 'it'} yet. Rate more books to place them.</span>`}
+            ${noSignal > 0 && html`<span style=${{ color: C.foot }}> ${fmtN(noSignal)} book${noSignal > 1 ? 's' : ''} ${noSignal > 1 ? 'are' : 'is'} not shown. A book is left out if nothing you rated links to it yet, or if it links mainly to books you rated 2★ or lower.</span>`}
           </p>
           <div style=${{ display: 'flex', alignItems: 'flex-end', gap: 20, flexWrap: 'wrap', margin: '10px 0 6px' }}>
             <${Slider} label="Zoom" min=${0} max=${1} step=${0.01} value=${zoom} onChange=${setZoom}
@@ -1683,11 +1851,11 @@
               <span style=${{ fontSize: 11.5, color: C.foot, display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                 <span style=${{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                   <span style=${{ width: 12, height: 12, borderRadius: 3, background: cmap(1), display: 'inline-block' }} />
-                  teal = you'd like more than average
+                  teal = your ratings raised it more than average
                 </span>
                 <span style=${{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                   <span style=${{ width: 12, height: 12, borderRadius: 3, background: cmap(-1), display: 'inline-block' }} />
-                  orange = less
+                  orange = raised it less, or lowered it
                 </span>
               </span>
             `}
@@ -1849,7 +2017,7 @@
         <div>
           ${comp.nRated === 0 &&
             html`<p style=${{ fontSize: 12.5, color: C.foot, margin: '4px 0 8px' }}>
-              The taste terrain appears once you have rated a few books. It colors the regions of the map you would like more or less than your average.
+              The taste terrain appears once you have rated a few books. Its colors show how your ratings changed each region of the map, compared with the average change.
             </p>`}
           <div className="rec-svgwrap">
             <svg ref=${svgRef} viewBox=${`0 0 ${W} ${H}`} onMouseMove=${onMove} onMouseLeave=${() => setTip(null)}
@@ -1918,12 +2086,11 @@
       const W = 760, H = 560, L = 30, R = 80, T = 24, B = 40;
       const plotW = W - L - R, plotH = H - T - B;
       const cy0 = T + plotH / 2;             // risk = 0 sits at mid-height (the fan's axis)
-      const zc = 1.6449 * model.prep.meta.c90;
       const matchLabel = comp.nRated > 0 ? 'Match' : 'Popular';
 
-      // The field replicates RecsTab's scoring rule EXACTLY so a clicked cell's winner
-      // equals the Recommendations #1. mp (match percentile) is constant over the whole
-      // plane; rp (rating percentile) depends only on risk → one sort per risk row. Within
+      // The field uses the ranker of the Recommendations list (RecMath.buildRanker), so a
+      // clicked cell's winner equals the Recommendations #1. mp (match percentile) is constant
+      // over the whole plane; rp (rating percentile) depends only on risk → one sort per risk row. Within
       // a row the score is linear in blend, so RecMath.envelopeRow hands us the winner of
       // every column at once (upper envelope of the score lines) instead of an argmax scan
       // per cell. Keys and percentiles are precomputed into typed arrays because the sorts
@@ -1932,23 +2099,9 @@
       // painting cells, and fill and outline those.
       const G = useMemo(() => {
         if (filtered.length === 0) return null;
-        const books = model.prep.books, N = model.prep.n;
-        const tie = new Float64Array(N);              // popularity, the ranking's tie-break
-        for (const j of filtered) tie[j] = books[j].n;
-        const key = new Float64Array(N);
-        const pct = (order, p) => {                   // key[] → percentile in [0,1] over `order`
-          order.sort((a, b) => key[a] - key[b] || tie[a] - tie[b]);
-          for (let i = 0; i < order.length; i++) p[order[i]] = order.length > 1 ? i / (order.length - 1) : 0.5;
-        };
-        // Same signal-pool rule as RecsTab, or the map's winners would diverge from
-        // the Recommendations #1 the tooltip promises.
-        const matchPool = comp.nRated > 0 ? filtered.filter(j => comp.ease[j] > 0) : filtered;
-        const mp = new Float64Array(N);               // books outside the match pool stay 0
-        for (const j of matchPool) key[j] = comp.nRated > 0 ? comp.ease[j] : books[j].n;
-        pct(matchPool, mp);
+        const N = model.prep.n;
+        const { mp, tie, ratingPct } = M.buildRanker(model.prep, comp, filtered);
         const riskAt = (i, N2) => N2 > 1 ? 1 - 2 * i / (N2 - 1) : 0;   // row 0 (top) = +1 moonshots
-        const sd = new Float64Array(N);
-        for (const j of filtered) sd[j] = Math.sqrt(comp.va[j]);
         const fr = TP_RES, field = new Int32Array(fr * fr);
         let rp = new Float64Array(N), rpPrev = new Float64Array(N);
         const rankOrder = filtered.slice();           // both orders are reused across rows: risk
@@ -1968,8 +2121,7 @@
         };
         for (let r = 0; r < fr; r++) {
           const rk = riskAt(r, fr);
-          for (const j of filtered) key[j] = M.clip(comp.m[j] + rk * zc * sd[j], 1, 5);
-          pct(rankOrder, rp);
+          ratingPct(rk, rankOrder, rp);
           M.envelopeRow(hullOrder, mp, rp, fr, tie, row);
           field.set(row, r * fr);
           for (let c = 0; c < fr; c++) {
@@ -2212,7 +2364,7 @@
                 <strong>${dispTitle(model.prep.books[tip.j])}</strong><br />
                 ${model.prep.books[tip.j].a}<br />
                 ${Math.round(tip.bl * 100)}% rating · risk ${tip.rk >= 0 ? '+' : ''}${tip.rk.toFixed(2)}
-                ${nerd && html`<span><br />${M.clip(comp.m[tip.j], 1, 5).toFixed(2)}★ ±${Math.min(zc * Math.sqrt(comp.va[tip.j]), 2).toFixed(2)} · ${POP(model.prep.books[tip.j].n)}</span>`}
+                ${nerd && html`<span><br />${M.clip(comp.m[tip.j], 1, 5).toFixed(2)}★ ±${M.bandHalf(model.prep.meta, comp.va[tip.j]).toFixed(2)} · ${POP(model.prep.books[tip.j].n)}</span>`}
               </div>
             `}
           </div>`}
@@ -2303,7 +2455,7 @@
               <${LOOChart} pts=${looData.pts} />
               <p style=${{ fontSize: 13, color: C.label, marginTop: 6 }}>
                 Your leave-one-out RMSE: <strong style=${{ color: C.text }}>${looData.rmse.toFixed(2)}★</strong>
-                <span style=${{ color: C.foot }}> · cold-start baseline: 0.95★${ratedArr.length < 5 ? ' · (needs ~5+ ratings to be meaningful)' : ''}</span>
+                <span style=${{ color: C.foot }}> · without any ratings, the first model version was off by 0.95★ on average (RMSE)${ratedArr.length < 5 ? ' · (needs ~5+ ratings to be meaningful)' : ''}</span>
               </p>
             </div>
           ` : html`<p style=${{ fontSize: 12.5, color: C.foot }}>Rate at least 3 books to see this.</p>`}
@@ -2316,7 +2468,7 @@
               Recommendations come from what readers of your books also read. A candidate's score is the sum of
               its neighbor weights from every book you rated. The weights come from an item-item linear model
               (EASE), trained offline; each book keeps its top-${model.prep.meta.ease_k || 20} neighbors. Stars matter
-              only coarsely. A book you rated 3★ or more adds its weights in full. A book rated 1-2★ subtracts
+              only coarsely. A book you rated above 2★ adds its weights in full. A book rated 2★ or lower subtracts
               half of them. Disliked books still count because they show what you read; a full-strength penalty
               tested worse. Books you rated never appear in the list. With zero ratings you see the popularity
               ranking.
@@ -2327,13 +2479,15 @@
             <summary>Stars & P(like) - calibrated uncertainty</summary>
             <div className="fold-body">
             <p style=${{ lineHeight: 1.7, marginTop: 6 }}>
-              The numbers are calibrated. On held-out readers, the 90% intervals cover 90.4% of actual ratings.
-              Every P(like) decile is within ±2 points of the observed rate. The model is a 32-factor matrix
+              The numbers are calibrated. The calibration was checked on the first model version with held-out
+              readers. The 90% intervals covered 90.4% of actual ratings. Every P(like) decile was within ±2
+              points of the observed rate. The model has been retrained since then. It is a 32-factor matrix
               factorization (plus item bias and a user-offset dimension), trained offline. Your browser fits your
               taste vector live by ridge regression over your ratings:${' '}
               <code style=${{ fontSize: 11.5 }}>u = (λI + Σqqᵀ)⁻¹ Σq(r−μ−b)</code>, solved by Cholesky on a 33×33
-              matrix. Expected stars are μ + b + q·u. The predictive variance σ²(qᵀA⁻¹q) + σ² goes into a
-              Platt-calibrated sigmoid, which gives P(you'd rate it ≥ 4★).
+              matrix. Expected stars are μ + b + q·u. The predictive variance is
+              σ²(qᵀA⁻¹q + f). The factor f is specific to each book. It is larger for books that divide readers.
+              Expected stars and variance go into a Platt-calibrated sigmoid, which gives P(you'd rate it ≥ 4★).
             </p>
             </div>
           </details>
@@ -2342,8 +2496,8 @@
             <div className="fold-body">
             <p style=${{ lineHeight: 1.7, marginTop: 6 }}>
               The question cards show books you can probably answer <em>and</em> whose rating would shrink the
-              model's uncertainty the most. The score is P(you know it) × qᵀA⁻¹q, a light version of D-optimal
-              design. P(you know it) comes from a separate 16-factor exposure model. Your "don't know it" answers
+              model's uncertainty the most. The score is P(you know it)² × qᵀA⁻¹q, a light version of D-optimal
+              design. The square favors books you are likely to know. P(you know it) comes from a separate 16-factor exposure model. Your "don't know it" answers
               update that model by a small ridge-logistic fit (5 Newton steps, fixed random negatives).
             </p>
             </div>
@@ -2354,7 +2508,8 @@
             <div style=${{ display: 'grid', gridTemplateColumns: 'auto auto', gap: '3px 18px', width: 'fit-content', marginTop: 8 }}>
               <span style=${dt}>Catalog</span><span style=${dd}>${fmtN(model.prep.n)} books & series (${fmtN(model.prep.books.reduce((s, b) => s + (b.s ? 1 : 0), 0))} series entries)</span>
               <span style=${dt}>Training data</span><span style=${dd}>a large corpus of public book ratings</span>
-              <span style=${dt}>Factors k</span><span style=${dd}>32 (+ bias column), σ² = 0.646, λ = 2.0</span>
+              <span style=${dt}>Factors k</span><span style=${dd}>${meta.k} (+ bias column), σ² = ${meta.sigma2.toFixed(3)}, λ = ${meta.lambda.toFixed(1)}</span>
+              <span style=${{ ...dt, gridColumn: '1 / -1', marginTop: 8 }}>Quality, measured on the first model version:</span>
               <span style=${dt}>Star fold-in RMSE</span><span style=${dd}>0.85★ at 10 ratings (cold: 0.95★)</span>
               <span style=${dt}>90% coverage</span><span style=${dd}>90.4% (nominal 90%)</span>
               <span style=${dt}>P(like) calibration</span><span style=${dd}>Brier 0.155 (base rate 0.181)</span>
@@ -2471,7 +2626,8 @@
             <code style=${{ fontSize: 11.5 }}>status</code> column keeps your "don't know it" and "not interested"
             answers, and a re-import restores them. Import also reads common library exports with columns like${' '}
             <code style=${{ fontSize: 11.5 }}>Title / Author / My Rating</code>. Books are matched by title and author.
-            A series is listed under the title of its first volume.
+            A series is one entry, usually listed under the title of its first volume. Ratings of its other volumes
+            are not counted.
           </p>
           <div style=${{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <button type="button" className="tool-btn" onClick=${doExport} disabled=${ratings.size === 0 && unknown.size === 0 && niArr.length === 0}>${ToolIcons.el('download')}Export CSV</button>
@@ -2488,7 +2644,16 @@
                   ${report.unknown && report.unknown.length > 0 ? ` · ${report.unknown.length} "don't know it" restored` : ''}
                   ${report.notInterested && report.notInterested.length > 0 ? ` · ${report.notInterested.length} "not interested" restored` : ''}
                   ${' · '}${report.notFound.length} not found
+                  ${report.otherVolumes.length > 0 ? ` · ${report.otherVolumes.length} other volumes of a series not counted` : ''}
+                  ${report.duplicates > 0 ? ` · ${report.duplicates} duplicate rows (the last one counts)` : ''}
                   ${report.skipped > 0 ? ` · ${report.skipped} rows without a rating skipped` : ''}
+                  ${report.outOfRange > 0 ? ` · ${report.outOfRange} rows with a rating above 5 skipped` : ''}
+                  ${report.otherVolumes.length > 0 && html`
+                    <details style=${{ marginTop: 4 }}>
+                      <summary style=${{ cursor: 'pointer', color: C.foot }}>Other volumes of a series</summary>
+                      <span style=${{ color: C.foot }}>The catalog has one entry per series, usually the first volume. Your ratings of these volumes were not imported: ${report.otherVolumes.slice(0, 40).join(' · ')}${report.otherVolumes.length > 40 ? ' · …' : ''}</span>
+                    </details>
+                  `}
                   ${report.notFound.length > 0 && html`
                     <details style=${{ marginTop: 4 }}>
                       <summary style=${{ cursor: 'pointer', color: C.foot }}>Not found</summary>
@@ -2580,7 +2745,7 @@
             const matchIndex = M.buildMatchIndex(prep);
             // Hydrate persisted state against this catalog (remaps on version mismatch).
             // Batched with setModel, so the persist effect only ever sees hydrated state.
-            const hyd = hydrateStore(prep, matchIndex);
+            const hyd = M.hydrateStore(prep, matchIndex, loadStore());
             setRatings(hyd.ratings); setUnknown(hyd.unknown); setSkipped(hyd.skipped);
             setNotInterested(hyd.ni); setShowTerrain(hyd.showTerrain);
             if (hyd.lost.length) setLost(hyd.lost);
@@ -2610,6 +2775,23 @@
           }));
         } catch (e) { /* storage full/blocked - tool still works, just not persistent */ }
       }, [model, ratings, unknown, skipped, notInterested, showTerrain]);
+
+      // Another tab saved: take its state over, or this tab's next save would erase it.
+      // The write this triggers here is byte-identical, so it fires no event back. A tab
+      // still running another catalog version is ignored, the two would remap forever.
+      useEffect(() => {
+        if (!model) return;
+        const onStorage = e => {
+          if (e.key !== STORE_KEY && e.key !== null) return;
+          const s = loadStore();
+          if (s && s.v !== undefined && s.v !== (model.prep.meta.catalog_version || null)) return;
+          const hyd = M.hydrateStore(model.prep, model.matchIndex, s);
+          setRatings(hyd.ratings); setUnknown(hyd.unknown); setSkipped(hyd.skipped);
+          setNotInterested(hyd.ni); setShowTerrain(hyd.showTerrain);
+        };
+        window.addEventListener('storage', onStorage);
+        return () => window.removeEventListener('storage', onStorage);
+      }, [model]);
 
       const ratedArr = useMemo(() => [...ratings.entries()], [ratings]);
       const unknownArr = useMemo(() => [...unknown], [unknown]);
@@ -2649,7 +2831,7 @@
           let ok = !notInterested.has(j);
           if (ok) for (const t of selTags) if (!(b.g || []).includes(t)) { ok = false; break; }
           if (ok && hideYA && (b.g || []).some(t => t === 'ya' || t === 'childrens')) ok = false;
-          if (ok && maxVols > 0 && b.vols && b.vols.length > maxVols) ok = false;
+          if (ok && maxVols > 0 && M.seriesLength(b) > maxVols) ok = false;
           if (ok && yearActive) {
             if (b.y == null) { ok = false; hiddenNoYear++; }
             else if (b.y < year[0] || b.y > year[1]) ok = false;
