@@ -1,9 +1,8 @@
 <!doctype html>
-<html lang="en" data-theme="dark" data-theme-live data-section="miscellaneous" data-lang-default="en">
+<html lang="en" data-theme="dark" data-theme-live data-section="miscellaneous">
 <head>
   <meta charset="utf-8">
   <script>(function(){var d='dark',P={light:'light',dark:'dark',grey:'dark'},k=function(v){return typeof P[v]=='string'},e=document.documentElement,t=new URLSearchParams(location.search).get('theme');if(k(t)){try{localStorage.setItem('theme',t)}catch(x){}}else{try{t=localStorage.getItem('theme')}catch(x){}}if(!k(t))t=d;try{if(localStorage.getItem('deco')==='1'){e.dataset.baseSkin=t;t='deco'}}catch(x){}e.dataset.skin=t;e.dataset.theme=P[t]||'dark';e.dataset.themeDefault=d;e.style.colorScheme=e.dataset.theme;})();</script>
-  <script>document.documentElement.lang=(new URLSearchParams(location.search).get('lang')||localStorage.getItem('lang')||'en');</script>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Patch Similarity Explorer - DINOv3 in the Browser</title>
   <meta name="description" content="Upload an image and click a point. A heatmap shows how similar every other patch is to that point in DINOv3 feature space. Runs fully in your browser. The image is never uploaded.">
@@ -18,6 +17,7 @@
   <script src="/assets/js/react.production.min.js"></script>
   <script src="/assets/js/react-dom.production.min.js"></script>
   <script src="/assets/js/htm.js"></script>
+  <script src="/assets/js/icons.js"></script>
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -86,6 +86,7 @@
       margin-inline: auto; cursor: crosshair;
       border: 1px solid var(--tool-border); border-radius: 8px; box-shadow: var(--tool-panel-shadow); }
     .ps-canvas.busy { opacity: .55; cursor: progress; }
+    .ps-canvaswrap.over .ps-canvas { outline: 2px dashed var(--tool-sig-info); outline-offset: 2px; }
 
     .ps-drop { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
       min-height: 260px; padding: 26px 20px; text-align: center; cursor: pointer;
@@ -107,6 +108,7 @@
     .ps-status { font-size: .72rem; color: var(--tool-note); line-height: 1.5; }
     .ps-warn { margin-top: 10px; padding: 8px 12px; border-radius: 8px; background: var(--tool-warn-bg);
       border: 1px solid var(--tool-warn-border); color: var(--tool-warn-text); font-size: .72rem; line-height: 1.5; }
+    .ps-warn .tool-btn { display: flex; margin-top: 8px; }
 
     .ps-legend { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: .68rem; color: var(--tool-note); }
     .ps-legendbar { flex: 1 1 auto; height: 8px; border-radius: 4px; border: 1px solid var(--tool-hairline); }
@@ -253,6 +255,11 @@
       cv.width = cw;
       cv.height = ch;
       const ctx = cv.getContext('2d', { willReadFrequently: true });
+      /* White under the picture: a transparent canvas pixel reads as (0,0,0),
+         and the model ignores alpha, so a black logo on a transparent ground
+         would arrive as one solid black square. */
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, cw, ch);
       ctx.drawImage(src, 0, 0, cw, ch);
       return cv;
     }
@@ -306,10 +313,11 @@
 
       const [imgs, setImgs] = useState({ A: null, B: null });
       const [showB, setShowB] = useState(false);
-      const [feats, setFeats] = useState({});          // 'A:384' -> {data, grid, dim}
-      const [busy, setBusy] = useState({ A: false, B: false });
-      const [progress, setProgress] = useState(null);   // {got, total} while the model downloads
-      const [error, setError] = useState('');
+      const [feats, setFeats] = useState({});          // 'A:384' -> {data, grid, dim, stamp}
+      const [jobs, setJobs] = useState([]);             // running requests: 'A:384:<stamp>'
+      const [failed, setFailed] = useState({});         // 'A:384:<stamp>' -> message
+      const [progress, setProgress] = useState(null);   // {got, total} during the download, then {init}
+      const [error, setError] = useState('');           // a file that could not be opened
       const [dragOver, setDragOver] = useState(null);
       const [ref, setRef] = useState(null);             // { slot, u, v } in [0,1)
       const [structOut, setStructOut] = useState(null); // { key, kind, rgb | labels }
@@ -321,6 +329,7 @@
       const pendingRef = useRef(new Map());
       const inflightRef = useRef(new Set());
       const idRef = useRef(0);
+      const loadSeqRef = useRef({ A: 0, B: 0 });        // newest load per slot
       /* Everything that survives a frame. `fieldRef` holds one upsampling weight
          field per slot (about 32 bytes per displayed pixel, so at most two of
          them), `bufRef` the scratch buffers a repaint writes into, `normsRef`
@@ -328,11 +337,20 @@
          resolution or a new grid replaces the entry rather than reusing it. */
       const fieldRef = useRef(new Map());               // slot -> { key, field }
       const bufRef = useRef(new Map());                 // slot -> { w, h, field, over, out }
-      const normsRef = useRef(new Map());               // 'A:384' -> Float32Array
+      const normsRef = useRef(new Map());               // 'A:384:<stamp>' -> Float32Array
       const structCacheRef = useRef(new Map());
       const rafRef = useRef(0);
+      const moveRef = useRef(null);                     // latest pointer position
 
-      const featOf = (slot) => feats[slot + ':' + size] || null;
+      /* Requests, failures and features all belong to one picture at one
+         resolution. The stamp stands for the picture, so nothing computed for a
+         replaced picture is ever taken for the new one. */
+      const requestKey = (slot) => (imgs[slot] ? slot + ':' + size + ':' + imgs[slot].stamp : '');
+      const featOf = (slot) => {
+        const f = feats[slot + ':' + size];
+        return f && imgs[slot] && f.stamp === imgs[slot].stamp ? f : null;
+      };
+      const isBusy = (slot) => jobs.indexOf(requestKey(slot)) >= 0;
 
       /* The worker answers asynchronously, and a slot's picture may have been
          replaced in the meantime. The stamp is what tells the two apart, and it
@@ -346,19 +364,32 @@
       const getWorker = useCallback(() => {
         if (!workerRef.current) {
           const w = new Worker(WORKER_URL, { type: 'module' });
+          const drop = () => { w.terminate(); workerRef.current = null; };
           w.onmessage = (ev) => {
+            if (workerRef.current !== w) return;
             const m = ev.data;
-            if (m.type === 'progress') { setProgress({ got: m.got, total: m.total }); return; }
+            if (m.type === 'progress') {
+              setProgress(m.stage === 'init' ? { init: true } : { got: m.got, total: m.total });
+              return;
+            }
             setProgress(null);
             const p = pendingRef.current.get(m.id);
             if (!p) return;
             pendingRef.current.delete(m.id);
-            if (m.type === 'error') p.reject(new Error(m.message));
-            else p.resolve(m);
+            if (m.type !== 'error') { p.resolve(m); return; }
+            p.reject(new Error('The image could not be analyzed. Reason: ' + m.message));
+            /* The next attempt gets a new worker. onnxruntime refuses a second
+               start after a failed one, and the other half of a broken download
+               would otherwise keep running and reporting progress. */
+            if (!pendingRef.current.size) drop();
           };
           w.onerror = () => {
+            if (workerRef.current !== w) return;
+            drop();
             setProgress(null);
-            setError('The browser couldn’t complete the image analysis. This tool needs a browser with module workers and WebAssembly.');
+            const open = Array.from(pendingRef.current.values());
+            pendingRef.current.clear();
+            for (const p of open) p.reject(new Error('The browser couldn’t complete the image analysis. This tool needs a browser with module workers and WebAssembly.'));
           };
           workerRef.current = w;
         }
@@ -372,52 +403,55 @@
       /* The model is not touched until an image exists: 15 MB is not something
          to spend on a visitor who only reads the page. */
       const extract = useCallback((slot, S) => {
-        const key = slot + ':' + S;
-        if (inflightRef.current.has(key)) return;
         const img = imgs[slot];
         if (!img) return;
-        inflightRef.current.add(key);
-        setBusy((b) => Object.assign({}, b, { [slot]: true }));
-
-        const cv = document.createElement('canvas');
-        cv.width = S;
-        cv.height = S;
-        const ctx = cv.getContext('2d', { willReadFrequently: true });
-        /* Fill the square and ignore the aspect ratio. The patch grid then maps
-           linearly onto the picture in both axes, which is what makes a click
-           position translate into a patch index with one line of arithmetic. */
-        ctx.drawImage(img.full, 0, 0, S, S);
-        const rgba = ctx.getImageData(0, 0, S, S).data;
+        const request = slot + ':' + S + ':' + img.stamp;
+        if (inflightRef.current.has(request)) return;
+        inflightRef.current.add(request);
+        setJobs((j) => j.concat(request));
 
         const id = ++idRef.current;
-        const done = new Promise((resolve, reject) => {
+        const finish = () => {
+          pendingRef.current.delete(id);
+          inflightRef.current.delete(request);
+          setJobs((j) => j.filter((r) => r !== request));
+        };
+        // Anything thrown in here, a refused Worker included, becomes a rejection.
+        new Promise((resolve, reject) => {
+          const cv = document.createElement('canvas');
+          cv.width = S;
+          cv.height = S;
+          const ctx = cv.getContext('2d', { willReadFrequently: true });
+          /* Fill the square and ignore the aspect ratio. The patch grid then maps
+             linearly onto the picture in both axes, which is what makes a click
+             position translate into a patch index with one line of arithmetic. */
+          ctx.drawImage(img.full, 0, 0, S, S);
+          const rgba = ctx.getImageData(0, 0, S, S).data;
           pendingRef.current.set(id, { resolve, reject });
-        });
-        getWorker().postMessage({ type: 'extract', id, rgba, size: S }, [rgba.buffer]);
-
-        done.then((m) => {
-          inflightRef.current.delete(key);
-          setBusy((b) => Object.assign({}, b, { [slot]: false }));
+          getWorker().postMessage({ type: 'extract', id, rgba, size: S }, [rgba.buffer]);
+        }).then((m) => {
+          finish();
           const current = imgsRef.current[slot];
           if (!current || current.stamp !== img.stamp) return;   // picture was replaced meanwhile
           setFeats((f) => Object.assign({}, f, {
-            [key]: { data: m.data, grid: m.grid, dim: m.dim, stamp: img.stamp }
+            [slot + ':' + S]: { data: m.data, grid: m.grid, dim: m.dim, stamp: img.stamp }
           }));
-        }).catch((e) => {
-          inflightRef.current.delete(key);
-          setBusy((b) => Object.assign({}, b, { [slot]: false }));
-          setProgress(null);
-          setError(e && e.message ? e.message : 'Feature extraction failed.');
+        }, (e) => {
+          finish();
+          setFailed((f) => Object.assign({}, f, {
+            [request]: e && e.message ? e.message : 'Feature extraction failed.'
+          }));
         });
       }, [imgs, getWorker]);
 
+      /* A failed request is not repeated on its own, because an attempt can cost
+         the whole download again. "Try again" empties `failed`, which lands here. */
       useEffect(() => {
         for (const slot of SLOTS) {
-          if (!imgs[slot]) continue;
-          if (feats[slot + ':' + size]) continue;
+          if (!imgs[slot] || featOf(slot) || failed[requestKey(slot)]) continue;
           extract(slot, size);
         }
-      }, [imgs, size, feats, extract]);
+      }, [imgs, size, feats, failed, extract]);
 
       /* ---------------- loading ---------------- */
 
@@ -425,7 +459,10 @@
         if (!file) return;
         if (file.type && !/^image\//.test(file.type)) { setError('That file is not an image.'); return; }
         setError('');
+        // Decoding time varies, so an older file may finish after a newer one.
+        const seq = ++loadSeqRef.current[slot];
         decode(file).then((src) => {
+          if (loadSeqRef.current[slot] !== seq) { if (src.close) src.close(); return; }
           const w = src.width || src.naturalWidth;
           const h = src.height || src.naturalHeight;
           if (!w || !h) throw new Error('Could not read the image size.');
@@ -461,6 +498,7 @@
           setImgs((prev) => Object.assign({}, prev, { [slot]: entry }));
           if (slot === 'B') setShowB(true);
         }).catch((e) => {
+          if (loadSeqRef.current[slot] !== seq) return;
           setError(e && e.message ? e.message : 'Could not open that image.');
         });
       }, []);
@@ -548,7 +586,7 @@
       }
 
       function normsFor(slot, f) {
-        const key = slot + ':' + size;
+        const key = slot + ':' + size + ':' + f.stamp;
         let n = normsRef.current.get(key);
         if (!n || n.length !== f.grid * f.grid) {
           n = C.normsOf(f.data, f.grid * f.grid, f.dim);
@@ -730,10 +768,11 @@
         if (!hover || view !== 'similarity' || !featOf(slot)) return;
         const p = pointTo(slot, e);
         if (!p) return;
+        moveRef.current = p;   // the frame takes the last position, not the first
         if (rafRef.current) return;
         rafRef.current = requestAnimationFrame(() => {
           rafRef.current = 0;
-          setRef(p);
+          setRef(moveRef.current);
         });
       }
 
@@ -742,15 +781,7 @@
       function dropZone(slot) {
         return html`
           <div className=${'ps-drop' + (dragOver === slot ? ' over' : '')}
-            onClick=${() => fileRefs[slot].current && fileRefs[slot].current.click()}
-            onDragOver=${(e) => { e.preventDefault(); setDragOver(slot); }}
-            onDragLeave=${() => setDragOver(null)}
-            onDrop=${(e) => {
-              e.preventDefault();
-              setDragOver(null);
-              const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-              if (f) loadFile(slot, f);
-            }}>
+            onClick=${() => fileRefs[slot].current && fileRefs[slot].current.click()}>
             <span>Drop an image here, paste one, or click to browse</span>
             <span className="ps-drophint">PNG, JPEG or WebP. It stays in your browser.</span>
           </div>
@@ -760,7 +791,15 @@
       function slotCard(slot, label) {
         const img = imgs[slot];
         return html`
-          <div key=${slot}>
+          <div key=${slot}
+            onDragOver=${(e) => { e.preventDefault(); setDragOver(slot); }}
+            onDragLeave=${(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setDragOver(null); }}
+            onDrop=${(e) => {
+              e.preventDefault();
+              setDragOver(null);
+              const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+              if (f) loadFile(slot, f);
+            }}>
             <div className="ps-slothead">
               <span className="ps-slotname">${label}</span>
               ${img && html`<span className="ps-slotfile" title=${img.name}>${img.name || 'image'}</span>`}
@@ -773,6 +812,7 @@
                 `}
                 ${slot === 'B' && html`
                   <button type="button" className="tool-btn tool-btn-sm tool-danger" title="Remove the second image" onClick=${() => {
+                    loadSeqRef.current.B++;   // a file still decoding must not bring the slot back
                     setShowB(false);
                     setImgs((prev) => Object.assign({}, prev, { B: null }));
                     setFeats((f) => {
@@ -793,8 +833,8 @@
               </span>
             </div>
             ${img ? html`
-              <div className="ps-canvaswrap">
-                <canvas ref=${canvasRefs[slot]} className=${'ps-canvas' + (busy[slot] ? ' busy' : '')}
+              <div className=${'ps-canvaswrap' + (dragOver === slot ? ' over' : '')}>
+                <canvas ref=${canvasRefs[slot]} className=${'ps-canvas' + (isBusy(slot) ? ' busy' : '')}
                   onClick=${(e) => onCanvasClick(slot, e)}
                   onPointerMove=${(e) => onCanvasMove(slot, e)}></canvas>
               </div>
@@ -807,17 +847,21 @@
       }
 
       const activeSize = SIZES.filter((s) => s.value === size)[0] || SIZES[1];
-      const anyBusy = busy.A || busy.B;
-      const pct = progress && progress.total ? (progress.got / progress.total) * 100 : 8;
-      const mb = (v) => (v / 1048576).toFixed(1);
+      const shown = view === 'similarity' ? SLOTS : ['A'];   // the structure view ignores B
+      const anyBusy = shown.some(isBusy);
+      const failure = shown.map((slot) => failed[requestKey(slot)]).filter(Boolean)[0];
+      const pct = progress && progress.total ? (progress.got / progress.total) * 100 : 0;
+      const mb = (v) => (v / 1e6).toFixed(1);
 
-      const statusLine = progress
+      const statusLine = progress && progress.init
+        ? 'Preparing the model.'
+        : progress
         ? 'Downloading the model, ' + mb(progress.got) + ' of ' + mb(progress.total) + ' MB. The browser caches it, so later visits usually skip the download.'
         : anyBusy
           ? 'Computing features at ' + size + ' by ' + size + ', ' + activeSize.time + '.'
           : structBusy
             ? 'Computing the structure view.'
-            : imgs.A
+            : SLOTS.some(featOf)
               ? (view === 'structure'
                   ? null
                   : (ref
@@ -883,10 +927,16 @@
               `}
 
               ${statusLine && html`<p className="ps-status" style=${{ marginTop: 10 }}>${statusLine}</p>`}
-              ${progress && html`
+              ${progress && !progress.init && html`
                 <div className="ps-progress"><div style=${{ width: pct + '%' }}></div></div>
               `}
               ${error && html`<p className="ps-warn">${error}</p>`}
+              ${failure && html`
+                <div className="ps-warn" role="alert">${failure}
+                  <button type="button" className="tool-btn tool-btn-sm"
+                    onClick=${() => setFailed({})}>${ToolIcons.el('reset')}Try again</button>
+                </div>
+              `}
             </div>
 
             <div className="ctl-card">
@@ -969,7 +1019,7 @@
                 32. DINOv3, a vision model trained without labels, turns each patch into a vector of 384
                 numbers. The vector describes what the patch shows, largely independent of its color.
                 On a non-square photo the grid cells are stretched, because the map is stretched back
-                to the original shape. The heatmap is drawn on a display copy capped at 1024 pixels on the long edge.
+                to the original shape. Transparent areas are filled with white first. The heatmap is drawn on a display copy capped at 1024 pixels on the long edge.
               </p>
               <p>
                 <b>Similarity.</b> The brightness of each patch is the cosine between its vector and the
