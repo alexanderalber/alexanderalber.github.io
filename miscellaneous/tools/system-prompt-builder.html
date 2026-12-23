@@ -67,8 +67,10 @@
       border-top: 1px solid var(--tool-border); transform: rotate(45deg); }
     .sp-axis-desc { font-size: .72rem; color: var(--tool-note); margin: 2px 0 10px; }
     .sp-opts { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
-    .sp-opt { border: 1.5px solid var(--tool-hairline); border-radius: 10px; padding: 9px 11px; background: var(--tool-surface); cursor: pointer; transition: all .12s; min-width: 0; }
+    /* Echte Knöpfe (Tastatur, Screenreader): Picos Knopf-Aussehen hier zurücknehmen. */
+    .sp-opt { display: flex; flex-direction: column; justify-content: flex-start; width: 100%; margin: 0; text-align: left; font-family: inherit; font-weight: 400; color: var(--tool-text); box-shadow: none; border: 1.5px solid var(--tool-hairline); border-radius: 10px; padding: 9px 11px; background: var(--tool-surface); cursor: pointer; transition: all .12s; min-width: 0; }
     .sp-opt:hover { border-color: var(--tool-border); }
+    .sp-opt:focus-visible { outline: 2px solid var(--pico-primary); outline-offset: 2px; }
     .sp-opt.sel { border-color: var(--tool-info-border); background: var(--tool-info-bg); box-shadow: 0 0 0 1px var(--tool-info-border) inset; }
     .sp-opt-label { font-size: .84rem; font-weight: 600; color: var(--tool-emph); line-height: 1.25; }
     .sp-opt-gloss { font-size: .7rem; color: var(--tool-label); line-height: 1.4; margin-top: 4px; }
@@ -77,6 +79,8 @@
     .sp-fields { margin-top: 10px; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; }
     .sp-field { display: block; margin: 0; }
     .sp-field-lbl { display: block; font-size: .68rem; color: var(--tool-note); text-transform: uppercase; letter-spacing: .05em; margin-bottom: 3px; }
+    .sp-fieldhint { font-size: .7rem; color: var(--tool-warn-text); line-height: 1.5; margin: 6px 0 0; }
+    .sp-saved { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: .66rem; color: var(--tool-faint); line-height: 1.5; margin-top: 10px; }
     .sp-field input { width: 100%; margin: 0; padding: 6px 10px; font-size: .8rem; height: auto; }
     .sp-preview { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; background: var(--tool-surface); border: 1px solid var(--tool-border); border-radius: 8px; box-shadow: var(--tool-panel-shadow); padding: 14px 16px; }
     .sp-preview h2 { font-size: 1rem; font-weight: 700; color: var(--tool-emph); margin: 0 0 10px; }
@@ -454,8 +458,8 @@
         heading: { de: 'Meta', en: 'Meta' },
         desc:    { de: 'Wie verbindlich ist das alles?', en: 'How binding is all of this?' },
         info: {
-          de: 'Nutzer-Anweisungen stehen in der Anbieter-Hierarchie ganz unten. Sie können Plattform-Regeln nie überschreiben (OpenAI Model Spec). Die Notfall-Klausel in "Präferenzen, keine Gesetze" sagt das nur ausdrücklich. Claude wendet Präferenzen ohne "immer"-Formulierung nur an, wenn sie relevant erscheinen. Mehrere Bausteine sagen deshalb "in allen Chats".',
-          en: 'User instructions rank lowest in the provider hierarchy. They can never override platform rules (OpenAI Model Spec). The emergency clause in "Preferences, not laws" only states this outright. Claude applies preferences without "always" phrasing only when they seem relevant. Several blocks therefore say "in every chat".'
+          de: 'Nutzer-Anweisungen stehen in der Rangfolge unter den Regeln von Plattform und Entwickler. Diese Regeln können sie nicht überschreiben (OpenAI Model Spec). Die Notfall-Klausel in "Präferenzen, keine Gesetze" sagt das nur ausdrücklich. Claude wendet Präferenzen ohne "immer"-Formulierung nur an, wenn sie relevant erscheinen. Mehrere Bausteine sagen deshalb "in allen Chats".',
+          en: 'User instructions rank below the rules of the platform and the developer. They cannot override those rules (OpenAI Model Spec). The emergency clause in "Preferences, not laws" only states this outright. Claude applies preferences without "always" phrasing only when they seem relevant. Several blocks therefore say "in every chat".'
         },
         def: 'flexible',
         variants: [
@@ -494,14 +498,50 @@
     // Variant text in the prompt language, with {token} placeholders replaced
     // by the user's field values; empty fields keep the visible [...] fallback.
     function spBaseText(aspect, variant, plang, fieldVals) {
-      let text = variant.text[plang];
+      const text = variant.text[plang];
       if (!variant.fields) return text;
-      for (const f of variant.fields) {
-        const raw = (fieldVals && fieldVals[spFieldKey(aspect.id, variant.id, f.id)]) || '';
-        const val = raw.trim();
-        text = text.split('{' + f.id + '}').join(val || f.fallback[plang]);
+      // Ein einziger Durchgang: ein Platzhalter im Feldwert selbst bleibt stehen.
+      return text.replace(/\{([a-z]+)\}/g, (token, id) => {
+        const f = variant.fields.find(x => x.id === id);
+        if (!f) return token;
+        const raw = (fieldVals && fieldVals[spFieldKey(aspect.id, variant.id, id)]) || '';
+        return raw.trim() || f.fallback[plang];
+      });
+    }
+
+    // Eigene Texte im Browser. Auswahl und Prompt-Sprache liegen dabei, weil
+    // eine Bearbeitung nur bei ihrer Variante und Sprache sichtbar ist. Ohne
+    // eigene Texte gibt es nichts zu speichern (null).
+    function spSerialize(sel, edits, fieldVals, plang) {
+      const fields = {};
+      for (const k of Object.keys(fieldVals)) if (fieldVals[k].trim()) fields[k] = fieldVals[k];
+      if (!Object.keys(edits).length && !Object.keys(fields).length) return null;
+      return JSON.stringify({ sel, edits, fields, plang });
+    }
+
+    // Liest nur, was zu den heutigen Aspekten passt. Unlesbares ergibt null.
+    function spParseSaved(aspects, raw) {
+      let d = null;
+      try { d = JSON.parse(raw); } catch (e) { return null; }
+      if (!d || typeof d !== 'object') return null;
+      const obj = (x) => (x && typeof x === 'object' ? x : {});
+      const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+      const inSel = obj(d.sel), inEdits = obj(d.edits), inFields = obj(d.fields);
+      const sel = spDefaults(aspects), edits = {}, fieldVals = {};
+      for (const a of aspects) {
+        if (has(inSel, a.id) && (inSel[a.id] === null || a.variants.some(v => v.id === inSel[a.id]))) sel[a.id] = inSel[a.id];
+        for (const v of a.variants) {
+          for (const p of ['en', 'de']) {
+            const k = spEditKey(a.id, v.id, p);
+            if (typeof inEdits[k] === 'string' && inEdits[k].trim()) edits[k] = inEdits[k];
+          }
+          for (const f of v.fields || []) {
+            const k = spFieldKey(a.id, v.id, f.id);
+            if (typeof inFields[k] === 'string') fieldVals[k] = inFields[k];
+          }
+        }
       }
-      return text;
+      return { sel, edits, fieldVals, plang: d.plang === 'de' ? 'de' : 'en' };
     }
 
     function spAssemble(aspects, sel, edits, plang, fieldVals) {
@@ -544,6 +584,15 @@
         reset: 'Reset',
         copy: 'Copy',
         copied: 'Copied ✓',
+        copyFail: 'Copy failed',
+        infoShow: 'Show background on {x}',
+        infoHide: 'Hide background on {x}',
+        infoClose: 'Close explanation',
+        fieldsOff: 'You edited this block by hand, so these fields have no effect until you reset the block.',
+        savedNote: 'Your own texts are saved in this browser.',
+        saveFail: 'This browser blocks saving. Your own texts are gone after a reload.',
+        resetAll: 'Delete all my texts',
+        resetAllSure: 'Click again to delete',
         download: 'Download .md',
         empty: 'Pick options on the left and the prompt assembles here.',
         statChars: 'characters',
@@ -572,6 +621,15 @@
         reset: 'Zurücksetzen',
         copy: 'Kopieren',
         copied: 'Kopiert ✓',
+        copyFail: 'Kopieren fehlgeschlagen',
+        infoShow: 'Hintergrund zu {x} anzeigen',
+        infoHide: 'Hintergrund zu {x} ausblenden',
+        infoClose: 'Erklärung schließen',
+        fieldsOff: 'Du hast diesen Baustein von Hand bearbeitet. Diese Felder wirken erst wieder, wenn du ihn zurücksetzt.',
+        savedNote: 'Deine eigenen Texte sind in diesem Browser gespeichert.',
+        saveFail: 'Dieser Browser verhindert das Speichern. Nach dem Neuladen sind deine eigenen Texte weg.',
+        resetAll: 'Alle eigenen Texte löschen',
+        resetAllSure: 'Zum Löschen noch einmal klicken',
         download: '.md herunterladen',
         empty: 'Wähle links Optionen aus, hier setzt sich der Prompt zusammen.',
         statChars: 'Zeichen',
@@ -595,11 +653,11 @@
     function InfoBtn({ open, toggle, label }) {
       return html`
         <button type="button" className="tool-infodot" onClick=${toggle} aria-expanded=${open}
-          aria-label=${(open ? 'hide' : 'show') + ' background on ' + label}>i</button>
+          aria-label=${label}>i</button>
       `;
     }
 
-    function Popover({ children, close }) {
+    function Popover({ children, close, closeLabel }) {
       const ref = useRef(null);
       const [dx, setDx] = useState(0);
 
@@ -634,14 +692,27 @@
       return html`
         <div className="sp-pop" ref=${ref} role="tooltip"
           style=${{ transform: 'translateX(calc(-50% + ' + dx + 'px))', '--arrow': 'calc(50% - ' + dx + 'px)' }}>
-          <button type="button" className="tool-popclose" onClick=${close} aria-label="close explanation">×</button>
+          <button type="button" className="tool-popclose" onClick=${close} aria-label=${closeLabel}>×</button>
           ${children}
         </div>
       `;
     }
 
+    // Gesperrter Speicher (Browser-Einstellung) wirft schon beim Zugriff.
+    const STORE_KEY = 'system-prompt-builder';
+    function readStore(key) {
+      try { return localStorage.getItem(key); } catch (e) { return null; }
+    }
+    function writeStore(text) {
+      try {
+        if (text === null) localStorage.removeItem(STORE_KEY);
+        else localStorage.setItem(STORE_KEY, text);
+        return true;
+      } catch (e) { return false; }
+    }
+
     function App() {
-      const [lang, setLang] = useState(localStorage.getItem('lang') || 'en');
+      const [lang, setLang] = useState(readStore('lang') || 'en');
       const t = STRINGS[lang] || STRINGS.en;
 
       // Der Sprachumschalter sitzt im Header, außerhalb der React-Wurzel.
@@ -651,26 +722,43 @@
         return () => { delete window.__setLang; };
       }, []);
 
-      const [sel, setSel] = useState(() => spDefaults(SP_ASPECTS));
-      const [edits, setEdits] = useState({});
-      const [fieldVals, setFieldVals] = useState({});
-      const [plang, setPlangRaw] = useState('en');
+      const saved = useMemo(() => spParseSaved(SP_ASPECTS, readStore(STORE_KEY))
+        || { sel: spDefaults(SP_ASPECTS), edits: {}, fieldVals: {}, plang: 'en' }, []);
+      const [sel, setSel] = useState(saved.sel);
+      const [edits, setEdits] = useState(saved.edits);
+      const [fieldVals, setFieldVals] = useState(saved.fieldVals);
+      const [plang, setPlangRaw] = useState(saved.plang);
       const [copied, setCopied] = useState(false);
       const [editing, setEditing] = useState(null);
       const [draft, setDraft] = useState('');
       const [openInfo, setOpenInfo] = useState(null);
       // Der 2-MB-Tokenizer (o200k, lokal gehostet wie im Token Counter) lädt
       // erst nach dem First Paint im Leerlauf, damit die Seite nicht an ihm
-      // hängt; bis dahin zeigt die Statistikzeile eine Ellipse. tokReady bleibt
-      // der letzte useState der Wurzel (die Szenario-Kommentare der privaten
-      // Tests zählen die Reihenfolge).
+      // hängt; bis dahin zeigt die Statistikzeile eine Ellipse. Schlägt das
+      // Laden fehl ('failed'), entfällt die Token-Angabe. Neue useState der
+      // Wurzel hinten anhängen (die Szenario-Kommentare der privaten Tests
+      // zählen die Reihenfolge).
       const [tokReady, setTokReady] = useState(false);
+      const [askReset, setAskReset] = useState(false);
+      const [saveFailed, setSaveFailed] = useState(false);
+
+      // Nur schreiben, wenn sich gegenüber dem geladenen Stand etwas geändert hat.
+      const lastSaved = useRef(undefined);
+      useEffect(() => {
+        const text = spSerialize(sel, edits, fieldVals, plang);
+        if (lastSaved.current === undefined) { lastSaved.current = text; return; }
+        if (text === lastSaved.current) return;
+        lastSaved.current = text;
+        setSaveFailed(!writeStore(text));
+      }, [sel, edits, fieldVals, plang]);
+
       useEffect(() => {
         const load = () => {
           if (window.GPTTokenizer_o200k_base) { setTokReady(true); return; }
           const s = document.createElement('script');
           s.src = '/assets/js/gpt-tokenizer.o200k_base.js';
-          s.onload = () => setTokReady(true);
+          s.onload = () => setTokReady(window.GPTTokenizer_o200k_base ? true : 'failed');
+          s.onerror = () => setTokReady('failed');
           document.head.appendChild(s);
         };
         if (window.requestIdleCallback) {
@@ -682,10 +770,14 @@
       }, []);
 
       const md = useMemo(() => spAssemble(SP_ASPECTS, sel, edits, plang, fieldVals), [sel, edits, plang, fieldVals]);
-      const tokenCount = useMemo(
-        () => (tokReady && window.GPTTokenizer_o200k_base)
-          ? window.GPTTokenizer_o200k_base.encode(md).length : null,
-        [md, tokReady]);
+      // null: Tokenizer lädt noch, false: keine Angabe möglich. Steuerzeichen wie
+      // <|endoftext|> zählen als gewöhnlicher Text, sonst wirft encode().
+      const tokenCount = useMemo(() => {
+        if (tokReady !== true) return tokReady ? false : null;
+        try {
+          return window.GPTTokenizer_o200k_base.encode(md, { disallowedSpecial: new Set() }).length;
+        } catch (e) { return false; }
+      }, [md, tokReady]);
 
       function setPlang(p) { setPlangRaw(p); setEditing(null); }
 
@@ -726,11 +818,18 @@
         if (editing === a.id) setEditing(null);
       }
 
+      function resetAll() {
+        if (!askReset) { setAskReset(true); return; }
+        setEdits({});
+        setFieldVals({});
+        setEditing(null);
+        setAskReset(false);
+      }
+
       function copy() {
-        navigator.clipboard?.writeText(md).then(() => {
-          setCopied(true);
-          setTimeout(() => setCopied(false), 2000);
-        });
+        const show = (state) => { setCopied(state); setTimeout(() => setCopied(false), 2000); };
+        if (!navigator.clipboard) { show('failed'); return; }
+        navigator.clipboard.writeText(md).then(() => show(true), () => show('failed'));
       }
 
       function download() {
@@ -741,6 +840,7 @@
         URL.revokeObjectURL(url);
       }
 
+      const hasOwnTexts = spSerialize(sel, edits, fieldVals, plang) !== null;
       const anySelected = SP_ASPECTS.some(a => sel[a.id] != null);
       const sectionCount = SP_ASPECTS.filter(a => sel[a.id] != null).length;
       const crowded = md.length > 1500 || sectionCount > 7;
@@ -759,27 +859,29 @@
                       <div className="sp-axis-title">
                         <span className="sp-anchor">
                           ${a.title[lang] || a.title.en}
-                          ${a.info && html`<${InfoBtn} open=${openInfo === a.id} label=${a.title[lang] || a.title.en}
+                          ${a.info && html`<${InfoBtn} open=${openInfo === a.id} label=${(openInfo === a.id ? t.infoHide : t.infoShow).replace('{x}', a.title[lang] || a.title.en)}
                             toggle=${() => setOpenInfo(openInfo === a.id ? null : a.id)} />`}
                           ${openInfo === a.id && a.info &&
-                            html`<${Popover} close=${() => setOpenInfo(null)}>${a.info[lang] || a.info.en}<//>`}
+                            html`<${Popover} closeLabel=${t.infoClose} close=${() => setOpenInfo(null)}>${a.info[lang] || a.info.en}<//>`}
                         </span>
                       </div>
                       <div className="sp-axis-desc">${a.desc[lang] || a.desc.en}</div>
-                      <div className="sp-opts">
+                      <div className="sp-opts" role="group" aria-label=${a.title[lang] || a.title.en}>
                         ${a.variants.map(v => html`
-                          <div key=${v.id}
+                          <button type="button" key=${v.id}
                                className=${'sp-opt' + (sel[a.id] === v.id ? ' sel' : '')}
+                               aria-pressed=${sel[a.id] === v.id}
                                onClick=${() => pick(a.id, v.id)}>
-                            <div className="sp-opt-label">${v.label[lang] || v.label.en}</div>
-                            <div className="sp-opt-gloss">${v.gloss[lang] || v.gloss.en}</div>
-                          </div>
+                            <span className="sp-opt-label">${v.label[lang] || v.label.en}</span>
+                            <span className="sp-opt-gloss">${v.gloss[lang] || v.gloss.en}</span>
+                          </button>
                         `)}
-                        <div className=${'sp-opt omit' + (sel[a.id] == null ? ' sel' : '')}
+                        <button type="button" className=${'sp-opt omit' + (sel[a.id] == null ? ' sel' : '')}
+                             aria-pressed=${sel[a.id] == null}
                              onClick=${() => pick(a.id, null)}>
-                          <div className="sp-opt-label">${t.omit}</div>
-                          <div className="sp-opt-gloss">${t.omitGloss}</div>
-                        </div>
+                          <span className="sp-opt-label">${t.omit}</span>
+                          <span className="sp-opt-gloss">${t.omitGloss}</span>
+                        </button>
                       </div>
                       ${selVariant && selVariant.fields && html`
                         <div className="sp-fields">
@@ -799,6 +901,7 @@
                             `;
                           })}
                         </div>
+                        ${blockText(a).isEdited && html`<p className="sp-fieldhint">${t.fieldsOff}</p>`}
                       `}
                     </div>
                   `;
@@ -824,9 +927,11 @@
                         ${b.isEdited && html`<span className="sp-badge">${t.edited}</span>`}
                         ${b.isEdited && editing !== a.id &&
                           html`<button className="sp-mini" onClick=${() => resetEdit(a)}>${t.reset}</button>`}
-                        ${editing === a.id
-                          ? html`<button className="sp-mini" onClick=${() => commitEdit(a)}>${t.done}</button>`
-                          : html`<button className="sp-mini" onClick=${() => startEdit(a)}>${t.edit}</button>`}
+                        ${/* Verschiedene keys: Drücken auf "Fertig" speichert schon per Fokusverlust,
+                             und der Klick darf dann nicht denselben Knopf als "Bearbeiten" treffen. */
+                          editing === a.id
+                          ? html`<button key="done" className="sp-mini" onClick=${() => commitEdit(a)}>${t.done}</button>`
+                          : html`<button key="edit" className="sp-mini" onClick=${() => startEdit(a)}>${t.edit}</button>`}
                       </div>
                       ${editing === a.id
                         ? html`<textarea value=${draft} autoFocus
@@ -837,13 +942,19 @@
                   `;
                 })}
                 <div className="sp-actions">
-                  <button className="tool-btn" disabled=${!anySelected} onClick=${copy}>${copied ? t.copied : t.copy}</button>
+                  <button className="tool-btn" disabled=${!anySelected} onClick=${copy}>${copied === 'failed' ? t.copyFail : copied ? t.copied : t.copy}</button>
                   <button className="tool-btn" disabled=${!anySelected} onClick=${download}>${t.download}</button>
                 </div>
                 ${anySelected &&
-                  html`<p className="sp-stats">${md.length} ${t.statChars} · ${sectionCount} ${t.statSections} · ${tokenCount === null ? '…' : tokenCount} ${t.statTokens}</p>`}
+                  html`<p className="sp-stats">${md.length} ${t.statChars} · ${sectionCount} ${t.statSections}${tokenCount !== false && html` · ${tokenCount === null ? '…' : tokenCount} ${t.statTokens}`}</p>`}
                 ${crowded && html`<div className="sp-warnbox">${t.crowdWarn}</div>`}
                 <p className="sp-note">${t.editHint}</p>
+                ${hasOwnTexts && html`
+                  <div className="sp-saved">
+                    <span>${saveFailed ? t.saveFail : t.savedNote}</span>
+                    <button type="button" className="tool-danger tool-btn-sm" onClick=${resetAll}
+                      onBlur=${() => setAskReset(false)}>${askReset ? t.resetAllSure : t.resetAll}</button>
+                  </div>`}
                 <p className="sp-note" style=${{marginBottom: 0}}>${t.usageTitle}</p>
                 <div className="sp-usage">
                   ${t.usageItems.map(item => html`
