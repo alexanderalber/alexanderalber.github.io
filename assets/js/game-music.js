@@ -153,7 +153,8 @@ function create(opts) {
   let playing = null;        // the wish the chain plays
 
   function loadMeta() {
-    if (!metaP) metaP = fetch(base + 'tracks.json').then((r) => r.json()).then((j) => { meta = j.tracks; return meta; });
+    if (!metaP) metaP = fetch(base + 'tracks.json').then((r) => r.json()).then((j) => { meta = j.tracks; return meta; })
+      .catch((e) => { metaP = null; throw e; });   // the next gesture tries again
     return metaP;
   }
   function loadTrack(id) {
@@ -180,19 +181,21 @@ function create(opts) {
     return ctx;
   }
 
-  /* the first gesture unlocks the audio (no context before there is a wish) */
+  /* the first gesture unlocks the audio (no context before there is a wish).
+     The song is fetched a moment later: the gesture may be the very key that
+     switches the music off, and the game sees it after this module. */
   function unlock() {
     if (!enabled || (!ctx && !wish)) return;
     ensureCtx();
-    if (ctx.state === 'suspended' && !paused && !document.hidden) ctx.resume();
-    apply();
+    if (ctx.state === 'suspended' && !paused && !document.hidden) ctx.resume().then(apply);
+    setTimeout(apply, 0);
   }
   if (typeof window !== 'undefined') {
     ['pointerdown', 'keydown', 'touchend'].forEach((ev) => window.addEventListener(ev, unlock, { capture: true, passive: true }));
     document.addEventListener('visibilitychange', () => {
       if (!ctx) return;
       if (document.hidden) ctx.suspend();
-      else if (!paused && enabled) ctx.resume();
+      else if (!paused && enabled) ctx.resume().then(apply);   // a song that finished loading meanwhile
     });
   }
 
@@ -213,18 +216,34 @@ function create(opts) {
     return v;
   }
   function fadeOut(v, from, dur) {
-    const t = Math.max(from, ctx.currentTime);
+    const t = Math.max(from, ctx.currentTime), d = Math.max(XF, dur);
     if (v.start - XF >= t) {           // not yet audible: drop it
       try { v.src.stop(); } catch (x) { /* never started */ }
-      v.dead = true;
+      v.dead = true; v.out = [t, 0, 0];
       return;
     }
     /* the level the fade-in has reached at t (cancelAndHoldAtTime is missing in Firefox) */
-    const lvl = Math.min(1, Math.max(0, (t - v.fin[0]) / v.fin[1]));
+    let lvl = Math.min(1, Math.max(0, (t - v.fin[0]) / v.fin[1]));
+    if (v.out) {                       // a fade-out is set already: only ever move it forward
+      const [o0, od, ol] = v.out;
+      if (o0 + od <= t + d) return;
+      if (t > o0) lvl = ol * (1 - (t - o0) / od);
+    }
     v.g.gain.cancelScheduledValues(t);
-    ramp(v.g.gain, t, Math.max(XF, dur), lvl, 0);
-    try { v.src.stop(t + Math.max(XF, dur) + 0.05); } catch (x) { /* already stopped */ }
-    v.dead = true;
+    ramp(v.g.gain, t, d, lvl, 0);
+    try { v.src.stop(t + d + 0.05); } catch (x) { /* already stopped */ }
+    v.dead = true; v.out = [t, d, lvl];
+  }
+  /* Everything silent within dur seconds, also a pass that waits for its
+     change on a later downbeat. With the context halted nothing is heard, so
+     the passes end at once and leave no rest for when it runs again. */
+  function silence(dur) {
+    if (!ctx) return;
+    for (const v of voices) {
+      if (ctx.state === 'running') { fadeOut(v, ctx.currentTime, dur); continue; }
+      try { v.src.stop(); } catch (x) { /* already stopped */ }
+      v.dead = true; v.out = [ctx.currentTime, 0, 0];
+    }
   }
   /* An equal-power fade of a gain from progress x0 to x1 (0 silent, 1 full;
      the gain is sin(x pi/2)), so two crossfading passes keep their sum's
@@ -260,13 +279,15 @@ function create(opts) {
     const T = timeOf(h, h.end);
     if (T - now > AHEAD) return;
     h.next = true;
-    const w = playing;
+    /* a newer wish may still be loading its track: it stays the wish, and
+       this one plays on until then */
+    const w = playing, current = wish === w;
     if (w.opts.once && h.seg === w.seg) {
       const th = w.opts.then;
-      if (th == null) { fadeOut(h, T - XF, XF); playing = null; wish = null; return; }
+      if (th == null) { fadeOut(h, T - XF, XF); playing = null; if (current) wish = null; return; }
       const sec = th.section || th, tr = meta[w.track], seg = range(tr, sec);
       const nw = { track: w.track, section: sec, opts: { gain: w.opts.gain }, seg };
-      playing = nw; wish = nw;
+      playing = nw; if (current) wish = nw;
       startVoice(w.track, seg, entry(tr, seg, th.from), seg.b, T, XF);
     } else {
       startVoice(h.track, h.seg, h.seg.loop, h.seg.b, T, XF);
@@ -280,7 +301,7 @@ function create(opts) {
   function apply() {
     if (!enabled || !ctx || !wish) return;
     const w = wish;
-    if (!buffers[w.track]) { loadTrack(w.track).then(() => { if (wish === w) apply(); }); return; }
+    if (!buffers[w.track]) { loadTrack(w.track).then(() => { if (wish === w) apply(); }, () => { /* reported in loadTrack; the next gesture tries again */ }); return; }
     if (ctx.state !== 'running') return;
     bus.gain.setTargetAtTime(w.opts.gain == null ? 1 : w.opts.gain, ctx.currentTime, 0.3);
     if (playing === w) return;
@@ -329,8 +350,7 @@ function create(opts) {
     },
     stop(fade) {
       wish = null; playing = null;
-      if (!ctx) return;
-      for (const v of voices) if (!v.dead) fadeOut(v, ctx.currentTime, fade == null ? 0.5 : fade);
+      silence(fade == null ? 0.5 : fade);
     },
     pause() { paused = true; if (ctx) ctx.suspend(); },
     resume() { paused = false; if (ctx && enabled && !document.hidden) ctx.resume().then(apply); },
@@ -341,7 +361,7 @@ function create(opts) {
       if (key) { try { localStorage.setItem(key, on ? '1' : '0'); } catch (x) { /* private mode */ } }
       if (!on) {
         playing = null;
-        if (ctx) for (const v of voices) if (!v.dead) fadeOut(v, ctx.currentTime, 0.4);
+        silence(0.4);
       } else {
         ensureCtx();
         if (!paused) ctx.resume().then(apply);

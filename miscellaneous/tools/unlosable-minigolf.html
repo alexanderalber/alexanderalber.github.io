@@ -73,7 +73,7 @@
         <p style="color:var(--tool-label);max-width:70ch">Six minigolf holes. On five of them every shot from the tee ends in the hole, whatever the direction. The walls are ellipses, circles and parabolas, and their geometry does the aiming.</p>
         <ul style="color:var(--tool-label);max-width:70ch">
           <li>Drag on the course to shoot. The direction does not matter.</li>
-          <li>Fire 180 balls in all directions at once and watch them arrive together.</li>
+          <li>Fire 180 balls in all directions at once and watch them find the hole.</li>
           <li>Move the ball off the tee and see the guarantee break.</li>
           <li>The sixth hole is the opposite case: it cannot be reached from the tee.</li>
         </ul>
@@ -92,7 +92,7 @@
     const TAU = Math.PI * 2, EPS = 1e-7, DEG = Math.PI / 180;
     // World units. All course outlines are curves for the ball CENTRE; the
     // visible wall is that outline pushed out by the ball radius.
-    const BALL_R = 0.8, HOLE_R = 2.4, DECEL = 30, MAX_BOUNCES = 3000;
+    const BALL_R = 0.8, HOLE_R = 2.4, DECEL = 30, MAX_BOUNCES = 3000, NUDGE = 1e-4;
 
     // ---- conics ---------------------------------------------------------
     function ellFoci(F1, F2, a) {
@@ -296,6 +296,11 @@
           px = c.x + c.len; py = yc; dx = 1; dy = 0; E = c.boost; counting = false;
         } else {
           const d = dx * h.nx + dy * h.ny; dx -= 2 * d * h.nx; dy -= 2 * d * h.ny;
+          // A ball that meets a wall exactly head-on goes back the way it came.
+          // On ice nothing slows it, so between two such walls it would run
+          // forever (hole 5, straight right from the tee). A turn far too small
+          // to see breaks that up, and the pegs do the rest.
+          if (ice && d < -1 + 1e-12) { const t = dx; dx -= NUDGE * dy; dy += NUDGE * t; }
         }
         if (++bounces >= cap) { status = 'lost'; break; }
       }
@@ -522,7 +527,7 @@
     const HOLES = [
       { name: 'Ellipse', text: [
         'The wall is an ellipse. The ball starts at one focus of the ellipse. The hole is at the other.',
-        'A ball that hits the wall after leaving one focus bounces toward the other. All these paths have the same length. Fire the fan and all balls arrive at the same moment.'] },
+        'A ball that hits the wall after leaving one focus bounces toward the other. All these paths have the same length. Fire the fan and watch: 178 of the 180 balls arrive at the same moment. The other two roll straight into the hole without touching the wall, so they are there earlier.'] },
       { name: 'Shell', text: [
         'The wall is made of five ellipses of different sizes. All five have the same two focal points: the tee and the hole.',
         'The straight steps between them point exactly at the tee, so a ball from the tee never touches a step. Behind the tee the wall is a circle around the tee. It sends the ball back across the tee and on to the far wall.'] },
@@ -572,7 +577,7 @@
       const [music, setMusic] = useState(MUSIC.enabled);
       const toggleMusic = () => setMusic(MUSIC.toggle());
       const cvRef = useRef(null), wrapRef = useRef(null);
-      const st = useRef({ balls: [], fan: false, strokes: 0, drag: false, aim: null, raf: 0, last: 0 }).current;
+      const st = useRef({ balls: [], fan: false, strokes: 0, drag: false, pid: null, aim: null, raf: 0, last: 0 }).current;
       const L = COURSES[li];
       st.L = L; st.mode = mode;
 
@@ -738,24 +743,31 @@
         draw();
       }
       function onDown(ev) {
-        if (st.running) return;
-        ev.currentTarget.setPointerCapture(ev.pointerId); st.drag = true;
+        if (st.running || ev.button > 0) return;
+        // a second finger does not take over the aim of the first
+        if (st.drag && ev.isPrimary === false) return;
+        ev.currentTarget.setPointerCapture(ev.pointerId); st.drag = true; st.pid = ev.pointerId;
         const P = toWorld(ev);
         if (st.mode === 'move') { setMsg(''); place(P); } else { st.aim = P; draw(); }
       }
       function onMove(ev) {
-        if (!st.drag || st.running) return;
+        if (!st.drag || st.running || ev.pointerId !== st.pid) return;
         const P = toWorld(ev);
         if (st.mode === 'move') place(P); else { st.aim = P; draw(); }
       }
       function onUp(ev) {
-        if (!st.drag) return; st.drag = false;
+        if (!st.drag || ev.pointerId !== st.pid) return; st.drag = false;
         if (st.mode !== 'aim' || st.running || !st.aim) return;
         const d = [st.aim[0] - st.ball[0], st.aim[1] - st.ball[1]], l = Math.hypot(d[0], d[1]);
         st.aim = null;
         if (l <= 1) { draw(); return; }
         st.strokes++;
         launch([d], needOf(st.L) * (1 + 0.5 * power(l)), false);
+      }
+      // the system took the touch away (a call, a gesture): no shot, no stroke
+      function onCancel(ev) {
+        if (!st.drag || ev.pointerId !== st.pid) return;
+        st.drag = false; st.aim = null; draw();
       }
 
       useEffect(() => {
@@ -778,7 +790,7 @@
         if (window.ResizeObserver && wrapRef.current) { ro = new ResizeObserver(() => layout()); ro.observe(wrapRef.current); }
         window.addEventListener('resize', layout);
         const onKey = (e) => {
-          if (e.key !== 'm' && e.key !== 'M' || e.ctrlKey || e.metaKey || e.altKey) return;
+          if (e.key !== 'm' && e.key !== 'M' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
           if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement && document.activeElement.tagName)) return;
           toggleMusic();
         };
@@ -800,7 +812,7 @@
           </div>
 
           <div className="mg-stage" ref=${wrapRef}>
-            <canvas ref=${cvRef} onPointerDown=${onDown} onPointerMove=${onMove} onPointerUp=${onUp} onPointerCancel=${onUp}
+            <canvas ref=${cvRef} onPointerDown=${onDown} onPointerMove=${onMove} onPointerUp=${onUp} onPointerCancel=${onCancel}
               role="img" aria-label=${'Minigolf hole ' + (li + 1) + ', ' + HOLES[li].name}></canvas>
           </div>
 
