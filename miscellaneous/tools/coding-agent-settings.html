@@ -259,8 +259,11 @@
        "//E:\misc\x", where the drive letter is no longer at the start and
        every later check misses it. */
     function buildSpec(anchorId, path){
-      const raw = String(path).trim();
-      if(hasWinSpelling(raw)) return winToPosix(raw);
+      const typed = String(path).trim();
+      if(isWinRooted(typed)) return winToPosix(typed);
+      /* "Documents\secret" and "~\x" carry no root. Only the slashes change,
+         and the chosen anchor stays. */
+      const raw = typed.replace(/\\/g, "/");
       const p = raw.replace(/^\.\//, "").replace(/^\/+/, "").replace(/^~\//, "").replace(/^\*\*\//, "");
       const a = ANCHORS.find(x => x.id === anchorId);
       if(!a) return p;
@@ -270,13 +273,19 @@
     /* Which anchor an input already implies, so the builder can follow the
        paste instead of contradicting it. Null when the input implies nothing. */
     function impliedAnchor(path){
-      const raw = String(path).trim();
-      if(!raw) return null;
-      if(hasWinSpelling(raw)) return "abs";
+      const typed = String(path).trim();
+      if(!typed) return null;
+      if(isWinRooted(typed)) return "abs";
+      const raw = typed.replace(/\\/g, "/");
       if(raw.startsWith("//")) return "abs";
       if(raw.startsWith("~/")) return "home";
       if(raw.startsWith("**/")) return "any";
       return null;
+    }
+
+    /* A drive letter, a UNC share or a leading backslash: a path with a root. */
+    function isWinRooted(path){
+      return /^\/*[A-Za-z]:/.test(path) || /^\\/.test(path);
     }
 
     function hasWinSpelling(spec){
@@ -287,7 +296,8 @@
     function explainRule(rule, scope, bucket){
       const { tool, spec } = splitRule(rule);
       if(spec === null) return null;
-      if(PATH_TOOLS.indexOf(tool) < 0 && !(tool in DEAD_PATH_TOOLS)) return null;
+      /* A path on Write, Glob and the like is never checked, so it matches nothing. */
+      if(PATH_TOOLS.indexOf(tool) < 0) return null;
       if(spec === "*") return null;
       /* Real paths never contain a backslash once Claude Code has normalized
          them, so such a pattern resolves to nothing. Saying "matches
@@ -306,6 +316,15 @@
                                target = "<cwd>/**/" + spec;
       else                     target = "<cwd>/" + spec.replace(/^\.\//, "");
       return target;
+    }
+
+    /* Documented for deny rules: since v2.1.325 a pattern below the current directory also counts below
+       every additional directory. */
+    function reachesExtraDirs(rule, bucket, dirs){
+      const { tool, spec } = splitRule(rule);
+      if(bucket !== "deny" || spec === null || spec === "*" || PATH_TOOLS.indexOf(tool) < 0 || /\\/.test(spec)) return false;
+      const kind = anchorOf(spec);
+      return (kind === "cwd" || kind === "any") && (dirs || []).some(function(d){ return d.trim(); });
     }
 
     /* The mistakes that fail silently or only show up as a startup warning. */
@@ -391,6 +410,12 @@
       return i + 1 < order.length ? order[i + 1] : null;
     }
 
+    /* Adding a rule that is already listed moves it to the new bucket. */
+    function addRule(rules, rule, bucket){
+      if(!rules.some(function(r){ return r.rule === rule; })) return rules.concat([{ rule: rule, bucket: bucket }]);
+      return rules.map(function(r){ return r.rule === rule ? Object.assign({}, r, { bucket: bucket }) : r; });
+    }
+
     /* effortLevel accepts these four and nothing else. "max" exists as a
        session level, but the settings key rejects it, and a value the schema
        rejects makes Claude Code skip the whole file. */
@@ -406,9 +431,11 @@
       opusplan: ["claude-opus-5-5", "claude-sonnet-5-5"],
     };
     function effortModels(model){
-      const m = String(model || "").trim().replace(/\[1m\]$/, "");
+      const m = String(model || "").trim().replace(/\[1m\]$/, "").replace(/-\d{8}$/, "");
       if(Object.prototype.hasOwnProperty.call(MODEL_ALIAS, m)) return MODEL_ALIAS[m];
       if(EFFORT_PER_MODEL.indexOf(m) >= 0) return [m];
+      /* A model this page does not know yet needs an entry of its own. */
+      if(/^claude-[a-z0-9-]+$/.test(m)) return EFFORT_PER_MODEL.concat([m]);
       return EFFORT_PER_MODEL;
     }
 
@@ -424,11 +451,48 @@
            + "A session starts in this mode only when user settings (~/.claude/settings.json) set it.";
     }
 
+    /* The two "Forbid" switches win over the default mode. */
+    function modeLockLint(mode, locks){
+      const l = locks || {};
+      if(mode === "auto" && l.disableAutoMode)
+        return "\"Forbid auto mode\" wins over defaultMode \"auto\". Sessions start in default (Manual) instead.";
+      if(mode === "bypassPermissions" && l.disableBypass)
+        return "\"Forbid bypassPermissions\" wins over defaultMode \"bypassPermissions\". Sessions start in another mode instead.";
+      return null;
+    }
+
     /* A repository must not be able to silence prompts, so this key counts
        only in the user file. */
     function denyPromptLint(on, scope){
       if(!on || scope === "user") return null;
       return "Claude Code ignores denyInsteadOfPrompting in " + scope + " settings. Put it in your user settings.";
+    }
+
+    /* "1e3" is a valid entry in a number field and means 1000. null: empty,
+       NaN: not a whole number of at least min. */
+    function wholeNumber(text, min){
+      const t = String(text == null ? "" : text).trim();
+      if(!t) return null;
+      const n = Number(t);
+      return Number.isSafeInteger(n) && n >= min ? n : NaN;
+    }
+    function numberLint(text, min){
+      return Number.isNaN(wholeNumber(text, min))
+        ? "This field takes a whole number of at least " + min + ". The value is not written to the file." : null;
+    }
+
+    function lintEnv(rows){
+      const out = [], seen = [], twice = [];
+      let nameless = false;
+      (rows || []).forEach(function(row){
+        const k = row.k.trim();
+        if(!k){ if(row.v.trim()) nameless = true; return; }
+        if(seen.indexOf(k) < 0) seen.push(k);
+        else if(twice.indexOf(k) < 0) twice.push(k);
+      });
+      twice.forEach(function(k){ out.push(k + " is listed more than once. Only the last value goes into the file."); });
+      if(nameless) out.push("A value without a name is not written to the file.");
+      return out;
     }
 
     /* ── Assemble the settings object in a stable, readable key order ── */
@@ -454,8 +518,8 @@
       }
       if(s.autoMemory === "true" || s.autoMemory === "false") out.autoMemoryEnabled = s.autoMemory === "true";
 
-      const days = parseInt(s.cleanup, 10);
-      if(!isNaN(days) && days > 0) out.cleanupPeriodDays = days;
+      const days = wholeNumber(s.cleanup, 1);
+      if(days) out.cleanupPeriodDays = days;
 
       /* A toggle switches a feature off, but the key that does it is not
          always a disable* flag: enableArtifact and enableWorkflows take false.
@@ -502,20 +566,43 @@
        so one quoting function serves both files. */
     function q(s){ return JSON.stringify(String(s)); }
 
-    /* Split a typed command into arguments, honoring quotes. An unquoted
-       "view|list" becomes a list of alternatives at that position. */
-    function codexPattern(text){
-      const out = [];
-      const re = /"((?:\\.|[^"\\])*)"|'([^']*)'|(\S+)/g;
-      let m;
-      while((m = re.exec(String(text)))){
-        if(m[1] !== undefined) out.push(m[1].replace(/\\(.)/g, "$1"));
-        else if(m[2] !== undefined) out.push(m[2]);
-        else if(/^[^|]+(\|[^|]+)+$/.test(m[3])) out.push(m[3].split("|"));
-        else out.push(m[3]);
+    /* Split a typed command into arguments the way a shell does: quotes can
+       start in the middle of a word. In double quotes only \" and \\ are
+       escapes, so Windows paths survive, and so do the two backslashes that
+       open a UNC path. An unquoted "view|list" becomes a list of alternatives
+       at that position. */
+    function codexSplit(text){
+      const t = String(text), args = [];
+      let cur = null, quoted = false, open = false, i = 0;
+      const flush = function(){
+        if(cur !== null) args.push(!quoted && /^[^|]+(\|[^|]+)+$/.test(cur) ? cur.split("|") : cur);
+        cur = null; quoted = false;
+      };
+      const readQuoted = function(mark, from){
+        let j = from, val = "";
+        if(mark === '"' && /^\\\\[^\\"]/.test(t.slice(j))){ val = "\\\\"; j += 2; }
+        for(; j < t.length; j++){
+          if(t[j] === mark) return { val: val, end: j + 1 };
+          if(mark === '"' && t[j] === "\\" && (t[j + 1] === '"' || t[j + 1] === "\\")) j++;
+          val += t[j];
+        }
+        return null;
+      };
+      while(i < t.length){
+        const c = t[i];
+        if(/\s/.test(c)){ flush(); i++; continue; }
+        if(cur === null) cur = "";
+        if(c === '"' || c === "'"){
+          const part = readQuoted(c, i + 1);
+          if(part){ cur += part.val; quoted = true; i = part.end; continue; }
+          open = true;
+        }
+        cur += c; i++;
       }
-      return out;
+      flush();
+      return { args: args, open: open };
     }
+    function codexPattern(text){ return codexSplit(text).args; }
 
     const CODEX_DECISION = { allow: "allow", ask: "prompt", deny: "forbidden" };
 
@@ -542,7 +629,9 @@
                    fix: call[2].replace(/(:| )\*$/, "") });
         return out;
       }
-      const pat = codexPattern(raw);
+      const split = codexSplit(raw);
+      const pat = split.args;
+      if(split.open) out.push({ msg: "A quotation mark is not closed. The rule contains it as a literal character." });
       const words = [].concat.apply([], pat);
       if(words.some(function(w){ return /^(&&|\|\||;|\||>|>>|<)$/.test(w) || /;$/.test(w); })){
         out.push({ msg: "A rule describes one command. Codex splits a simple chain into single commands before it checks the rules. Write one rule for each." });
@@ -806,8 +895,8 @@
       if(s.model && s.model.trim()) out.model = s.model.trim();
       if(s.verbosity) out.verbosity = s.verbosity;
       if(s.notifications) out.notifications = true;
-      const h = String(s.historySize == null ? "" : s.historySize).trim();
-      if(/^(-1|\d+)$/.test(h)) out.historySize = parseInt(h, 10);
+      const h = wholeNumber(s.historySize, -1);
+      if(h !== null && !Number.isNaN(h)) out.historySize = h;
       const perm = {};
       ["allow", "ask", "deny"].forEach(function(b){
         const l = (s.rules || []).filter(function(r){ return r.bucket === b; })
@@ -839,6 +928,11 @@
       buildSettings: buildSettings,
       effortModels: effortModels,
       denyPromptLint: denyPromptLint,
+      modeLockLint: modeLockLint,
+      reachesExtraDirs: reachesExtraDirs,
+      addRule: addRule,
+      numberLint: numberLint,
+      lintEnv: lintEnv,
       codexPattern: codexPattern,
       buildCodexRules: buildCodexRules,
       buildCodexConfig: buildCodexConfig,
@@ -939,7 +1033,7 @@
       const [rules, setRules] = useState([]); // [{rule, bucket}]
       const add = (rule, bucket) => {
         rule = rule.trim(); if(!rule) return;
-        setRules(prev => prev.some(r => r.rule === rule) ? prev : [...prev, { rule, bucket }]);
+        setRules(prev => SCG.addRule(prev, rule, bucket));
       };
       const remove = rule => setRules(prev => prev.filter(r => r.rule !== rule));
       const setBucket = (rule, bucket) => setRules(prev => prev.map(r => r.rule === rule ? { ...r, bucket } : r));
@@ -977,7 +1071,9 @@
       `);
     }
 
-    /* describe(rule) may return { text, resolved, lints }. */
+    const EXTRA_DIRS = " and the same path in your extra working directories (v2.1.325 or later)";
+
+    /* describe(rule) may return { text, resolved, extra, lints }. */
     function RuleList({ store, labels, describe, children }){
       if(!store.rules.length) return null;
       return html`
@@ -998,7 +1094,7 @@
                     <button type="button" className="scg-x" title="Remove" aria-label="Remove"
                       onClick=${() => store.remove(r.rule)}>×</button>
                   </div>
-                  ${d.resolved && html`<div className="scg-resolve">matches <code>${d.resolved}</code></div>`}
+                  ${d.resolved && html`<div className="scg-resolve">matches <code>${d.resolved}</code>${d.extra && EXTRA_DIRS}</div>`}
                   <${Lints} items=${d.lints || []}/>
                 </li>
               `;
@@ -1054,6 +1150,7 @@
                 onClick=${() => setRows(prev => prev.filter((_, j) => j !== i))}>×</button>
             </div>
           `)}
+          <${Lints} items=${SCG.lintEnv(rows)}/>
           <button type="button" className="tool-btn tool-btn-sm"
             onClick=${() => setRows(prev => [...prev, { k: "", v: "" }])}>${ToolIcons.el("plus")}Add variable</button>
         <//>
@@ -1073,9 +1170,9 @@
     function Output({ files }){
       const [copied, setCopied] = useState("");
       function copy(f){
-        navigator.clipboard?.writeText(f.text).then(() => {
-          setCopied(f.name); setTimeout(() => setCopied(""), 1300);
-        });
+        const show = state => { setCopied(state); setTimeout(() => setCopied(""), 1300); };
+        if(!navigator.clipboard){ show("!" + f.name); return; }
+        navigator.clipboard.writeText(f.text).then(() => show(f.name), () => show("!" + f.name));
       }
       function download(f){
         const url = URL.createObjectURL(new Blob([f.text], { type: f.type }));
@@ -1094,7 +1191,7 @@
                 <pre>${f.text || "# nothing set yet"}</pre>
                 <div className="scg-actions">
                   <button type="button" className="tool-btn" onClick=${() => copy(f)}>
-                    ${ToolIcons.el(copied === f.name ? "check" : "copy")}${copied === f.name ? "Copied" : "Copy"}
+                    ${ToolIcons.el(copied === f.name ? "check" : "copy")}${copied === f.name ? "Copied" : copied === "!" + f.name ? "Copy failed" : "Copy"}
                   </button>
                   <button type="button" className="tool-btn" onClick=${() => download(f)}>${ToolIcons.el("download")}Download</button>
                 </div>
@@ -1253,7 +1350,8 @@
         cleanup, features, envRows, store.rules, additionalDirs, defaultMode, locks, box,
       ]);
 
-      const modeLint = SCG.modeScopeLint(defaultMode, scope);
+      const modeLints = [SCG.modeScopeLint(defaultMode, scope), SCG.modeLockLint(defaultMode, locks)].filter(Boolean);
+      const cleanupLint = SCG.numberLint(cleanup, 1);
       const denyLint = SCG.denyPromptLint(locks.denyPrompts, scope);
       const effortHint = scope === "user"
         ? "In the user file, current models read the level only from modelSettings. The generator writes one entry per model. Needs v2.1.251 or later."
@@ -1304,13 +1402,13 @@
               </div>
 
               <${RuleList} store=${store} labels=${BUCKET_LABEL}
-                describe=${r => ({ resolved: SCG.explainRule(r.rule, scope, r.bucket), lints: SCG.lintRule(r.rule) })}>
+                describe=${r => ({ resolved: SCG.explainRule(r.rule, scope, r.bucket), extra: SCG.reachesExtraDirs(r.rule, r.bucket, additionalDirs), lints: SCG.lintRule(r.rule) })}>
                 These rules go into the file. Each path rule shows the path it matches in the <strong>${scope}</strong> scope.
               <//>
 
               <div className="ctl-sec">
                 <${SelectRow} id="scg-mode" label="Default permission mode" value=${defaultMode} onChange=${setMode} options=${MODES}/>
-                <${Lints} items=${modeLint ? [modeLint] : []}/>
+                <${Lints} items=${modeLints}/>
                 <div style=${{marginTop:14}}>
                   <${Check} id="scg-noauto" label="Forbid auto mode" code="disableAutoMode"
                     checked=${!!locks.disableAutoMode} onChange=${lock("disableAutoMode")}/>
@@ -1363,7 +1461,7 @@
                   <div className="scg-preview">
                     <div className="scg-ruletext">${pathRule}</div>
                     ${pathTarget && html`
-                      <div className="scg-resolve">in <strong>${scope}</strong> settings, matches <code>${pathTarget}</code></div>
+                      <div className="scg-resolve">in <strong>${scope}</strong> settings, matches <code>${pathTarget}</code>${SCG.reachesExtraDirs(pathRule, pathBucket, additionalDirs) && EXTRA_DIRS}</div>
                     `}
                     <${Lints} items=${SCG.lintRule(pathRule)}/>
                   </div>
@@ -1472,6 +1570,7 @@
                   <input className="tool-input" id="scg-cleanup" type="number" min="1" placeholder="30"
                     value=${cleanup} onChange=${e => setCleanup(e.target.value)}/>
                 </div>
+                <${Lints} items=${cleanupLint ? [cleanupLint] : []}/>
                 <${Check} id="scg-schema" label="Include the $schema line (editor autocomplete only)"
                   hint="The public schema is behind the documentation. Your editor may mark newer keys as unknown."
                   checked=${schema} onChange=${setSchema}/>
@@ -1962,6 +2061,7 @@
       const state = { shell, agentMode, toolPermission, artifactReview, model, verbosity, historySize, schema, rules: store.rules, ...flags };
       const boxed = SCG.agSandboxOn(state);
       const lints = SCG.lintAgSettings(state);
+      const historyLint = SCG.numberLint(historySize, -1);
       /* A full rule pasted into the target field is taken as it stands. */
       const draft = /^[A-Za-z_]+\s*\(.*\)$/.test(target.trim()) ? target.trim() : action + "(" + target.trim() + ")";
       const add = () => { if(!target.trim()) return; store.add(draft, bucket); setTarget(""); };
@@ -2000,6 +2100,8 @@
                   <p className="scg-hint" style=${{margin:"8px 0 0"}}>
                     In PowerShell and Command Prompt a rule must match the whole command line. There <code>command(git)</code> covers
                     only a bare <code>git</code>. The generator writes a regex that also covers everything after it.
+                    In a chained command only the start counts: allowing <code>git status</code> also allows <code>git status & del x</code>, and
+                    denying <code>rm -rf</code> does not stop <code>cd x; rm -rf y</code>.
                   </p>
                 `}
               </div>
@@ -2077,6 +2179,7 @@
                   <input className="tool-input" id="sca-hist" type="number" min="-1" placeholder="2000"
                     value=${historySize} onChange=${e => setHistorySize(e.target.value)}/>
                 </div>
+                <${Lints} items=${historyLint ? [historyLint] : []}/>
                 <p className="scg-hint" style=${{margin:"-4px 0 12px"}}>0 clears the history on exit, -1 keeps everything.</p>
                 <${Check} id="sca-notif" label="Notify when the agent needs you or is done" code="notifications"
                   checked=${!!flags.notifications} onChange=${flag("notifications")}/>
