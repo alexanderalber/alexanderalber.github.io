@@ -345,15 +345,34 @@
       return { score: score, contributions: contributions };
     }
 
-    // Sorted list of {title, score, contributions}; ties broken by id so the
-    // ranking is fully deterministic.
+    // The lot that orders titles with equal scores: an FNV-1a hash of the
+    // answers and the title's id. The same answers always draw the same order,
+    // other answers draw another one. Sorting ties by id instead kept the end
+    // of the alphabet out of the top five for good (the Tsar never appeared).
+    function fnv(h, s) {
+      for (var i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
+      return h;
+    }
+    function drawLot(seed, id) {
+      var h = fnv(seed, id);
+      h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 13;
+      return h >>> 0;
+    }
+
+    // Sorted list of {title, score, contributions, rank, tied}. Equal scores
+    // share a rank, and the next rank skips accordingly (1, 1, 3).
     function rankTitles(answers, titles) {
+      var seed = fnv(0x811c9dc5, QUESTIONS.map(function (q) { return answers[q.id] || ''; }).join('|') + '#');
       var rows = titles.map(function (t) {
         var s = scoreTitle(answers, t);
-        return { title: t, score: s.score, contributions: s.contributions };
+        return { title: t, score: s.score, contributions: s.contributions, lot: drawLot(seed, t.id) };
       });
       rows.sort(function (a, b) {
-        return b.score - a.score || (a.title.id < b.title.id ? -1 : 1);
+        return b.score - a.score || a.lot - b.lot || (a.title.id < b.title.id ? -1 : 1);
+      });
+      rows.forEach(function (r, i) {
+        r.rank = i > 0 && rows[i - 1].score === r.score ? rows[i - 1].rank : i + 1;
+        r.tied = r.rank !== i + 1 || (i + 1 < rows.length && rows[i + 1].score === r.score);
       });
       return rows;
     }
@@ -365,6 +384,16 @@
       return rankTitles(answers, titles)
         .filter(function (r) { return r.score > 0; })
         .slice(0, n);
+    }
+
+    // Titles that scored as much as the last one recommended and were left out
+    // only because the list ends at n.
+    function omittedTies(answers, titles, n) {
+      var rows = rankTitles(answers, titles);
+      var last = rows[n - 1];
+      if (!last || last.score <= 0) return [];
+      return rows.slice(n).filter(function (r) { return r.score === last.score; })
+        .map(function (r) { return r.title; });
     }
 
     // filters:{axis: [selected values]}; empty/missing array = no filter on
@@ -443,6 +472,7 @@
       scoreTitle: scoreTitle,
       rankTitles: rankTitles,
       recommendTitles: recommendTitles,
+      omittedTies: omittedTies,
       filterTitles: filterTitles,
       validateDataset: validateDataset
     };
@@ -515,10 +545,13 @@
       if (stats.mean_tenure_years != null) bits.push(`mean tenure ${stats.mean_tenure_years} years`);
       if (stats.violent_end_share != null) bits.push(`${fmtPct(stats.violent_end_share)} ended violently`);
       return html`
-        <div className="tf-meta" style=${{ marginTop: 10 }} title=${stats.method}>
+        <div className="tf-meta" style=${{ marginTop: 10 }}>
           <span className="tf-microlabel">Occupational statistics </span>
           ${bits.join(' · ')}
-          <span style=${{ color: 'var(--tool-note)' }}> (hover for method)</span>
+          <details className="fold fold-sm" style=${{ marginTop: 6 }}>
+            <summary>How this was counted</summary>
+            <div className="fold-body"><p>${stats.method}</p></div>
+          </details>
         </div>
       `;
     }
@@ -544,7 +577,7 @@
 
     // With onToggle the card behaves as an accordion item: the header stays
     // clickable, the body renders only when not collapsed.
-    function TitleCard({ t, rank, score, contributions, collapsed, onToggle }) {
+    function TitleCard({ t, rank, tied, score, contributions, collapsed, onToggle }) {
       return html`
         <article className="tf-card" style=${{ margin: 0 }}>
           <div onClick=${onToggle}
@@ -568,7 +601,7 @@
             </div>
             ${rank != null && html`
               <span className="tf-meta" style=${{ whiteSpace: 'nowrap' }}>
-                #${rank} · fit ${score} pts
+                #${rank}${tied ? ' (shared)' : ''} · fit ${score} pts
               </span>
             `}
           </div>
@@ -619,17 +652,16 @@
     }
 
     // ── Consultation view ────────────────────────────────────────────────────
-    function Consultation({ titles }) {
-      const [answers, setAnswers] = useState({});
-      // Accordion state: null = follow the ranking (top pick open),
-      // '' = everything closed by hand, otherwise the open title's id.
-      const [openId, setOpenId] = useState(null);
+    // Answers, filters and sorting live in App: only one view is mounted at a
+    // time, and state kept here would be lost on every change of tab.
+    function Consultation({ titles, answers, setAnswers, openId, setOpenId }) {
       const answered = Object.keys(answers).length;
 
       const ranking = useMemo(() => {
         if (!answered) return [];
         return C.recommendTitles(answers, titles, TOP_N);
       }, [answers, titles]);
+      const omitted = useMemo(() => (answered ? C.omittedTies(answers, titles, TOP_N) : []), [answers, titles]);
 
       const effectiveOpen = openId === '' ? null
         : (openId && ranking.some(r => r.title.id === openId)) ? openId
@@ -683,13 +715,20 @@
           `}
           ${answered > 0 && html`
             <div className="tf-grid">
-              ${ranking.map((r, i) => html`
-                <${TitleCard} key=${r.title.id} t=${r.title} rank=${i + 1}
+              ${ranking.map(r => html`
+                <${TitleCard} key=${r.title.id} t=${r.title} rank=${r.rank} tied=${r.tied}
                   score=${r.score} contributions=${r.contributions}
                   collapsed=${r.title.id !== effectiveOpen}
                   onToggle=${() => setOpenId(r.title.id === effectiveOpen ? '' : r.title.id)} />
               `)}
             </div>
+          `}
+          ${omitted.length > 0 && html`
+            <p className="tf-note" style=${{ fontSize: 13, marginTop: 12, maxWidth: '70ch' }}>
+              ${omitted.length === 1 ? 'One more title has' : `${omitted.length} more titles have`} the same score as the last one
+              listed${omitted.length <= 10 ? `: ${omitted.map(x => x.title).join(', ')}` : ''}. The order among equals was drawn by lot.
+              The same answers always draw the same lot.
+            </p>
           `}
           ${answered === 0 && html`
             <p className="tf-note" style=${{ fontSize: 13 }}>
@@ -703,10 +742,7 @@
     // ── Catalogue view ───────────────────────────────────────────────────────
     const FILTER_AXES = ['region_group', 'legitimacy', 'divine', 'facade', 'scope', 'vibe', 'domain', 'still_in_use'];
 
-    function Catalogue({ titles }) {
-      const [filters, setFilters] = useState({});
-      const [sortBy, setSortBy] = useState('era');
-
+    function Catalogue({ titles, filters, setFilters, sortBy, setSortBy }) {
       const toggle = (axis, value) => {
         setFilters(prev => {
           const cur = prev[axis] || [];
@@ -769,6 +805,12 @@
       const [titles, setTitles] = useState(null);
       const [error, setError] = useState(false);
       const [view, setView] = useState('consult');
+      const [answers, setAnswers] = useState({});
+      // Accordion state: null = follow the ranking (top pick open),
+      // '' = everything closed by hand, otherwise the open title's id.
+      const [openId, setOpenId] = useState(null);
+      const [filters, setFilters] = useState({});
+      const [sortBy, setSortBy] = useState('era');
 
       useEffect(() => {
         fetch(DATA_URL)
@@ -807,13 +849,17 @@
               className=${view === 'catalogue' ? 'active' : ''}
               onClick=${() => setView('catalogue')}>The full catalog</button>
           </div>
-          ${view === 'consult' ? html`<${Consultation} titles=${titles} />` : html`<${Catalogue} titles=${titles} />`}
+          ${view === 'consult'
+            ? html`<${Consultation} titles=${titles} answers=${answers} setAnswers=${setAnswers}
+                openId=${openId} setOpenId=${setOpenId} />`
+            : html`<${Catalogue} titles=${titles} filters=${filters} setFilters=${setFilters}
+                sortBy=${sortBy} setSortBy=${setSortBy} />`}
           <div style=${{ marginTop: 40, borderTop: '1px solid var(--tool-hairline)', paddingTop: 14 }}>
             <div style=${{ fontSize: 11, color: 'var(--tool-note)', lineHeight: 1.6, maxWidth: '90ch' }}>
               Historical content compiled from standard references (Britannica, Encyclopaedia
               Iranica, Dumbarton Oaks, and the works cited on each card); era years are
               approximate. Statistics appear only where a conventional numbered list of
-              holders exists; the method is disclosed on hover. The fit score is a plain
+              holders exists; the method is disclosed below the figures. The fit score is a plain
               additive heuristic, fully disclosed per recommendation, and not a probability
               of anything.
             </div>
