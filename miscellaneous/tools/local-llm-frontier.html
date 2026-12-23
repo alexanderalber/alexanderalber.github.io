@@ -65,7 +65,10 @@
       border-radius: 50%; margin-right: 6px; background: var(--dot); vertical-align: -1px; }
     .lf-legend span.lf-legendnote::before { content: none; }
     .lf-table { font-size: 13.5px; }
-    .lf-table th { cursor: pointer; user-select: none; white-space: nowrap; }
+    .lf-table th { white-space: nowrap; }
+    .lf-table th button.lf-sort { background: none; border: 0; padding: 0; margin: 0; width: auto; box-shadow: none;
+      color: inherit; font: inherit; cursor: pointer; white-space: nowrap; }
+    .lf-table th button.lf-sort:hover { color: var(--tool-emph); }
     .lf-table th, .lf-table td { padding: 6px 10px; }
     .lf-table td.num, .lf-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
     .lf-dim td { color: var(--tool-note); }
@@ -198,8 +201,14 @@
       return { lo: bwGBps * 1e9 * EFF_LO / bytesPerTok, hi: bwGBps * 1e9 * EFF_HI / bytesPerTok };
     }
 
+    // model.quant_bpw replaces the typical bits per weight where the size of the
+    // published file is known (gpt-oss: MXFP4 experts, but larger other tensors).
     function modelQuants(model, meta) {
-      if (model.quants) return meta.quants.filter(function (q) { return model.quants.indexOf(q.id) >= 0; });
+      if (model.quants) return meta.quants.filter(function (q) { return model.quants.indexOf(q.id) >= 0; })
+        .map(function (q) {
+          var own = model.quant_bpw && model.quant_bpw[q.id];
+          return own ? Object.assign({}, q, { bpw: own }) : q;
+        });
       return meta.quants.filter(function (q) { return q.id !== 'mxfp4'; });
     }
 
@@ -230,6 +239,9 @@
     // Per model: the highest-quality quant that fits the budget at the given
     // context; if none fits, fall back to the smallest config (marked !fits).
     // The fp16 rung is a drawing reference only and never recommended.
+    // A model whose own context limit is below the chosen context never fits,
+    // however small it is. ctxLimit then carries that limit in tokens, and
+    // cfg.need is the memory at the limit (kvGiB caps there).
     function evaluate(data, opts) {
       return data.models.map(function (m) {
         var ladder = quantLadder(m, data.meta, opts);
@@ -240,11 +252,18 @@
           if (cfg.fits && (!best || cfg.score.mid > best.score.mid)) best = cfg;
         });
         var chosen = best || min;
+        var max = m.arch && m.arch.max_context;
+        var ctxLimit = max && max < opts.context ? max : null;
         return {
-          model: m, fits: !!best, cfg: chosen, minNeed: min.need.total, ladder: ladder,
+          model: m, fits: !!best && !ctxLimit, fitsMemory: !!best, ctxLimit: ctxLimit, cfg: chosen, minNeed: min.need.total, ladder: ladder,
           speed: speedRange(m.active_params_b, chosen.quant.bpw, opts.bwGBps)
         };
       });
+    }
+
+    // "only up to 40k" for a model that cannot hold the chosen context, else null.
+    function ctxNote(row) {
+      return row.ctxLimit ? 'only up to ' + Math.floor(row.ctxLimit / 1024) + 'k' : null;
     }
 
     // Reference rung of a ladder, or null when the model has none (MXFP4).
@@ -388,11 +407,31 @@
         if (o.score_estimated) c.score_estimated = true; else delete c.score_estimated;
         models.push(c);
       });
+      // Anchor ids are only stable within one file (claude-3-opus against
+      // claude-opus-3), so the label decides.
       base.anchors.forEach(function (a) {
-        if (!scored.anchors.some(function (b) { return b.id === a.id; })) missing.push(a.label);
+        if (!scored.anchors.some(function (b) { return b.label === a.label; })) missing.push(a.label);
       });
       var meta = Object.assign({}, base.meta, { scale: scored.meta.scale, scored_snapshot: scored.meta.snapshot });
       return { meta: meta, anchors: scored.anchors, models: models, missing: missing };
+    }
+
+    // Which index the loaded data is on. While the score file of the other index
+    // is still loading, or failed to load, that is not the one the user picked,
+    // and every text next to the numbers has to follow the data.
+    function shownIndex(data) { return data.meta.scored_snapshot ? 'v4' : 'v5'; }
+
+    // Month of the newest entry: a snapshot can get models added by hand later.
+    function dataMonth(meta) { return (meta.updated || meta.snapshot).slice(0, 7); }
+
+    // Table order: dir 1 ascending, -1 descending.
+    function compareBy(a, b, dir) { return (a < b ? -1 : a > b ? 1 : 0) * dir; }
+
+    // VRAM axis ticks between xmin and xmax: doubling, with 96 and 192 in between.
+    function vramTicks(xmin, xmax) {
+      var t = [2, 4, 8, 16, 32, 64, 96, 128, 192, 256];
+      for (var v = 512; v <= xmax; v *= 2) t.push(v);
+      return t.filter(function (x) { return x >= xmin && x <= xmax; });
     }
 
     // Prefilled links: ?gpu=5090, ?vram=20&bw=500 (a custom GPU), ?ctx=32k
@@ -438,6 +477,7 @@
 
     return {
       parseQuery: parseQuery, queryPairs: queryPairs, rescore: rescore,
+      ctxNote: ctxNote, shownIndex: shownIndex, dataMonth: dataMonth, compareBy: compareBy, vramTicks: vramTicks,
       GIB: GIB, OVERHEAD_GIB: OVERHEAD_GIB, FIT_MARGIN: FIT_MARGIN,
       EFF_LO: EFF_LO, EFF_HI: EFF_HI,
       weightsGiB: weightsGiB, kvGiB: kvGiB, vramNeeded: vramNeeded,
@@ -475,7 +515,7 @@
   // `zoom` is the zoom switch's initial state when the page opens on that index.
   const INDEXES = [
     { id: 'v4', label: 'AA v4.3.2', scores: '/assets/files/llm-landscape-2026-10.json', zoom: false },
-    { id: 'v5', label: 'AA v5.0.2', scores: null, zoom: true }
+    { id: 'v5', label: 'AA v5.0', scores: null, zoom: true }
   ];
 
   // `reserve` is memory the box needs for something other than the model. It is
@@ -635,7 +675,7 @@
     if (best) ladders.push({ r: best, col: COL.pick });
     if (hover && (!best || hover.p.r.model.id !== best.model.id)) ladders.push({ r: hover.p.r, col: COL.label });
 
-    const xticks = [2, 4, 8, 16, 32, 64, 96, 128, 192, 256].filter(v => v >= xmin && v <= xmax);
+    const xticks = C.vramTicks(xmin, xmax);
     const yticks = yTicks(ymax);
 
     function onMove(e) {
@@ -733,7 +773,8 @@
         ${hover && html`
           <div className="lf-tip" style=${{ left: hover.left, top: hover.top }}>
             <strong style=${{ color: 'var(--tool-emph)' }}>${hover.p.r.model.label}</strong><br />
-            ${hover.p.r.fits
+            ${C.ctxNote(hover.p.r) && html`<${React.Fragment}>${C.ctxNote(hover.p.r)} context, numbers below are at that limit<br /><//>`}
+            ${hover.p.r.fitsMemory
               ? html`<${React.Fragment}>best quant that fits: ${hover.p.r.cfg.quant.label}<br /><//>`
               : html`<${React.Fragment}>does not fit (${hover.p.r.cfg.quant.label} needs ${fmt1(hover.p.r.minNeed)} GB)<br /><//>`}
             VRAM: ${fmt1(hover.p.r.cfg.need.total)} GB (${fmt1(hover.p.r.cfg.need.weights)} weights + ${fmt1(hover.p.r.cfg.need.kv)} KV)<br />
@@ -774,7 +815,7 @@
   // back to true (and the fitTrend/trendPredict/trendCrossing machinery revives).
   const SHOW_TREND_FIT = false;
 
-  function TrendChart({ rows, anchors: allAnchors, snapshot, axis, zoom, onZoom }) {
+  function TrendChart({ rows, anchors: allAnchors, dataMonth, axis, zoom, onZoom }) {
     const { ymax, above } = axis;
     const anchors = allAnchors.filter(a => a.score.mid <= ymax);
     const [hover, setHover] = useState(null);
@@ -782,7 +823,7 @@
     const events = C.trendEvents(rows);
     const ceil = C.trendCeiling(allAnchors);
     const fit = C.fitTrend(events, ceil);
-    const nowT = C.ymToNum(snapshot);
+    const nowT = C.ymToNum(dataMonth);
 
     if (!events.length) return html`
       <p style=${{ color: COL.label, fontSize: 14 }}>No model in the dataset fits this budget at the chosen context. There is no history to show.</p>
@@ -876,11 +917,11 @@
     `;
   }
 
-  function TrendSection({ rows, anchors, snapshot, axis, zoom, onZoom }) {
+  function TrendSection({ rows, anchors, dataMonth, axis, zoom, onZoom }) {
     const events = C.trendEvents(rows);
     const ceil = C.trendCeiling(anchors);
     const fit = C.fitTrend(events, ceil);
-    const nowT = C.ymToNum(snapshot);
+    const nowT = C.ymToNum(dataMonth);
     const cur = events.length ? events[events.length - 1].score : null;
     const top = anchors.slice().sort((a, b) => b.score.mid - a.score.mid)[0];
 
@@ -916,7 +957,7 @@
             : html`<${React.Fragment}> The chart shows history only, with no forecast. Extend the trend by eye if you want one.<//>`}
         </p>
         ${SHOW_TREND_FIT && sentence && html`<div className="lf-card" style=${{ marginBottom: 14 }}><p style=${{ margin: 0, color: COL.text }}>${sentence}</p></div>`}
-        <${TrendChart} rows=${rows} anchors=${anchors} snapshot=${snapshot} axis=${axis} zoom=${zoom} onZoom=${onZoom} />
+        <${TrendChart} rows=${rows} anchors=${anchors} dataMonth=${dataMonth} axis=${axis} zoom=${zoom} onZoom=${onZoom} />
         <p style=${{ fontSize: 11, color: COL.foot, marginTop: 6, lineHeight: 1.6 }}>
           ${events.length} frontier steps within one benchmark snapshot.
           ${SHOW_TREND_FIT
@@ -972,18 +1013,22 @@
     const val = r => sort.key === 'score' ? r.cfg.score.mid
       : sort.key === 'vram' ? r.cfg.need.total
       : sort.key === 'speed' ? (r.speed ? r.speed.lo : -1)
+      : sort.key === 'label' ? r.model.label.toLowerCase()
       : r.model.released;
-    const sorted = rows.slice().sort((a, b) => (val(a) < val(b) ? 1 : val(a) > val(b) ? -1 : 0) * sort.dir);
+    const sorted = rows.slice().sort((a, b) => C.compareBy(val(a), val(b), sort.dir));
+    // A real button in the head, so the keyboard can sort too. Names start
+    // with A, everything else with the highest value.
     const th = (key, label, num) => html`
-      <th className=${num ? 'num' : ''} onClick=${() => setSort(s => ({ key, dir: s.key === key ? -s.dir : -1 }))}
-        title="Click to sort">${label}${sort.key === key ? (sort.dir === -1 ? ' ▾' : ' ▴') : ''}</th>
+      <th className=${num ? 'num' : ''} aria-sort=${sort.key !== key ? 'none' : sort.dir === -1 ? 'descending' : 'ascending'}>
+        <button className="lf-sort" onClick=${() => setSort(s => ({ key, dir: s.key === key ? -s.dir : key === 'label' ? 1 : -1 }))}
+          >${label}${sort.key === key ? (sort.dir === -1 ? ' ▾' : ' ▴') : ''}</button></th>
     `;
     return html`
       <figure style=${{ overflowX: 'auto' }}>
         <table className="lf-table">
           <thead>
             <tr>
-              <th onClick=${() => setSort(s => ({ key: 'score', dir: -1 }))}>Model</th>
+              ${th('label', 'Model', false)}
               <th>Params</th>
               <th>Best quant</th>
               ${th('vram', 'VRAM (GB)', true)}
@@ -997,7 +1042,7 @@
               <tr key=${r.model.id} className=${r.fits ? '' : 'lf-dim'}>
                 <td>${r.model.label}</td>
                 <td>${r.model.moe ? r.model.params_b + 'B (A' + r.model.active_params_b + 'B)' : r.model.params_b + 'B'}</td>
-                <td>${r.fits ? r.cfg.quant.label : 'needs ≥ ' + fmt1(r.minNeed) + ' GB'}</td>
+                <td>${r.fits ? r.cfg.quant.label : [C.ctxNote(r), r.fitsMemory ? null : 'needs ≥ ' + fmt1(r.minNeed) + ' GB'].filter(Boolean).join(', ')}</td>
                 <td className="num">${fmt1(r.cfg.need.total)}</td>
                 <td className="num">${fmt0(r.cfg.score.mid)} (${band(r.cfg.score)})${r.model.score_estimated ? ' *' : ''}</td>
                 <td className="num">${r.speed ? fmt0(r.speed.lo) + '–' + fmt0(r.speed.hi) : 'n/a'}</td>
@@ -1007,7 +1052,7 @@
           </tbody>
         </table>
         <figcaption style=${{ fontSize: 11, color: COL.foot }}>
-          Grayed rows do not fit the ${fmt0(budget)} GB budget at the chosen context. * = index score estimated, not directly reported. Click column headers to sort.
+          Grayed rows do not fit the ${fmt0(budget)} GB budget, or the model cannot handle the chosen context ("only up to 40k"). Their numbers are then at the model's own limit. * = index score estimated, not directly reported. Click column headers to sort.
         </figcaption>
       </figure>
     `;
@@ -1056,15 +1101,23 @@
       getJson(DATA_FILES[0].file).then(setBase).catch(e => setErr(String(e)));
     }, []);
     useEffect(() => {
+      // An error of the score file belongs to the index it was loaded for.
+      if (base) setErr(null);
       const f = ixDef.scores;
       if (!f || scoreFiles[f]) return;
-      getJson(f).then(d => setScoreFiles(prev => ({ ...prev, [f]: d }))).catch(e => setErr(String(e)));
+      let current = true;
+      getJson(f).then(d => setScoreFiles(prev => ({ ...prev, [f]: d }))).catch(e => { if (current) setErr(String(e)); });
+      return () => { current = false; };
     }, [index]);
     useEffect(() => {
       if (!base) return;
       if (!ixDef.scores) setData(base);
       else if (scoreFiles[ixDef.scores]) setData(C.rescore(base, scoreFiles[ixDef.scores]));
     }, [base, scoreFiles, index]);
+
+    // The index the numbers on screen are on, see LLMCore.shownIndex.
+    const shown = data ? C.shownIndex(data) : index;
+    const shownLabel = INDEXES.find(x => x.id === shown).label;
 
     const preset = GPUS.find(g => g.id === gpu);
     const budget = preset.vram != null ? preset.vram - (preset.reserve || 0) : (parseFloat(customVram) || 0);
@@ -1110,7 +1163,9 @@
           model's score on a shared intelligence index and the closed frontier model with about the same score.
         </p>
 
-        ${err && html`<div className="lf-note">Could not load the model dataset (${err}). Reload the page to retry.</div>`}
+        ${err && html`<div className="lf-note" style=${{ marginBottom: 14 }}>${data
+          ? 'Could not load the scores on ' + ixDef.label + ' (' + err + '). The page still shows ' + shownLabel + '.'
+          : 'Could not load the model dataset (' + err + '). Reload the page to retry.'}</div>`}
         ${!data && !err && html`<p style=${{ color: COL.foot }}>Loading model data…</p>`}
 
         ${data && html`<${React.Fragment}>
@@ -1148,7 +1203,8 @@
               <${Seg} options=${INDEXES.map(x => ({ value: x.id, label: x.label }))} value=${index} onChange=${setIndex} />
             <//>
             <p style=${{ margin: '2px 0 8px', fontSize: 12, color: COL.foot, maxWidth: '70ch' }}>
-              ${index === 'v4'
+              ${shown !== index && !err ? 'Loading the scores on ' + ixDef.label + '. Until then the page shows ' + shownLabel + '. ' : ''}
+              ${shown === 'v4'
                 ? html`<${React.Fragment}>The previous Artificial Analysis index, with the scores of the October 2026 snapshot. Same models, same memory math.
                     ${data.missing && data.missing.length > 0 ? ' Not scored on it, so left out: ' + data.missing.join(', ') + '.' : ''}<//>`
                 : html`<${React.Fragment}>The current Artificial Analysis index (since 27 October 2026). It is harder, so the local models crowd into the bottom of the scale.
@@ -1165,12 +1221,12 @@
           <div className="lf-legend" aria-hidden="true">
             <span style=${{ '--dot': COL.fit }}>fits your GPU</span>
             <span style=${{ '--dot': COL.pick }}>best pick</span>
-            <span style=${{ '--dot': COL.miss }}>too big</span>
+            <span style=${{ '--dot': COL.miss }}>too big or context too short</span>
             <span className="lf-legendnote" style=${{ color: COL.foot }}>solid line: the fitting models that score best for their memory use (the frontier) · dashed horizontal lines: closed reference models · gray dashed vertical: your VRAM budget · vertical bars: uncertainty band · hollow circles on a dotted line: the same model at other quantizations, up to unquantized fp16 (shown for the best pick and the model under the mouse)</span>
           </div>
           <${Chart} rows=${rows} anchors=${data.anchors} budget=${budget} best=${best} axis=${axis} zoom=${zoom} onZoom=${setZoom} />
 
-          <${TrendSection} rows=${rows} anchors=${data.anchors} snapshot=${data.meta.snapshot} axis=${axis} zoom=${zoom} onZoom=${setZoom} />
+          <${TrendSection} rows=${rows} anchors=${data.anchors} dataMonth=${C.dataMonth(data.meta)} axis=${axis} zoom=${zoom} onZoom=${setZoom} />
 
           <!-- Collapsed by default: the charts carry the answer, the table is for
                looking a model up. Native details, so it opens with no state. -->
@@ -1186,11 +1242,14 @@
             <summary>Assumptions</summary>
           <ul>
             <li><b>Weights:</b> parameters × bits per weight / 8. Bits per weight are typical effective GGUF sizes
-              (${data.meta.quants.map(q => q.label.replace(/ \(.*/, '') + ' ' + q.bpw).join(', ')}). GB means GiB, matching how VRAM is marketed.</li>
+              (${data.meta.quants.filter(q => q.id !== 'mxfp4').map(q => q.label.replace(/ \(.*/, '') + ' ' + q.bpw).join(', ')}).
+              ${' '}The gpt-oss models use the real size of their MXFP4 files
+              (${data.models.filter(m => m.quant_bpw).map(m => m.label.replace(/ \(.*/, '') + ' ' + m.quant_bpw.mxfp4.toFixed(2)).join(', ')} bits per weight). GB means GiB, matching how VRAM is marketed.</li>
             <li><b>KV cache:</b> 2 × layers × KV heads × head dim × context × bytes per element, summed over attention types.
               Sliding-window layers cache at most their window. Linear-attention layers hold no per-token cache.
               A flat ${C.OVERHEAD_GIB} GB runtime overhead comes on top. A model "fits" when it needs at most
-              ${' '}${Math.round(C.FIT_MARGIN * 100)}% of the budget. On unified-memory machines, weights and operating system share one pool.
+              ${' '}${Math.round(C.FIT_MARGIN * 100)}% of the budget and can handle the chosen context.
+              A model with a lower context limit is shown in gray, with its memory use at that limit. On unified-memory machines, weights and operating system share one pool.
               There the budget is the nominal capacity minus the operating system's share.</li>
             <li><b>Quality:</b> composite intelligence index (${data.meta.scale.name}), in reasoning mode where available.
               Differences within overlapping bands are not meaningful. The published score is the fp16 score. Quantization lowers it by a
@@ -1204,7 +1263,7 @@
           </details>
 
           <p style=${{ marginTop: 24, fontSize: 11, color: COL.foot, lineHeight: 1.7 }}>
-            Data snapshot: ${data.meta.snapshot}${data.meta.status === 'provisional' ? ' (provisional)' : ''}${data.meta.scored_snapshot ? ', scores from ' + data.meta.scored_snapshot : ''} ·
+            Data snapshot: ${data.meta.snapshot}${data.meta.updated ? ', last addition ' + data.meta.updated : ''}${data.meta.status === 'provisional' ? ' (provisional)' : ''}${data.meta.scored_snapshot ? ', scores from ' + data.meta.scored_snapshot : ''} ·
             index: ${data.meta.scale.name} · benchmarks: ${data.meta.scale.benchmarks_used.join(', ')} ·
             sources: ${sourceGroups(data.meta.scale.sources).map((g, i) => html`<${React.Fragment} key=${g.host}>${i > 0 ? ', ' : ''}${g.urls.length === 1
               ? html`<a href=${g.urls[0]} style=${{ color: COL.foot }}>${g.host}</a>`
