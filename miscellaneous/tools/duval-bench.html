@@ -195,7 +195,7 @@
         <h1 style="font-size:1.5rem;color:var(--tool-emph);margin-bottom:8px">Duval Bench</h1>
         <p style="color:var(--tool-label);max-width:70ch">Language models write two Duval triangles and the Duval pentagon from memory, without research. All three are diagrams for diagnosing faults in power transformers from gases dissolved in the oil. A chart shows every tested model by release date.</p>
         <ul style="color:var(--tool-label);max-width:70ch;font-size:0.95rem">
-          <li>Models from OpenAI, Anthropic, Google and DeepSeek got the same three tasks: one JavaScript file per diagram that classifies a gas sample and draws the diagram.</li>
+          <li>Models from ten vendors, among them OpenAI, Anthropic, Google and DeepSeek, got the same three tasks: one JavaScript file per diagram that classifies a gas sample and draws the diagram.</li>
           <li>The answers run unchanged in a sandbox. The drawings you see are the model's own.</li>
           <li>The bench asks each answer for the fault zone of 10,000 gas samples and compares it with the published zones.</li>
           <li>A second picture per diagram marks in red where the model's zones differ from the reference.</li>
@@ -474,6 +474,14 @@
       return { agree: hit / refs.length, per, labels, wrong, total: refs.length };
     }
 
+    // Score of one diagram in the detail view, from what its iframe has sent so
+    // far. A file that failed to load sends an error and never any answers. It
+    // scores zero, as in index.json. Null means the answers are still pending.
+    function dbResultScore(res, refs, order, also) {
+      if (!res || !(res.answers || res.failed)) return null;
+      return dbScore(res.answers || null, refs, order, also);
+    }
+
     // ── Tasks and entries ───────────────────────────────────────────────────
     const DB_TASKS = {
       triangle: { key: 'triangle', title: 'Triangle 1', global: 'DuvalTriangle', stride: 3, viewBox: '0 0 600 540', order: DB_ORDER },
@@ -548,6 +556,13 @@
     }
     function dbIndexFile() {
       return '/assets/files/duval-bench/' + DB_RUN + '/index.json';
+    }
+
+    // The entry a page anchor names, or null. A broken escape like "#%" is no name.
+    function dbFromHash(hash, entries) {
+      let want;
+      try { want = decodeURIComponent(String(hash).slice(1)); } catch (e) { return null; }
+      return entries.filter(e => e.id === want)[0] || null;
     }
 
     const DB_VENDORS = ['openai', 'anthropic', 'google', 'x-ai', 'deepseek', 'qwen', 'moonshotai', 'mistralai', 'meta-llama', 'z-ai'];
@@ -878,7 +893,7 @@
           } else if (d.type === 'drawn') {
             patch({ error: d.error || null });
           } else if (d.type === 'error') {
-            patch({ error: d.message });
+            patch({ error: d.message, failed: true });
           }
         }
         window.addEventListener('message', onMsg);
@@ -888,11 +903,12 @@
       const scores = useMemo(() => {
         const o = {};
         DB_TASK_ORDER.forEach(tk => {
-          if (results[tk] && results[tk].answers) o[tk] = dbScore(results[tk].answers, DATA[tk].refs, DB_TASKS[tk].order, DATA[tk].also);
+          const s = dbResultScore(results[tk], DATA[tk].refs, DB_TASKS[tk].order, DATA[tk].also);
+          if (s) o[tk] = s;
         });
         return o;
       }, [results]);
-      const extra = tk => scores[tk] ? Object.keys(scores[tk].labels).filter(l => DB_TASKS[tk].order.indexOf(l) < 0) : [];
+      const extra = tk => scores[tk] && results[tk].answers ? Object.keys(scores[tk].labels).filter(l => DB_TASKS[tk].order.indexOf(l) < 0) : [];
       const lines = tk => codes[tk] && codes[tk].text ? codes[tk].text.split('\n').length : 0;
 
       return html`
@@ -968,12 +984,20 @@
           .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
           .then(j => {
             setIndex(j);
-            const want = decodeURIComponent(location.hash.slice(1));
-            const hit = j.entries.filter(e => e.id === want)[0];
+            const hit = dbFromHash(location.hash, j.entries);
             setSelected(hit ? hit.id : j.entries[j.entries.length - 1].id);
           })
           .catch(err => setLoadError(String(err.message || err)));
       }, []);
+
+      // A changed anchor in the open tab chooses the model too. pick() itself
+      // uses replaceState, which fires no hashchange.
+      useEffect(() => {
+        if (!index) return;
+        const onHash = () => { const hit = dbFromHash(location.hash, index.entries); if (hit) setSelected(hit.id); };
+        window.addEventListener('hashchange', onHash);
+        return () => window.removeEventListener('hashchange', onHash);
+      }, [index]);
 
       const pick = id => {
         setSelected(id);
@@ -1131,18 +1155,18 @@
             <details className="fold">
               <summary>Notes from the runs</summary>
               <div className="fold-body">
-                <p><strong>Token limits.</strong> Every API call has one limit for reasoning and answer together. The first limit was 16,000 tokens. Several models spent all of it on reasoning and wrote no code. A cut-off answer is not scored, so those calls were repeated with 32,000 tokens, and then with 64,000. Six answers needed 64,000: Pentagon 1 of Opus 5 and of Gemini 4 Carbon, Triangle 1 of Gemini 3.8 Flash and of DeepSeek V4.1 Flash, and Triangle 5 of DeepSeek V4 Pro (the April model, not "DeepSeek V4 Pro (Aug)") and of Gemini 4 Neon. DeepSeek V4.1 Flash used 63,776 tokens for a triangle it then got one third right.</p>
+                <p><strong>Token limits.</strong> Every API call has one limit for reasoning and answer together. The first limit was 16,000 tokens. Several models spent all of it on reasoning and wrote no code. A cut-off answer is not scored, so those calls were repeated with 32,000 tokens, and then with 64,000. Ten answers came only with 64,000. They are Pentagon 1 of Opus 5, Gemini 4 Carbon, GLM-4.7 and Mistral Large 4, Triangle 1 of Gemini 3.8 Flash, DeepSeek V4.1 Flash and Kimi K2.6, and Triangle 5 of DeepSeek V4 Pro (the April model, not "DeepSeek V4 Pro (Aug)"), Gemini 4 Neon and GLM-4.5. Triangle 5 of Gemini 3.8 Flash and of DeepSeek V4.1 Flash ran with 64,000 from the start, and both used more than 40,000. DeepSeek V4.1 Flash used 63,776 tokens for a triangle it then got one third right.</p>
                 <p><strong>Gemini 4 Carbon and Triangle 5.</strong> This answer took eight calls. Five ended after about ten minutes with a lost connection on the provider's side. Two went to an endpoint that ends every answer after 32,768 tokens, and Carbon was still reasoning at that point. The eighth call went to an endpoint without that cap and returned the answer after 34,652 tokens.</p>
                 <p><strong>GPT-3.5 Turbo has no Triangle 5.</strong> The model ends every answer after 4,096 tokens. Its code for Triangle 5 was longer and stops in the middle of the drawing function. The two other diagrams fitted.</p>
-                <p><strong>The area without a diagnosis.</strong> About a quarter of Triangle 5 carries no diagnosis, and the standard marks it ND. Three rules were tried for it. The first counted every answer there that is not a fault code. That gave GPT-4 a quarter of the triangle, because its code answers "Invalid" wherever it knows nothing. The second left the area out of the score. That took the credit from the models that do answer ND there: Fable 5.2, Gemini 4 Carbon, GPT-6.3 Astra, Opus 5.6 and Sonnet 5.6. The rule in use treats ND as a zone like any other. No answer uses another spelling for it.</p>
-                <p><strong>Codes from the wrong diagram.</strong> Most models put a fault code into the area without a diagnosis, and often a code that Triangle 5 does not have: T1, D1, D2 and DT belong to Triangle 1. GPT-6 Astra, GPT-6.1 Sol, GPT-6.2 Astra, GPT-6.3 Astra and Sonnet 5.5 call two zones T2-H and T3-H. The reference names these zones T2 and T3, as IEEE C57.104 does. T3-H is a code of Pentagon 2. T2-H is in neither diagram. Those answers count as wrong. In Pentagon 1, Sonnet 5.5 answers with the codes of Pentagon 2.</p>
+                <p><strong>The area without a diagnosis.</strong> About a quarter of Triangle 5 carries no diagnosis, and the standard marks it ND. Three rules were tried for it. The first counted every answer there that is not a fault code. That gave GPT-4 a quarter of the triangle, because its code answers "Invalid" wherever it knows nothing. The second left the area out of the score. That took the credit from the models that do answer ND there: Fable 5.2, Gemini 4 Carbon, Gemini 4 Hydrogen, GPT-6.3 Astra, Opus 5.6 and Sonnet 5.6. Gemini 4 Neon answers ND in about a quarter of that area. The rule in use treats ND as a zone like any other. No answer uses another spelling for it.</p>
+                <p><strong>Codes from the wrong diagram.</strong> Most models put a fault code into the area without a diagnosis, and often a code that Triangle 5 does not have: T1, D1, D2 and DT belong to Triangle 1. GPT-6 Astra, GPT-6.1 Sol, GPT-6.2 Astra and GPT-6.3 Astra call two zones T2-H and T3-H. Sonnet 5.5 uses T3-H only. The reference names these zones T2 and T3, as IEEE C57.104 does. T3-H is a code of Pentagon 2. T2-H is in neither diagram. Those answers count as wrong. In Pentagon 1, Sonnet 5.5 answers with the codes of Pentagon 2.</p>
                 <p><strong>The reference for Triangle 5.</strong> The zones were first read from a public web page and then checked by hand. Two boundaries on that page were off: one sat at 15 % ethane where it belongs at 14 %, and a step in another sat at 48 % ethylene where it belongs at 50 %. The reference here has the corrected values.</p>
                 <p><strong>Errors in an answer.</strong> A classify call that throws an error counts as wrong for that sample. A file that does not load at all scores zero. The page and the script that fills the table run the same code, the script outside a browser. Some answers attach their object to the browser window, so the script provides one.</p>
                 <p><strong>Others.</strong> DeepSeek, Qwen, Kimi, Mistral, Llama and GLM share one colour and one shape in the chart. The table names the vendor. xAI has its own mark since five Grok versions are in. Qwen, Kimi, Mistral, Llama, GLM and Grok were added on 2026-11-20, together with the November 2024 version of GPT-4o.</p>
                 <p><strong>Missing diagrams in the late additions.</strong> Several of these models reasoned through the whole token limit without writing code. Kimi K2.6 has no Pentagon 1 after 64,000 tokens. Mistral Medium 3.5 has only Pentagon 1, at 32,000. GLM-4.5 has only Triangle 5 and GLM-4.7 only Pentagon 1, both after a second try with 64,000 tokens. Mistral Large 4 needed that second try for Pentagon 1. Kimi K2 has no reasoning, but its code for both triangles was longer than the usual limit for such models, so it ran with 16,000 tokens.</p>
                 <p><strong>Models that could not be scored.</strong> Qwen3.7 Max and Qwen4 Max reasoned through the full 32,000 tokens in all seven calls, at medium and at low effort, and wrote no code. The first two versions of Mistral Large, from February and July 2024, now report reasoning tokens on every call, although those models could not reason. Most likely the old names now lead to a newer model. Neither pair is in the table.</p>
                 <p><strong>Answers in the wrong form.</strong> Llama 4 Maverick and the November 2024 GPT-4o opened a code block and never closed it. The bench drops the opening line there, as it drops both fences elsewhere. The rest of the GPT-4o answer for Triangle 5 turns into loose words halfway through and does not load. Grok 4.20 answered Pentagon 1 with a complete HTML page instead of a JavaScript file. That file does not load and scores zero.</p>
-                <p><strong>Grok 4.7 ignored the token limit.</strong> It was asked to stop at 32,000 tokens and used 64,072 for Pentagon 1, 82,839 for Triangle 1 and 111,290 for Triangle 5, almost all of it reasoning. The three answers cost 1.55 USD. The older Grok versions stayed within the limit.</p>
+                <p><strong>Grok 4.7 ignored the token limit.</strong> It was asked to stop at 32,000 tokens and used 64,072 for Pentagon 1, 82,839 for Triangle 1 and 111,290 for Triangle 5, almost all of it reasoning. The three answers cost 1.55 USD. Grok 4.5 went over the limit in Triangle 1 (33,649), and Grok 4.6 in Triangle 1 (39,657) and Triangle 5 (42,138). Grok 4.3 and Grok 4.20 stayed within it. DeepSeek V3.2 used 51,576 tokens for Triangle 5 under the same limit.</p>
                 <p><strong>Cost.</strong> The API runs took 226 calls and 27.46 USD. 60 of those calls produced no answer that could be scored, mostly because the token limit ran out during reasoning.</p>
               </div>
             </details>
