@@ -382,6 +382,10 @@
     var BW_K = 140000;
     var WIDE_BW = 400;          // ab hier wird das Ergebnis als unsicher gemeldet
     var W_SKIP = 0.6;           // je übersprungenem Kandidat
+    // Deckel der Stetigkeitskosten in Bark. Mit 4 (bis 2026-12) blieb der Punkt
+    // nach einem gleitenden Wechsel wie /iː/ nach /uː/ auf F3 als F2 hängen, bis
+    // man absetzte.
+    var MAX_CONT = 1.5;
     function bwPenalty(bw, k) {
       var over = bw - BW_FREE;
       return over <= 0 ? 0 : over * over / (k || BW_K);
@@ -390,7 +394,7 @@
       bands = bands || BANDS;
       opts = opts || {};
       var wCont = opts.wCont === undefined ? 1 : opts.wCont;
-      var maxCont = opts.maxCont === undefined ? 4 : opts.maxCont;
+      var maxCont = opts.maxCont === undefined ? MAX_CONT : opts.maxCont;
       var bwK = opts.bwK === undefined ? BW_K : opts.bwK;
       var wideBw = opts.wideBw === undefined ? WIDE_BW : opts.wideBw;
 
@@ -468,6 +472,32 @@
       return Math.max(8, Math.min(24, o));
     }
 
+    // Bis 200 Hz Grundton entscheidet keine einzelne Ordnung, sondern ein
+    // Vergleich über fünf: Jede Ordnung setzt ihre überzähligen Pole woanders
+    // hin, die echten Formanten finden dagegen fast alle. Eine feste Ordnung 20
+    // schob zwischen 150 und 200 Hz bei bis zu 40 % der Bilder einen Scheinpol
+    // zwischen F1 und F2 (/ɛ/ mit 644/2070 Hz wurde 467/692). Ordnung 14 allein
+    // ist dort besser, aber bei rauschigem Signal und tiefer Stimme schlechter.
+    // Über 200 Hz bringt der Vergleich nichts, dort bleibt es bei einer Ordnung.
+    function ordersForF0(f0, fs) {
+      if (f0 > 200) return [orderForF0(f0, fs)];
+      var base = orderForF0(300, fs), out = [], o;
+      for (o = base; o <= base + 8 && o <= 24; o += 2) out.push(o);
+      return out;
+    }
+    // Das Paar, das den Paaren der übrigen Ordnungen am nächsten liegt. Der Deckel
+    // sorgt dafür, dass ein Ausreißer nur als Gegenstimme zählt und nicht mit
+    // seiner Entfernung; breite Pole kosten einen kleinen Aufschlag.
+    function consensusFit(fits) {
+      var best = null, bestCost = Infinity, i, j, cost;
+      for (i = 0; i < fits.length; i++) {
+        cost = fits[i].picked.relaxed ? 0.3 : 0;
+        for (j = 0; j < fits.length; j++) cost += Math.min(1, barkDistance(fits[i].picked, fits[j].picked));
+        if (cost < bestCost - 1e-9) { bestCost = cost; best = fits[i]; }
+      }
+      return best;
+    }
+
     function analyzeFormants(frame, sampleRate, opts) {
       opts = opts || {};
       var target = opts.targetRate || 11000;
@@ -478,10 +508,20 @@
       // bestimmt. Das Ergebnis wandert mit nach draußen, statt zweimal gerechnet
       // zu werden.
       var pitch = detectF0(dec, fs, 70, 1200);
-      var order = opts.order || orderForF0(pitch ? pitch.f0 : null, fs);
+      var f0 = pitch ? pitch.f0 : null;
+      var order = opts.order || orderForF0(f0, fs);
       if (dec.length < order * 3) return { ok: false, reason: 'short', rate: fs, dec: dec, pitch: pitch };
       var fit = fitOnce(dec, fs, order, opts);
       if (!fit) return { ok: false, reason: 'silent', rate: fs, dec: dec, pitch: pitch };
+      if (!opts.order) {
+        var orders = ordersForF0(f0, fs), fits = [], one, k;
+        for (k = 0; k < orders.length && orders.length > 1; k++) {
+          if (dec.length < orders[k] * 3) continue;
+          one = orders[k] === order ? fit : fitOnce(dec, fs, orders[k], opts);
+          if (one && one.picked.f1 !== null && one.picked.f2 !== null) fits.push(one);
+        }
+        if (fits.length) fit = consensusFit(fits);
+      }
       // Fehlt im F1-Bereich jeder Pol, war das Modell zu grob: LPC hat die tiefe
       // Resonanz in den Spektralverlauf gesteckt statt in ein Polpaar. Ein
       // einziger Nachschlag mit höherer Ordnung holt sie meist zurück. Er läuft
@@ -605,7 +645,7 @@
 
     // Farbe der Zielanzeige (seit 2026-11-15). Feste Bark-Schwellen allein
     // taugen nicht: In den Referenzsätzen liegen manche Nachbarn näher als
-    // 0,5 Bark (ʏ gegen øː 0,21), "grün" konnte also der falsche Vokal sein.
+    // 0,5 Bark (ʏ gegen øː 0,18), "grün" konnte also der falsche Vokal sein.
     // Das Ziel ist eine eigene Aufnahme. Es ersetzt den Referenzvokal, der ihm
     // am nächsten liegt; die übrigen Referenzvokale sind die Konkurrenz.
     // Grün: Ziel um mindestens den Faktor 2 näher als jeder Konkurrent.
@@ -691,23 +731,12 @@
     }
 
     // ---- Referenzvokale ------------------------------------------------------
-    // Gerundete Mittelwerte erwachsener Sprecher aus der Standardliteratur
-    // (Englisch: Peterson & Barney 1952, Hillenbrand et al. 1995; Deutsch:
-    // Pätzold & Simpson 1997 und vergleichbare Erhebungen). Orientierung, kein
+    // Gemessene Mittelwerte erwachsener Sprecher, unverändert übernommen.
+    // Englisch: Hillenbrand et al. 1995. Deutsch: Sendlmeier & Seebode 2006,
+    // "Formantkarten des deutschen Vokalsystems", TU Berlin, Tabelle 1 (69 Männer,
+    // 58 Frauen, 20 bis 30 Jahre, isolierte Zweisilber). Orientierung, kein
     // Sollwert: Die Streuung zwischen Sprechern ist größer als der Abstand
     // benachbarter Vokale.
-    var FEMALE_SCALE = { f1: 1.17, f2: 1.15 };
-    function scaleSet(list, s) {
-      var out = [], i;
-      for (i = 0; i < list.length; i++) {
-        out.push({
-          ipa: list[i].ipa, word: list[i].word,
-          f1: Math.round(list[i].f1 * s.f1), f2: Math.round(list[i].f2 * s.f2)
-        });
-      }
-      return out;
-    }
-
     var EN_M = [
       { ipa: 'i',  word: 'heed',  f1: 342, f2: 2322 },
       { ipa: 'ɪ',  word: 'hid',   f1: 427, f2: 2034 },
@@ -735,25 +764,41 @@
       { ipa: 'ʌ',  word: 'hud',   f1: 753, f2: 1426 }
     ];
     var DE_M = [
-      { ipa: 'iː', word: 'Lied',   f1: 300, f2: 2200 },
-      { ipa: 'ɪ',  word: 'Sitte',  f1: 400, f2: 1980 },
-      { ipa: 'yː', word: 'kühl',   f1: 300, f2: 1750 },
-      { ipa: 'ʏ',  word: 'Hütte',  f1: 400, f2: 1600 },
-      { ipa: 'eː', word: 'Seele',  f1: 380, f2: 2100 },
-      { ipa: 'ɛ',  word: 'Bett',   f1: 550, f2: 1800 },
-      { ipa: 'øː', word: 'schön',  f1: 400, f2: 1550 },
-      { ipa: 'œ',  word: 'Hölle',  f1: 520, f2: 1500 },
-      { ipa: 'aː', word: 'Bahn',   f1: 720, f2: 1250 },
-      { ipa: 'a',  word: 'kalt',   f1: 730, f2: 1350 },
-      { ipa: 'oː', word: 'Boot',   f1: 400, f2: 820 },
-      { ipa: 'ɔ',  word: 'Sonne',  f1: 550, f2: 950 },
-      { ipa: 'uː', word: 'Buch',   f1: 320, f2: 800 },
-      { ipa: 'ʊ',  word: 'Mutter', f1: 440, f2: 1050 }
+      { ipa: 'iː', word: 'Lied',   f1: 263, f2: 2171 },
+      { ipa: 'ɪ',  word: 'Sitte',  f1: 369, f2: 1902 },
+      { ipa: 'yː', word: 'kühl',   f1: 302, f2: 1722 },
+      { ipa: 'ʏ',  word: 'Hütte',  f1: 373, f2: 1543 },
+      { ipa: 'eː', word: 'Seele',  f1: 348, f2: 2126 },
+      { ipa: 'ɛ',  word: 'Bett',   f1: 489, f2: 1817 },
+      { ipa: 'øː', word: 'schön',  f1: 371, f2: 1501 },
+      { ipa: 'œ',  word: 'Hölle',  f1: 474, f2: 1477 },
+      { ipa: 'aː', word: 'Bahn',   f1: 737, f2: 1275 },
+      { ipa: 'a',  word: 'kalt',   f1: 694, f2: 1372 },
+      { ipa: 'oː', word: 'Boot',   f1: 383, f2: 841 },
+      { ipa: 'ɔ',  word: 'Sonne',  f1: 537, f2: 1074 },
+      { ipa: 'uː', word: 'Buch',   f1: 310, f2: 854 },
+      { ipa: 'ʊ',  word: 'Mutter', f1: 391, f2: 1010 }
+    ];
+    var DE_F = [
+      { ipa: 'iː', word: 'Lied',   f1: 302, f2: 2533 },
+      { ipa: 'ɪ',  word: 'Sitte',  f1: 433, f2: 2095 },
+      { ipa: 'yː', word: 'kühl',   f1: 320, f2: 1810 },
+      { ipa: 'ʏ',  word: 'Hütte',  f1: 426, f2: 1670 },
+      { ipa: 'eː', word: 'Seele',  f1: 434, f2: 2461 },
+      { ipa: 'ɛ',  word: 'Bett',   f1: 608, f2: 2040 },
+      { ipa: 'øː', word: 'schön',  f1: 440, f2: 1605 },
+      { ipa: 'œ',  word: 'Hölle',  f1: 564, f2: 1654 },
+      { ipa: 'aː', word: 'Bahn',   f1: 896, f2: 1517 },
+      { ipa: 'a',  word: 'kalt',   f1: 836, f2: 1586 },
+      { ipa: 'oː', word: 'Boot',   f1: 440, f2: 889 },
+      { ipa: 'ɔ',  word: 'Sonne',  f1: 605, f2: 1200 },
+      { ipa: 'uː', word: 'Buch',   f1: 345, f2: 956 },
+      { ipa: 'ʊ',  word: 'Mutter', f1: 442, f2: 1081 }
     ];
 
     var REFERENCE = {
-      de: { m: DE_M, f: scaleSet(DE_M, FEMALE_SCALE), corners: ['iː', 'aː', 'uː'], scaledFemale: true },
-      en: { m: EN_M, f: EN_F, corners: ['i', 'ɑ', 'u'], scaledFemale: false }
+      de: { m: DE_M, f: DE_F, corners: ['iː', 'aː', 'uː'] },
+      en: { m: EN_M, f: EN_F, corners: ['i', 'ɑ', 'u'] }
     };
     function refList(lang, sex) {
       var set = REFERENCE[lang] || REFERENCE.en;
@@ -770,20 +815,114 @@
       return out.length === 3 ? out : null;
     }
 
+    // ---- Eignung einer Kalibrierung ------------------------------------------
+    // Drei beliebige Punkte ergeben fast immer eine Abbildung, nur keine sinnvolle:
+    // Dreimal /a/ schickt den Punkt an den Rand, /i/ und /u/ vertauscht spiegeln
+    // die Karte. Geprüft wird deshalb die Form des Dreiecks. Die Schranken liegen
+    // weit unter den Referenzwerten (F1 von /a/ dort mindestens doppelt so hoch wie
+    // an den anderen Ecken, F2 von /i/ mehr als doppelt so hoch wie bei /u/).
+    // Zurück kommen die Ecken, die neu aufzunehmen sind; leer heißt brauchbar.
+    var CORNER_RATIO = 1.25, CORNER_AREA = 0.15;
+    function badCorners(user, refs) {
+      if (!user || !refs || user.length !== 3 || refs.length !== 3) return [];
+      var p = user.map(toLogPoint), r = refs.map(toLogPoint), min = Math.log(CORNER_RATIO);
+      var openI = p[1].x - p[0].x >= min, openU = p[1].x - p[2].x >= min;
+      var front = p[0].y - p[2].y >= min;
+      var middle = p[1].y < p[0].y && p[1].y > p[2].y - min;
+      var area = Math.abs((p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[2].x - p[0].x) * (p[1].y - p[0].y));
+      if (openI && openU && front && middle && area >= CORNER_AREA) return [];
+      function dist(a, b) { return Math.sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)); }
+      // Schuld ist, wer näher an einer fremden Ecke liegt als an der eigenen,
+      // sonst die Ecke, die am weitesten von ihrem Referenzwert weg ist.
+      var bad = [], worst = 0, i, j;
+      for (i = 0; i < 3; i++) {
+        for (j = 0; j < 3; j++) {
+          if (j !== i && dist(p[i], r[j]) < dist(p[i], r[i])) { bad.push(i); break; }
+        }
+        if (dist(p[i], r[i]) > dist(p[worst], r[worst])) worst = i;
+      }
+      return (bad.length ? bad : [worst]).map(function (k) { return refs[k].ipa; });
+    }
+
+    // Kalibrierte Werte gelten nur in dem Referenzsatz, in dem sie entstanden,
+    // und lassen sich nicht mit gemessenen vergleichen.
+    function snapFits(s, mode, refKey) {
+      return !!s && s.mode === mode && (mode !== 'calib' || s.refSet === refKey);
+    }
+
+    // ---- gespeicherte Daten ---------------------------------------------------
+    // Im Browserspeicher kann alles stehen. Diese Funktionen liefern immer etwas,
+    // das die Seite darstellen kann.
+    var REF_VERSION = 2;
+    // Eckvokale der deutschen Sätze bis 2026-12 (Fassung 1). Damit lassen sich
+    // alte kalibrierte Schnappschüsse genau in den neuen Referenzraum umrechnen.
+    var OLD_CORNERS = {
+      'de:m': [{ f1: 300, f2: 2200 }, { f1: 720, f2: 1250 }, { f1: 320, f2: 800 }],
+      'de:f': [{ f1: 351, f2: 2530 }, { f1: 842, f2: 1438 }, { f1: 374, f2: 920 }]
+    };
+    function isObj(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+    function isFormant(v) { return typeof v === 'number' && isFinite(v) && v > 0; }
+    function cleanSnaps(raw) {
+      if (!Array.isArray(raw)) return [];
+      return raw.filter(function (s) {
+        return isObj(s) && s.id && isFormant(s.f1) && isFormant(s.f2);
+      }).map(function (s) {
+        var old = s.mode === 'calib' && !(s.refV >= REF_VERSION) && OLD_CORNERS[s.refSet];
+        if (!old) return s;
+        var key = s.refSet.split(':');
+        var q = normalizePoint(fitNormalizer(old, refCorners(key[0], key[1])), s);
+        return Object.assign({}, s, { f1: q.f1, f2: q.f2, refV: REF_VERSION });
+      });
+    }
+    function cleanCalib(raw) {
+      var out = {};
+      if (!isObj(raw)) return out;
+      Object.keys(raw).forEach(function (set) {
+        if (!isObj(raw[set])) return;
+        var corners = {};
+        Object.keys(raw[set]).forEach(function (ip) {
+          var c = raw[set][ip];
+          if (isObj(c) && isFormant(c.f1) && isFormant(c.f2)) corners[ip] = c;
+        });
+        out[set] = corners;
+      });
+      return out;
+    }
+    // Ohne gespeicherten Stand folgt der Referenzsatz der Seitensprache.
+    function cleanSettings(raw, defaults, pageLang, orders) {
+      var s = Object.assign({}, defaults, { refLang: pageLang === 'de' ? 'de' : 'en' });
+      if (!isObj(raw)) return s;
+      if (raw.refLang === 'de' || raw.refLang === 'en') s.refLang = raw.refLang;
+      if (raw.refSex === 'm' || raw.refSex === 'f') s.refSex = raw.refSex;
+      if (raw.mode === 'raw' || raw.mode === 'calib') s.mode = raw.mode;
+      if (typeof raw.showRef === 'boolean') s.showRef = raw.showRef;
+      if (raw.trailSec >= 0.3 && raw.trailSec <= 6) s.trailSec = Number(raw.trailSec);
+      if (orders.indexOf(raw.order) >= 0) s.order = raw.order;
+      return s;
+    }
+
+    // Fensterlänge (Zweierpotenz), die einer Dauer von rund 45 ms am nächsten
+    // kommt: 2048 bei 44,1 und 48 kHz, 4096 bei 96 kHz, 512 bei 16 kHz.
+    function windowSize(sampleRate) {
+      return Math.max(256, Math.min(32768, Math.pow(2, Math.round(Math.log2(0.0445 * sampleRate)))));
+    }
+
     return {
       median: median, quantile: quantile, logMedian: logMedian, logSpread: logSpread,
       preEmphasis: preEmphasis, hammingWindow: hammingWindow, applyWindow: applyWindow,
       lowpassKernel: lowpassKernel, decimate: decimate,
       autocorrelation: autocorrelation, levinson: levinson, polyRoots: polyRoots,
       rootsToFormants: rootsToFormants, pickFormants: pickFormants,
-      pickFormantsTracked: pickFormantsTracked, orderForF0: orderForF0,
+      pickFormantsTracked: pickFormantsTracked, orderForF0: orderForF0, ordersForF0: ordersForF0,
       analyzeFormants: analyzeFormants, lpcEnvelope: lpcEnvelope, detectF0: detectF0,
       butterworth2: butterworth2, makeBiquad: makeBiquad, biquadStep: biquadStep, biquadReset: biquadReset,
       hzToBark: hzToBark, barkDistance: barkDistance, nearestVowel: nearestVowel, targetGrade: targetGrade,
       fitAffine: fitAffine, applyAffine: applyAffine, fitNormalizer: fitNormalizer,
       normalizePoint: normalizePoint, reliability: reliability,
       REFERENCE: REFERENCE, refList: refList, refCorners: refCorners,
-      FEMALE_SCALE: FEMALE_SCALE, BANDS: BANDS
+      badCorners: badCorners, snapFits: snapFits, REF_VERSION: REF_VERSION,
+      cleanSnaps: cleanSnaps, cleanCalib: cleanCalib, cleanSettings: cleanSettings,
+      windowSize: windowSize, BANDS: BANDS
     };
   })();
   </script>
@@ -830,11 +969,12 @@
       calibRec: 'aufnehmen', calibDone: 'aufgenommen', calibMissing: 'fehlt',
       calibReset: 'Kalibrierung zurücksetzen',
       calibOk: 'Kalibrierung vollständig.',
+      calibBad: 'Diese drei Ecken ergeben kein brauchbares Vokaldreieck. Bitte neu aufnehmen:',
       calibUse: 'Damit üben',
       calibFor: 'Kalibrierung für',
       calibSets: 'Referenzsatz wählen',
       calibPerSet: 'Jeder Referenzsatz (Sprache plus "Männer" oder "Frauen") hat seine eigene Kalibrierung. Ein Satz, der noch nicht kalibriert ist, braucht seine eigenen drei Ecken.',
-      calibSecond: 'Für eine zweite Stimme einfach mit dieser Stimme neu kalibrieren. Schnappschüsse aus der kalibrierten Ansicht bleiben vergleichbar, weil beide Stimmen im selben Referenzraum liegen.',
+      calibSecond: 'Für eine zweite Stimme einfach mit dieser Stimme neu kalibrieren. Schnappschüsse aus der kalibrierten Ansicht bleiben vergleichbar, weil beide Stimmen im selben Referenzraum liegen. Das gilt nur innerhalb eines Referenzsatzes. Die kalibrierte Ansicht zeigt deshalb nur Schnappschüsse des gewählten Satzes.',
       recording: 'Aufnahme läuft …', recTooShort: 'Zu wenig brauchbare Bilder. Den Vokal lauter und länger halten.',
       capture: 'Vokal aufnehmen (2 s)', captureName: 'Bezeichnung',
       snapsTitle: 'Schnappschüsse',
@@ -842,6 +982,7 @@
       snapsEmpty: 'Noch keine Schnappschüsse. In der Landkarte einen Vokal halten und aufnehmen.',
       colName: 'Bezeichnung', colWhen: 'Zeitpunkt', colF1: 'F1', colF2: 'F2', colSpread: 'Streuung', colRel: 'Verl.',
       colShow: 'zeigen', colTarget: 'Ziel',
+      targetOther: 'Das Ziel stammt aus einer anderen Ansicht oder einem anderen Referenzsatz. Der Abstand erscheint nur dort.',
       targetOff: 'Ziel lösen', targetDist: 'Abstand zum Ziel',
       distGood: 'deckungsgleich', distFair: 'nah dran', distFar: 'anderer Vokal',
       distHint: 'Der Abstand ist in Bark angegeben, einer Frequenzskala, die dem Gehör näher kommt als Hertz. Die Farbe vergleicht dein Ziel mit den Referenzvokalen der Karte. Das Ziel tritt dabei an die Stelle des Referenzvokals, der ihm am nächsten liegt. Grün heißt: Das Ziel liegt dir am nächsten, und jeder andere Vokal ist mindestens doppelt so weit weg. Gelb heißt: Das Ziel liegt dir am nächsten, aber knapp. Grün gibt es nur unter 0,5 Bark, Gelb nur unter 1 Bark. Sonst ist die Zahl rot. Manche Vokale liegen sehr dicht beieinander, etwa ʏ und øː. Dort ist Grün kaum zu erreichen, denn F1 und F2 allein trennen sie fast nicht.',
@@ -851,9 +992,8 @@
       limit1: 'Bei hohen Tönen ist die Schätzung grob. Die Harmonischen tasten die Hüllkurve zu dünn ab, und die Schätzung rastet auf eine Harmonische ein. Die Anzeige "Verlässlichkeit" zeigt, wann das passiert.',
       limit2: 'Beim Sängerformanten liegen F3, F4 und F5 dicht beieinander, etwa bei 2,8 bis 3,2 kHz. Die Anzeige von F3 allein sagt dir noch nicht, ob du einen Sängerformanten hast.',
       limit3: 'Die Referenzwerte sind veröffentlichte Mittelwerte erwachsener Sprecher. Derselbe Vokal streut zwischen Sprechern stärker, als benachbarte Vokale auseinanderliegen. Deine eigenen Eckvokale sind deshalb der bessere Vergleich.',
-      limit4: 'Nasalierung, Zwielaute und Konsonantenübergänge werden nicht behandelt. Jede Schätzung stammt aus einem einzelnen Fenster von 40 Millisekunden, laufend wiederholt.',
-      srcNote: 'Läuft vollständig im Browser: Das Audiosignal wird nur lokal ausgewertet, kein Ton wird gespeichert oder verschickt. Schnappschüsse und Kalibrierung speichern nur die gemessenen Formantwerte, in diesem Browser. Formantschätzung per linearer Prädiktion (Autokorrelation, Levinson-Durbin, Nullstellen des Prädiktionspolynoms nach Durand-Kerner), vorher Dezimierung auf etwa 11 kHz und Präemphase. Grundton per NSDF. Referenzwerte: gerundete Mittelwerte aus Peterson & Barney (1952), Hillenbrand et al. (1995) und Pätzold & Simpson (1997); die Frauenwerte für Deutsch sind aus den Männerwerten skaliert (F1 × 1,17, F2 × 1,15) und entsprechend grob. Kalibrierung und Schnappschüsse liegen nur in diesem Browser (localStorage).',
-      scaledNote: 'Die deutschen Frauenwerte sind skaliert, nicht gemessen.'
+      limit4: 'Nasalierung, Zwielaute und Konsonantenübergänge werden nicht behandelt. Jede Schätzung stammt aus einem einzelnen Fenster von etwa 40 Millisekunden, laufend wiederholt.',
+      srcNote: 'Läuft vollständig im Browser: Das Audiosignal wird nur lokal ausgewertet, kein Ton wird gespeichert oder verschickt. Schnappschüsse und Kalibrierung speichern nur die gemessenen Formantwerte, in diesem Browser. Formantschätzung per linearer Prädiktion (Autokorrelation, Levinson-Durbin, Nullstellen des Prädiktionspolynoms nach Durand-Kerner), vorher Dezimierung auf etwa 11 kHz und Präemphase. Grundton per NSDF. Referenzwerte: gemessene Mittelwerte, Englisch aus Hillenbrand et al. (1995), Deutsch aus Sendlmeier & Seebode (2006, TU Berlin, 69 Männer und 58 Frauen). Kalibrierung und Schnappschüsse liegen nur in diesem Browser (localStorage).'
     },
     en: {
       tabLive: 'Map', tabCalib: 'Calibration', tabSnaps: 'Snapshots', tabHelp: 'How to use',
@@ -891,11 +1031,12 @@
       calibRec: 'record', calibDone: 'recorded', calibMissing: 'missing',
       calibReset: 'Reset calibration',
       calibOk: 'Calibration complete.',
+      calibBad: 'These three corners do not form a usable vowel triangle. Please record again:',
       calibUse: 'Practice with it',
       calibFor: 'Calibration for',
       calibSets: 'Choose reference set',
       calibPerSet: 'Each reference set (language plus "Men" or "Women") has its own calibration. A set that is not calibrated yet needs its own three corners.',
-      calibSecond: 'For a second singer, calibrate again with their voice. Snapshots from the calibrated view stay comparable, because both voices sit in the same reference space.',
+      calibSecond: 'For a second singer, calibrate again with their voice. Snapshots from the calibrated view stay comparable, because both voices sit in the same reference space. This holds only within one reference set. So the calibrated view shows only snapshots of the selected set.',
       recording: 'recording …', recTooShort: 'Too few usable frames. Hold the vowel louder and longer.',
       capture: 'Capture vowel (2 s)', captureName: 'Label',
       snapsTitle: 'Snapshots',
@@ -903,6 +1044,7 @@
       snapsEmpty: 'No snapshots yet. Hold a vowel on the map and capture it.',
       colName: 'Label', colWhen: 'Time', colF1: 'F1', colF2: 'F2', colSpread: 'Spread', colRel: 'Rel.',
       colShow: 'show', colTarget: 'target',
+      targetOther: 'The target comes from another view or another reference set. The distance appears only there.',
       targetOff: 'Unpin target', targetDist: 'Distance to target',
       distGood: 'matched', distFair: 'close', distFar: 'different vowel',
       distHint: 'The distance is in Bark, a frequency scale closer to hearing than Hertz. The color compares your target with the reference vowels on the map. The target takes the place of the reference vowel closest to it. Green means: the target is closest to you, and every other vowel is at least twice as far away. Yellow means: the target is closest to you, but only just. Green needs less than 0.5 Bark, yellow less than 1 Bark. Otherwise the number is red. Some vowels lie very close together, such as ʏ and øː. There green is hard to reach, because F1 and F2 alone barely separate them.',
@@ -912,9 +1054,8 @@
       limit1: 'At high pitches the estimate is coarse. The harmonics sample the envelope too sparsely, and the estimate locks onto a harmonic. The "Reliability" readout shows when this happens.',
       limit2: 'In the singer’s formant, F3, F4 and F5 cluster around 2.8 to 3.2 kHz. The F3 reading alone can’t tell you whether you have a singer’s formant.',
       limit3: 'The reference values are published averages for adult speakers. The same vowel varies more between speakers than neighboring vowels differ from each other. Your own corner vowels are the better comparison.',
-      limit4: 'Nasalization, diphthongs and consonant transitions are not handled. Each estimate comes from a single 40 millisecond window, repeated continuously.',
-      srcNote: 'Runs entirely in your browser: audio is analyzed locally only, no sound is stored or sent anywhere. Snapshots and calibration keep only the measured formant values, in this browser. Formant estimation by linear prediction (autocorrelation, Levinson-Durbin, roots of the prediction polynomial via Durand-Kerner), preceded by decimation to about 11 kHz and pre-emphasis. Fundamental via NSDF. Reference values: rounded averages from Peterson & Barney (1952), Hillenbrand et al. (1995) and Pätzold & Simpson (1997); the German female values are scaled from the male ones (F1 × 1.17, F2 × 1.15) and are correspondingly coarse. Calibration and snapshots live only in this browser (localStorage).',
-      scaledNote: 'The German female values are scaled, not measured.'
+      limit4: 'Nasalization, diphthongs and consonant transitions are not handled. Each estimate comes from a single window of about 40 milliseconds, repeated continuously.',
+      srcNote: 'Runs entirely in your browser: audio is analyzed locally only, no sound is stored or sent anywhere. Snapshots and calibration keep only the measured formant values, in this browser. Formant estimation by linear prediction (autocorrelation, Levinson-Durbin, roots of the prediction polynomial via Durand-Kerner), preceded by decimation to about 11 kHz and pre-emphasis. Fundamental via NSDF. Reference values: measured averages, English from Hillenbrand et al. (1995), German from Sendlmeier & Seebode (2006, TU Berlin, 69 men and 58 women). Calibration and snapshots live only in this browser (localStorage).'
     }
   };
   let LANG = document.documentElement.lang === 'de' ? 'de' : 'en';
@@ -973,7 +1114,7 @@
         self.stream = stream;
         const src = ctx.createMediaStreamSource(stream);
         self.analyser = ctx.createAnalyser();
-        self.analyser.fftSize = 2048;
+        self.analyser.fftSize = C.windowSize(ctx.sampleRate);
         src.connect(self.analyser);
         self.buf = new Float32Array(self.analyser.fftSize);
         self.ready = true;
@@ -1224,18 +1365,15 @@
 
     const [tab, setTab] = useState('live');
     const [mic, setMic] = useState('off');           // off | pending | on | error | unsupported
-    const [err, setErr] = useState(null);
+    const [err, setErr] = useState(null);            // err und flash: Schlüssel in T, folgen der Sprache
     const [st, setSt] = useState(() => {
       // Gespeicherte Stände können aus einer früheren Fassung stammen: eine
       // Ordnung, die es nicht mehr gibt, oder der alte Modusname.
-      const s = Object.assign({}, DEFAULT_SETTINGS, loadJSON(LS_SETTINGS, {}));
-      if (ORDERS.indexOf(s.order) < 0) s.order = 0;
-      if (s.mode !== 'raw' && s.mode !== 'calib') s.mode = 'raw';
-      return s;
+      return C.cleanSettings(loadJSON(LS_SETTINGS, null), DEFAULT_SETTINGS, LANG, ORDERS);
     });
     // Eine Kalibrierung, kein Stimmenverzeichnis: je Referenzsatz ein Satz Ecken.
-    const [calib, setCalib] = useState(() => loadJSON(LS_CALIB, {}) || {});
-    const [snaps, setSnaps] = useState(() => loadJSON(LS_SNAPS, []));
+    const [calib, setCalib] = useState(() => C.cleanCalib(loadJSON(LS_CALIB, {})));
+    const [snaps, setSnaps] = useState(() => C.cleanSnaps(loadJSON(LS_SNAPS, [])));
     const [targetId, setTargetId] = useState(null);
     const [rec, setRec] = useState(null);            // {kind:'corner'|'snap', key, label}
     const [snapName, setSnapName] = useState('');
@@ -1244,6 +1382,16 @@
     useEffect(() => { saveJSON(LS_SETTINGS, st); }, [st]);
     useEffect(() => { saveJSON(LS_CALIB, calib); }, [calib]);
     useEffect(() => { saveJSON(LS_SNAPS, snaps); }, [snaps]);
+    // Ein zweiter offener Reiter hat aufgenommen oder gelöscht: übernehmen, sonst
+    // überschreibt der nächste eigene Schritt dessen Stand.
+    useEffect(() => {
+      const on = (e) => {
+        if (e.key === LS_SNAPS) setSnaps(C.cleanSnaps(loadJSON(LS_SNAPS, [])));
+        if (e.key === LS_CALIB) setCalib(C.cleanCalib(loadJSON(LS_CALIB, {})));
+      };
+      window.addEventListener('storage', on);
+      return () => window.removeEventListener('storage', on);
+    }, []);
 
     const refs = useMemo(() => C.refList(st.refLang, st.refSex), [st.refLang, st.refSex]);
     const cornerIpas = useMemo(() => C.REFERENCE[st.refLang].corners, [st.refLang]);
@@ -1253,10 +1401,12 @@
     // andere Abbildung.
     const cornerKey = st.refLang + ':' + st.refSex;
     const myCorners = calib[cornerKey] || {};
+    const cornerList = cornerIpas.map((ip) => myCorners[ip]);
+    const cornersBad = cornerList.every(Boolean) ? C.badCorners(cornerList, refCorners) : [];
     const normalizer = useMemo(() => {
       if (!refCorners) return null;
-      const list = cornerIpas.map((ip) => myCorners[ip]);
-      if (list.some((c) => !c)) return null;
+      const list = cornerList;
+      if (list.some((c) => !c) || cornersBad.length) return null;
       return C.fitNormalizer(list, refCorners);
     }, [cornerKey, JSON.stringify(myCorners), st.refSex]);
 
@@ -1280,11 +1430,13 @@
 
     // Alles, was die Zeichenschleife braucht, wandert bei jedem Render in einen
     // Ref: die Schleife selbst hängt an [] und sieht sonst nur den ersten Stand.
-    const visibleSnaps = snaps.filter((s) => s.show !== false && s.mode === mode);
+    const visibleSnaps = snaps.filter((s) => s.show !== false && C.snapFits(s, mode, cornerKey));
+    const target = snaps.find((s) => s.id === targetId) || null;
+    const targetFits = C.snapFits(target, mode, cornerKey);
     viewRef.current = {
       refs, showRef: st.showRef, mode, trailSec: st.trailSec, order: st.order,
       normalizer, snaps: visibleSnaps, targetId, tab, mic,
-      target: snaps.find((s) => s.id === targetId) || null
+      target: targetFits ? target : null
     };
 
     function startMic() {
@@ -1292,7 +1444,7 @@
       setMic('pending'); setErr(null);
       AudioEngine.init(
         () => setMic('on'),
-        (e) => { setMic(e && e.unsupported ? 'unsupported' : 'error'); setErr(e && e.unsupported ? T.micUnsupported : T.micDenied); }
+        (e) => { setMic(e && e.unsupported ? 'unsupported' : 'error'); setErr(e && e.unsupported ? 'micUnsupported' : 'micDenied'); }
       );
     }
     useEffect(() => () => AudioEngine.stop(), []);
@@ -1494,7 +1646,7 @@
     finishRef.current = function (rs) {
       const f1s = rs.frames.map((f) => f.f1), f2s = rs.frames.map((f) => f.f2);
       setRec(null);
-      if (rs.frames.length < 8) { setFlash(T.recTooShort); return; }
+      if (rs.frames.length < 8) { setFlash('recTooShort'); return; }
       const f1 = C.logMedian(f1s), f2 = C.logMedian(f2s);
       const sp1 = C.logSpread(f1s), sp2 = C.logSpread(f2s);
       const poor = rs.frames.filter((f) => f.rel === 'poor').length / rs.frames.length;
@@ -1513,13 +1665,13 @@
         setSnaps((list) => list.concat([{
           id: uid(), name: rs.label, mode: rs.mode, at: Date.now(),
           f1: shown.f1, f2: shown.f2, rawF1: f1, rawF2: f2,
-          sp1, sp2, rel, count: rs.frames.length, refSet: rs.ck
+          sp1, sp2, rel, count: rs.frames.length, refSet: rs.ck, refV: C.REF_VERSION
         }]));
       }
     };
 
     function record(kind, key, label, seconds) {
-      if (mic !== 'on') { setFlash(T.micNeeded); return; }
+      if (mic !== 'on') { setFlash('micNeeded'); return; }
       setFlash(null);
       recStateRef.current = {
         kind, key, label, ck: cornerKey, mode, normalizer,
@@ -1556,7 +1708,8 @@
     const comboLabel = (l, s) => (l === 'de' ? T.refLangDe : T.refLangEn) + ' · ' + (s === 'm' ? T.refMale : T.refFemale);
     const comboDone = (l, s) => {
       const c = calib[l + ':' + s] || {};
-      return C.REFERENCE[l].corners.every((ip) => c[ip]);
+      const list = C.REFERENCE[l].corners.map((ip) => c[ip]);
+      return list.every(Boolean) && !C.badCorners(list, C.refCorners(l, s)).length;
     };
 
     // Ohne Zeitstempel sind zwei Aufnahmen desselben Vokals nicht mehr
@@ -1626,8 +1779,8 @@
               `}
             <//>
           </div>
-          ${err && html`<p style=${{ color: 'var(--tool-sig-bad)', fontSize: 13, marginTop: 10, marginBottom: 0 }}>${err}</p>`}
-          ${flash && html`<p style=${{ color: 'var(--tool-sig-warn)', fontSize: 13, marginTop: 10, marginBottom: 0 }}>${flash}</p>`}
+          ${err && html`<p style=${{ color: 'var(--tool-sig-bad)', fontSize: 13, marginTop: 10, marginBottom: 0 }}>${T[err]}</p>`}
+          ${flash && html`<p style=${{ color: 'var(--tool-sig-warn)', fontSize: 13, marginTop: 10, marginBottom: 0 }}>${T[flash]}</p>`}
         </div>
 
         <!-- Die Reiter stehen unter der Schalterkarte, nicht darüber: Mikrofon,
@@ -1692,8 +1845,11 @@
                   value=${Math.max(0, ORDERS.indexOf(st.order))}
                   onChange=${(e) => setSt((s) => Object.assign({}, s, { order: ORDERS[parseInt(e.target.value, 10)] || 0 }))} />
               </div>
-              ${targetId && html`
+              ${target && html`
                 <button type="button" className="tool-btn tool-btn-sm" onClick=${() => setTargetId(null)}>${ToolIcons.el('remove')} ${T.targetOff}</button>
+              `}
+              ${target && !targetFits && html`
+                <div style=${{ fontSize: 12, color: 'var(--tool-note)' }}>${T.targetOther}</div>
               `}
             </div>
           </div>
@@ -1735,7 +1891,7 @@
                     <tr key=${ip}>
                       <td style=${{ fontSize: 18, color: 'var(--tool-emph)' }}>${ip}</td>
                       <td style=${{ color: 'var(--tool-note)' }}>${ref ? ref.word : ''}</td>
-                      <td style=${{ color: got ? 'var(--tool-text)' : 'var(--tool-faint)' }}>
+                      <td style=${{ color: cornersBad.includes(ip) ? 'var(--tool-sig-bad)' : got ? 'var(--tool-text)' : 'var(--tool-faint)' }}>
                         ${got ? Math.round(got.f1) + ' / ' + Math.round(got.f2) + ' Hz' : T.calibMissing}
                       </td>
                       <td>
@@ -1754,6 +1910,9 @@
               ${canCalib && html`<span style=${{ fontSize: 12, color: 'var(--tool-sig-good)' }}>${T.calibOk}</span>`}
               ${rec && html`<span style=${{ fontSize: 12, color: 'var(--tool-sig-warn)' }}>${T.recording}</span>`}
             </div>
+            ${!!cornersBad.length && html`
+              <p style=${{ color: 'var(--tool-sig-bad)', fontSize: 13, marginTop: 10, marginBottom: 0 }}>${T.calibBad} ${cornersBad.map((ip) => '/' + ip + '/').join(', ')}</p>
+            `}
             <p className="vm-note" style=${{ marginTop: 12 }}>${T.calibPerSet}</p>
           </div>
         </div>
@@ -1779,7 +1938,7 @@
                       <td style=${{ color: 'var(--tool-text)' }}>${Math.round(s.f2)}</td>
                       <td style=${{ color: 'var(--tool-note)' }}>${'±' + Math.round(100 * (Math.exp(Math.max(s.sp1, s.sp2) / 2) - 1)) + '%'}</td>
                       <td style=${{ color: relColor(s.rel) }}>${s.rel === 'good' ? T.relGood : s.rel === 'fair' ? T.relFair : T.relPoor}</td>
-                      <td style=${{ color: 'var(--tool-note)' }}>${s.mode === 'calib' ? T.modeCalib : T.modeRaw}</td>
+                      <td style=${{ color: 'var(--tool-note)' }}>${s.mode === 'calib' ? T.modeCalib + (COMBOS.some(([l, x]) => l + ':' + x === s.refSet) ? ' · ' + comboLabel(...s.refSet.split(':')) : '') : T.modeRaw}</td>
                       <td>
                         <input type="checkbox" checked=${s.show !== false}
                           onChange=${(e) => { const v = e.target.checked; setSnaps((l) => l.map((x) => x.id === s.id ? Object.assign({}, x, { show: v }) : x)); }} />
