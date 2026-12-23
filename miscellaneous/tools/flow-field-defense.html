@@ -148,6 +148,9 @@
        carry the word), and the send button stops growing. */
     .ffd-acts .ffd-reset { padding-left: 8px; padding-right: 8px; }
     .ffd-acts .ffd-reset svg { margin: 0; }
+    .ffd-acts .ffd-reset { position: relative; }
+    .ffd-sure { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      font-size: 10.5px; font-weight: 600; white-space: nowrap; }
 
     .ffd-over { text-align: center; padding: 14px 10px; }
     .ffd-over p { margin: 0 0 10px; color: var(--tool-text); }
@@ -323,7 +326,7 @@
         blurb: 'Continuous fire on one target. The basic tower; compare the others against it.' },
       { id: 'slower', name: 'Slower',  key: '3', cost: 55, hp: 170, dps: 0,  range: 0,   rate: 0,
         slow: 0.45, slowR: 2.2,
-        blurb: 'Slows every enemy within its circle. Slow ground is expensive ground, so enemies may route around the Slower instead of through it.' },
+        blurb: 'Slows every enemy on the ground within its circle. The Flyer is not affected. The effect is strongest next to the Slower and fades to zero at the edge of the circle. Slow ground is expensive ground, so enemies may route around the Slower instead of through it.' },
       { id: 'mortar', name: 'Mortar',  key: '4', cost: 150, hp: 200, dps: 30, range: 4.4, rate: 0.7,
         splash: 1.3, splashDmg: 43,
         blurb: 'Slow shells with a blast radius. The shell is aimed ahead of the target and takes time to land, so a unit that turns a corner meanwhile is missed. The Threat field shows the Mortar\'s average damage on a single target; the real damage is lower.' },
@@ -521,8 +524,9 @@
         scars: new Uint8Array(N),
         fx: [],                   // cosmetic only, see the effects section
         fxRand: splitmix32(((seed >>> 0) || 1) ^ 0x9e3779b9),
-        history: [],              // build log, for undo
+        history: [],              // builds since the last wave start, for undo
         dirty: true,
+        worn: false,              // a building lost health since the last solve
         fields: null,
         solves: {}
       };
@@ -588,6 +592,7 @@
       st.fields = { slow: slowField(st), dps: dpsField(st) };
       st.solves = {};
       st.dirty = false;
+      st.worn = false;
       return st.fields;
     }
 
@@ -621,7 +626,14 @@
        The diagonal is refused, the two straight steps around it are not, so a
        sealed board still has a finite route and it is still exactly one bite
        more expensive. That is what the a tower is an expensive cell test
-       asserts, and it keeps holding. */
+       asserts, and it keeps holding.
+
+       A tower cell has no diagonals at all, in either direction. The solve runs
+       backwards from the goal, so a diagonal OUT of a tower cell prices a step
+       that a unit would have to take INTO it, and that step is refused. With
+       only one direction ruled out, a cell beside a closed wall could look
+       cheaper than every neighbour a unit was allowed to enter. The unit then
+       stood there for good and the wave never ended. */
 
     /* Two names for the diagonal, currently the same number, and the split is
        kept because it is the seam where a surtax would go.
@@ -672,7 +684,8 @@
        that would show. */
     function neighbours(st, u, nb, wt, len) {
       var x = u % GW, y = (u / GW) | 0, cnt = 0;
-      for (var d = 0; d < 8; d++) {
+      var dirs = st.towerAt[u] >= 0 ? 4 : 8;      // no diagonal out of a tower either
+      for (var d = 0; d < dirs; d++) {
         var nx = x + STEPS[d][0], ny = y + STEPS[d][1];
         if (nx < 0 || ny < 0 || nx >= GW || ny >= GH) continue;
         if (d >= 4) {
@@ -803,7 +816,7 @@
       /* Damage is time under fire, so this integrates against dwell for the
          same reason routeTime does. */
       var ed = 0, dw = res.occ.dwell || res.occ;
-      for (i = 0; i < N; i++) ed += dw[i] * danger[i];
+      for (i = 0; i < N; i++) ed += dw[i] * endShare(i) * danger[i];
       res.expDamage = ed;
       res.routeTime = routeTime(st, res);
       st.solves[profId] = res;
@@ -919,13 +932,19 @@
        relative epsilon costs nothing and removes the question. */
     function tieEq(a, b) { return Math.abs(a - b) <= 1e-9 * (1 + Math.abs(b)); }
 
+    /* A unit walks from the centre of IN to the centre of OUT, so it crosses
+       only half of each of those two cells. Counting them whole read 4 to 5
+       percent high against the simulation. This weighs the two readouts only;
+       dist, and with it every choice of route, is untouched. */
+    function endShare(i) { return i === SPAWN || i === GOAL ? 0.5 : 1; }
+
     /* Expected wall-clock seconds from spawn to goal, integrating the
        traversal time over the dwell distribution rather than over occ: trav[i]
        is the time to cross ONE cell width of i, and a cell entered diagonally
        is crossed over 1.41 of them. */
     function routeTime(st, res) {
       var t = 0, dw = res.occ.dwell || res.occ;
-      for (var i = 0; i < N; i++) t += dw[i] * res.trav[i];
+      for (var i = 0; i < N; i++) t += dw[i] * endShare(i) * res.trav[i];
       return t;
     }
 
@@ -948,6 +967,8 @@
     /* ---------- building ---------- */
 
     function canBuild(st, i, typeId) {
+      if (st.phase === 'over') return 'the game is over';
+      if (!TOWER_BY_ID[typeId]) return 'no tower selected';
       if (i < 0 || i >= N) return 'off the board';
       if (i === SPAWN) return 'the IN cell must stay free';
       if (i === GOAL) return 'the OUT cell must stay free';
@@ -982,7 +1003,7 @@
 
     function sell(st, i) {
       var k = st.towerAt[i];
-      if (k < 0) return false;
+      if (k < 0 || st.phase === 'over') return false;
       var tw = st.towers[k];
       st.gold += sellValue(tw.type, tw.hp, tw.maxHp);
       removeTowerAt(st, i);
@@ -1002,13 +1023,18 @@
       st.dirty = true;
     }
 
+    /* Undo takes back a misclick at full price. startWave empties the history,
+       so a tower that has stood through a wave start can only be sold; without
+       that, rebuilding the maze would be free again. A damaged tower is skipped
+       for good rather than blocking the older ones behind it. */
     function undo(st) {
+      if (st.phase === 'over') return false;
       for (var n = st.history.length - 1; n >= 0; n--) {
         var h = st.history[n];
         if (h.act !== 'build') continue;
         if (st.towerAt[h.cell] < 0) { st.history.splice(n, 1); continue; }
         var tw = st.towers[st.towerAt[h.cell]];
-        if (tw.hp < tw.maxHp) return false;     // it has been shot at, that is history now
+        if (tw.hp < tw.maxHp) { st.history.splice(n, 1); continue; }
         st.gold += h.cost;
         removeTowerAt(st, h.cell);
         st.history.splice(n, 1);
@@ -1019,13 +1045,22 @@
 
     /* What placing this tower would do to the route, in the units that matter.
        One extra solve, which on a 24 x 16 board costs microseconds, so this can
-       run on every pointer move. */
+       run on every pointer move.
+
+       While a wave chews, the cached field still prices the buildings at the
+       health they had at the last solve. Comparing that with a fresh field
+       would credit the bites to the new tower, so the baseline is then solved
+       again too, on the side: hovering must not change the simulation. */
     function previewBuild(st, i, typeId, profId) {
       if (canBuild(st, i, typeId)) return null;
-      var before = solve(st, profId);
-      var savedTowers = st.towers, savedAt = st.towerAt, savedDirty = st.dirty;
+      var before = st.worn ? null : solve(st, profId);
+      var savedTowers = st.towers, savedAt = st.towerAt, savedDirty = st.dirty, savedWorn = st.worn;
       var savedFields = st.fields, savedSolves = st.solves, savedGold = st.gold;
       var def = TOWER_BY_ID[typeId];
+      if (!before) {
+        st.dirty = true; st.fields = null; st.solves = {};
+        before = solve(st, profId);
+      }
       st.towers = savedTowers.slice();
       st.towerAt = Int32Array.from(savedAt);
       st.towers.push({ id: -1, type: typeId, x: cx(i), y: cy(i), cell: i,
@@ -1039,7 +1074,7 @@
         damage: after.expDamage,
         time: after.routeTime
       };
-      st.towers = savedTowers; st.towerAt = savedAt; st.dirty = savedDirty;
+      st.towers = savedTowers; st.towerAt = savedAt; st.dirty = savedDirty; st.worn = savedWorn;
       st.fields = savedFields; st.solves = savedSolves; st.gold = savedGold;
       return out;
     }
@@ -1057,6 +1092,7 @@
       st.waveT = 0;
       st.leaked = 0;
       st.killed = 0;
+      st.history = [];              // see undo
       st.trace = new Float32Array(N);
       st.shells = [];
       st.fx = [];
@@ -1217,6 +1253,7 @@
              paid the way the field priced it: in damage to the building. */
           var tw = st.towers[tk];
           tw.hp -= prof.dpsBuild * dt;
+          st.worn = true;
           e.chew = 1;
           e.vx = 0; e.vy = 0;
           if (tw.hp <= 0) {
@@ -1295,8 +1332,10 @@
          until it has landed. Without this the round would hang in the plan
          phase, where nothing advances it, and detonate at the start of the
          next wave. */
-      if (!st.queue.length && !st.enemies.length && !st.shells.length) endWave(st);
+      /* Defeat first: when the last unit of a wave brings the core down, the
+         wave is lost, not survived. */
       if (st.coreHp <= 0) { st.coreHp = 0; st.phase = 'over'; }
+      else if (!st.queue.length && !st.enemies.length && !st.shells.length) endWave(st);
     }
 
     /* Furthest along the route, which is the standard and the only choice that
@@ -1343,6 +1382,7 @@
     function endWave(st) {
       st.gold += waveBounty(st.wave);
       st.wave++;
+      st.dirty = true;              // bitten buildings are cheaper to chew through now
       st.phase = 'plan';
     }
 
@@ -1607,56 +1647,17 @@
       return m;
     }
 
-    /* ---------- share link ----------
+    /* ---------- keyboard ----------
 
-       Layout only, plus the seed. Restoring a layout puts the run back at wave
-       one with whatever gold is left after paying for it, which is honest: the
-       maze is the shared object, the run is not. */
-
-    var TYPE_ORDER = ['wall', 'gun', 'slower', 'mortar', 'sniper'];
-
-    function encodeState(st) {
-      var parts = [];
-      for (var i = 0; i < N; i++) {
-        var k = st.towerAt[i];
-        if (k < 0) continue;
-        parts.push(TYPE_ORDER.indexOf(st.towers[k].type) + '.' + i);
-      }
-      return '#s=' + st.seed + '&b=' + parts.join('_');
-    }
-
-    function decodeState(hash) {
-      if (!hash) return null;
-      var q = {}, raw = String(hash).replace(/^#/, '').split('&');
-      for (var i = 0; i < raw.length; i++) {
-        var kv = raw[i].split('=');
-        if (kv.length === 2) q[kv[0]] = kv[1];
-      }
-      var seed = parseInt(q.s, 10);
-      if (!isFinite(seed) || seed <= 0) seed = 1;
-      var st = makeState(seed);
-      st.gold = START_GOLD;
-      if (q.b) {
-        var items = q.b.split('_');
-        for (i = 0; i < items.length; i++) {
-          var p = items[i].split('.');
-          if (p.length !== 2) continue;
-          var type = TYPE_ORDER[parseInt(p[0], 10)], cell = parseInt(p[1], 10);
-          if (!type || !isFinite(cell) || cell < 0 || cell >= N) continue;
-          if (cell === SPAWN || cell === GOAL || st.towerAt[cell] >= 0) continue;
-          st.gold = Math.max(st.gold, TOWER_BY_ID[type].cost);   // a shared maze is always placeable
-          build(st, cell, type);
-        }
-        st.gold = Math.max(0, START_GOLD - spent(st));
-      }
-      st.history = [];
-      return st;
-    }
-
-    function spent(st) {
-      var g = 0;
-      for (var i = 0; i < st.towers.length; i++) g += TOWER_BY_ID[st.towers[i].type].cost;
-      return g;
+       Whether the focused control needs this key itself. Text fields and the
+       select take everything (the select jumps to an entry by its first
+       letters), a checkbox only Space, a slider none of the game keys. */
+    function controlTakesKey(tag, type, key) {
+      if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      if (tag !== 'INPUT') return false;
+      if (type === 'range') return false;
+      if (type === 'checkbox') return key === ' ';
+      return true;
     }
 
     return {
@@ -1679,7 +1680,7 @@
       rampAt: rampAt, rampCss: rampCss, rampColor: rampColor, rampCyclic: rampCyclic,
       isoLevels: isoLevels, isoSegments: isoSegments, blockedCells: blockedCells,
       fieldRange: fieldRange,
-      encodeState: encodeState, decodeState: decodeState, spent: spent,
+      controlTakesKey: controlTakesKey,
       splitmix32: splitmix32
     };
   })();
@@ -1861,11 +1862,37 @@
       `;
     }
 
+    /* Reset throws the run away. From wave two on, the first click only asks and
+       the second one resets; after a few seconds the question is withdrawn. The
+       icon keeps its place under the question, so the button does not change its
+       size and the row does not wrap away from under the pointer. */
+    function ResetButton({ confirm, onReset }) {
+      const [asked, setAsked] = useState(false);
+      useEffect(() => {
+        if (!asked) return undefined;
+        const id = setTimeout(() => setAsked(false), 4000);
+        return () => clearTimeout(id);
+      }, [asked]);
+      const ask = asked && confirm;
+      const label = ask ? 'Reset the board? Click again to confirm.' : 'Reset the board';
+      return html`
+        <button type="button" className="tool-danger tool-btn-sm ffd-reset" title=${label} aria-label=${label}
+          onClick=${() => {
+            if (confirm && !asked) { setAsked(true); return; }
+            setAsked(false);
+            onReset();
+          }}>
+          <span style=${{ visibility: ask ? 'hidden' : 'visible' }}>${ToolIcons.el('reset')}</span>
+          ${ask ? html`<span className="ffd-sure">Sure?</span>` : null}
+        </button>`;
+    }
+
+    const newGame = () => C.makeState((Math.floor(Date.now() / 1000) % 1000000) + 1);
+    const OVER_MSG = 'The game is over. Press New board to play again.';
+
     function App() {
       const stRef = useRef(null);
-      if (!stRef.current) {
-        stRef.current = (location.hash && C.decodeState(location.hash)) || C.makeState(1);
-      }
+      if (!stRef.current) stRef.current = newGame();
 
       /* The map is remembered per field, not globally: each field arrives with
          a default that suits it, and switching the view should not drag the
@@ -1882,10 +1909,13 @@
          string being all three closed. The old value was a single id, which
          still reads correctly as a one element list. */
       const [sec, setSec] = useState(() => {
-        const v = localStorage.getItem('ffd.sec');
+        let v = null;
+        try { v = localStorage.getItem('ffd.sec'); } catch (e) { /* site data blocked */ }
         return v === null ? ['build'] : v.split(',').filter(Boolean);
       });
-      useEffect(() => { localStorage.setItem('ffd.sec', sec.join(',')); }, [sec]);
+      useEffect(() => {
+        try { localStorage.setItem('ffd.sec', sec.join(',')); } catch (e) { /* site data blocked */ }
+      }, [sec]);
       const toggleSec = useCallback((id) => {
         setSec((s) => (s.indexOf(id) >= 0 ? s.filter((x) => x !== id) : s.concat([id])));
       }, []);
@@ -1901,6 +1931,9 @@
       const uiRef = useRef(ui);
       uiRef.current = ui;
       const hoverRef = useRef(null);
+      const cellRef = useRef(-1);        // the cell under the pointer, -1 off the board
+      const lookRef = useRef(null);
+      const byPointer = useRef(false);   // the last input was a pointer, not a key
       const runRef = useRef(false);
       const [music, setMusic] = useState(MUSIC.enabled);
       const toggleMusic = useCallback(() => setMusic(MUSIC.toggle()), []);
@@ -1934,7 +1967,7 @@
           const fn = tickRef.current;
           if (fn) {
             acc = fn(dt, acc);
-            if (ts - lastHud > 180) { lastHud = ts; setHud(readHud(stRef.current)); }
+            if (ts - lastHud > 180) { lastHud = ts; setHud(readHud(stRef.current)); lookRef.current(); }
           }
         }
         const id = requestAnimationFrame(frame);
@@ -1959,7 +1992,11 @@
 
       const bump = useCallback(() => {
         setHud(readHud(stRef.current));
-        history.replaceState(null, '', C.encodeState(stRef.current));
+      }, []);
+
+      /* Links from the time when the address carried a layout. */
+      useEffect(() => {
+        if (location.hash) history.replaceState(null, '', location.pathname + location.search);
       }, []);
 
       /* ---------- music ---------- */
@@ -1987,27 +2024,42 @@
         return C.idx(x, y);
       }
 
-      function onMove(ev) {
+      /* What the readout and the preview say about a cell. Called when the
+         pointer enters a cell, when the tool or the profile changes, and with
+         every HUD update, because gold, enemies and damage change under a
+         pointer that does not move. */
+      function lookAt(cell) {
         const st = stRef.current, u = uiRef.current;
-        const cell = cellFromEvent(ev);
-        if (cell < 0) { hoverRef.current = null; setHover(null); return; }
-        if (hoverRef.current && hoverRef.current.cell === cell && hoverRef.current.tool === u.tool
-            && hoverRef.current.prof === u.prof) return;
-        let h = { cell, tool: u.tool, prof: u.prof, reason: null, preview: null, sellFor: null };
-        if (u.tool === 'sell') {
-          const k = st.towerAt[cell];
-          if (k >= 0) {
-            const tw = st.towers[k];
-            h.sellFor = C.sellValue(tw.type, tw.hp, tw.maxHp);
-            h.towerName = C.TOWER_BY_ID[tw.type].name;
-          } else h.reason = 'nothing to sell here';
-        } else {
-          h.reason = C.canBuild(st, cell, u.tool);
-          if (!h.reason) h.preview = C.previewBuild(st, cell, u.tool, u.prof);
+        let h = null;
+        if (cell >= 0 && u.tool !== 'none') {
+          h = { cell, tool: u.tool, prof: u.prof, reason: null, preview: null, sellFor: null };
+          if (u.tool === 'sell') {
+            const k = st.towerAt[cell];
+            if (k >= 0 && st.phase !== 'over') {
+              const tw = st.towers[k];
+              h.sellFor = C.sellValue(tw.type, tw.hp, tw.maxHp);
+              h.towerName = C.TOWER_BY_ID[tw.type].name;
+            } else h.reason = k >= 0 ? 'the game is over' : 'nothing there';
+          } else {
+            h.reason = C.canBuild(st, cell, u.tool);
+            if (!h.reason) h.preview = C.previewBuild(st, cell, u.tool, u.prof);
+          }
         }
         hoverRef.current = h;
         setHover(h);
       }
+      lookRef.current = () => { if (cellRef.current >= 0) lookAt(cellRef.current); };
+      useEffect(() => { setMsg(''); lookRef.current(); }, [ui.tool, ui.prof]);
+
+      function onMove(ev) {
+        const cell = cellFromEvent(ev);
+        if (cell === cellRef.current) return;
+        cellRef.current = cell;
+        /* A message is about the last click, and it covers the numbers. */
+        if (cell >= 0) setMsg('');
+        lookAt(cell);
+      }
+      function onLeave() { cellRef.current = -1; lookAt(-1); }
 
       function onDown(ev) {
         if (ev.button !== undefined && ev.button !== 0) return;
@@ -2016,6 +2068,8 @@
         const st = stRef.current, u = uiRef.current;
         const cell = cellFromEvent(ev);
         if (cell < 0) return;
+        cellRef.current = cell;
+        if (st.phase === 'over') { setMsg(OVER_MSG); return; }
         if (u.tool === 'sell') {
           if (!C.sell(st, cell)) setMsg('Nothing to sell there.');
           else setMsg('');
@@ -2025,8 +2079,7 @@
           C.build(st, cell, u.tool);
           setMsg('');
         }
-        hoverRef.current = null;
-        setHover(null);
+        lookAt(cell);
         bump();
       }
 
@@ -2041,13 +2094,15 @@
           previousTool = undefined;
         }
         function onKey(ev) {
+          byPointer.current = false;
           if (ev.defaultPrevented) return;
-          if (ev.target && /INPUT|TEXTAREA|SELECT/.test(ev.target.tagName)) return;
+          if (ev.target && C.controlTakesKey(ev.target.tagName, ev.target.type, ev.key)) return;
           if (ev.key === '1' && !ev.repeat) previousTool = uiRef.current.tool;
           const st = stRef.current;
           if (ev.key === ' ') {
             ev.preventDefault();
-            if (st.phase === 'plan') { C.startWave(st); runRef.current = true; }
+            if (ev.repeat) return;      // a held key must not flicker the pause
+            if (st.phase === 'plan') { C.startWave(st); runRef.current = true; setMsg(''); }
             else if (st.phase === 'wave') runRef.current = !runRef.current;
             bump();
             return;
@@ -2056,21 +2111,29 @@
           if ((ev.key === 'm' || ev.key === 'M') && !ev.ctrlKey && !ev.metaKey && !ev.altKey) { toggleMusic(); return; }
           if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
             ev.preventDefault();
-            setMsg(C.undo(st) ? '' : 'Nothing to undo.');
-            hoverRef.current = null; setHover(null);
+            setMsg(C.undo(st) ? '' : st.phase === 'over' ? OVER_MSG
+              : 'Nothing to undo. Undo only works for undamaged towers built since the last wave started. You can sell any other tower.');
+            lookRef.current();
             bump();
             return;
           }
           const t = C.TOWERS.find((x) => x.key === ev.key);
           if (t) setUi((s) => ({ ...s, tool: t.id }));
         }
+        function onPointer() { byPointer.current = true; }
         window.addEventListener('keydown', onKey);
+        window.addEventListener('pointerdown', onPointer, true);
         window.addEventListener('decotoggle', restoreTool);
         return () => {
           window.removeEventListener('keydown', onKey);
+          window.removeEventListener('pointerdown', onPointer, true);
           window.removeEventListener('decotoggle', restoreTool);
         };
       }, [bump, toggleMusic]);
+
+      /* After a click, a checkbox or the select would keep the focus and with it
+         keys the game uses. Someone operating them by keyboard keeps the focus. */
+      const letGo = (el) => { if (byPointer.current) el.blur(); };
 
       /* ---------- actions ---------- */
 
@@ -2085,9 +2148,9 @@
       }
       function doPause() { runRef.current = !runRef.current; setHud(readHud(stRef.current)); }
       function doReset() {
-        stRef.current = C.makeState((Math.floor(Date.now() / 1000) % 1000000) + 1);
+        stRef.current = newGame();
         runRef.current = false;
-        hoverRef.current = null; setHover(null); setMsg('');
+        lookAt(-1); setMsg('');
         bump();
       }
 
@@ -2126,7 +2189,7 @@
               <canvas ref=${cvRef} className="ffd-board"
                 onPointerMove=${onMove}
                 onPointerDown=${onDown}
-                onPointerLeave=${() => { hoverRef.current = null; setHover(null); }}></canvas>
+                onPointerLeave=${onLeave}></canvas>
 
               <div className="ffd-readout">
                 ${renderReadout(hover, ui, res, prof, msg)}
@@ -2134,7 +2197,7 @@
 
               ${hud.phase === 'over' ? html`
                 <div className="ctl-card ffd-over">
-                  <p>The core fell on wave ${hud.wave}. It survived ${hud.wave - 1} waves.</p>
+                  <p>The core fell on wave ${hud.wave}. It survived ${hud.wave - 1} ${hud.wave === 2 ? 'wave' : 'waves'}.</p>
                   <button className="tool-btn tool-btn-primary" onClick=${doReset}>
                     ${ToolIcons.el('reset')} New board
                   </button>
@@ -2162,7 +2225,7 @@
                 ${planning && hud.scars > 0 ? html`
                   <p className="ffd-scarnote">
                     ${hud.scars === 1 ? 'One building was' : hud.scars + ' buildings were'} chewed
-                    away last wave. The gaps are outlined in red on the board. The next wave takes the
+                    away and not rebuilt. The gaps are outlined in red on the board. The next wave takes the
                     shorter route through them unless you rebuild.
                   </p>` : null}
                 <div className="ffd-acts" style=${{ marginTop: 10 }}>
@@ -2181,10 +2244,7 @@
                   </div>
                   <button type="button" className=${'lang-seg' + (music ? ' active' : '')} aria-pressed=${music}
                     title="Music on or off (M)" onClick=${toggleMusic}>Music</button>
-                  <button className="tool-danger tool-btn-sm ffd-reset" onClick=${doReset}
-                    title="Reset the board" aria-label="Reset the board">
-                    ${ToolIcons.el('reset')}
-                  </button>
+                  <${ResetButton} confirm=${hud.wave >= 2 && hud.phase !== 'over'} onReset=${doReset}/>
                 </div>
               </div>
 
@@ -2247,15 +2307,15 @@
                 <div className="ffd-row ffd-row-checks" style=${{ marginTop: 8 }}>
                   <label className="ffd-check" title="One arrow per cell, pointing where this enemy type would step next.">
                     <input type="checkbox" checked=${ui.arrows}
-                      onChange=${(e) => setUi((s) => ({ ...s, arrows: e.target.checked }))}/> Arrows
+                      onChange=${(e) => { const v = e.target.checked; letGo(e.target); setUi((s) => ({ ...s, arrows: v })); }}/> Arrows
                   </label>
                   <label className="ffd-check" title="Contour lines of the field shown under the board.">
                     <input type="checkbox" checked=${ui.iso}
-                      onChange=${(e) => setUi((s) => ({ ...s, iso: e.target.checked }))}/> Contours
+                      onChange=${(e) => { const v = e.target.checked; letGo(e.target); setUi((s) => ({ ...s, iso: v })); }}/> Contours
                   </label>
                   <label className="ffd-check" title="Highlights the cells the last wave actually walked through.">
                     <input type="checkbox" checked=${ui.trace}
-                      onChange=${(e) => setUi((s) => ({ ...s, trace: e.target.checked }))}/> Last wave
+                      onChange=${(e) => { const v = e.target.checked; letGo(e.target); setUi((s) => ({ ...s, trace: v })); }}/> Last wave
                   </label>
                 </div>
                 ${ui.iso ? html`
@@ -2298,6 +2358,7 @@
                     <select id="ffd-map" className="ffd-sel" value=${rampId}
                       onChange=${(e) => {
                         const v = e.target.value;
+                        letGo(e.target);
                         setUi((s) => ({ ...s, ramps: { ...s.ramps, [s.field]: v } }));
                       }}>
                       ${C.RAMP_LIST.map((r) => html`
@@ -2328,6 +2389,7 @@
               <p className="ffd-kbd">
                 <kbd>1</kbd> to <kbd>5</kbd> pick a tower, <kbd>Space</kbd> send or pause a wave, <kbd>Esc</kbd> put
                 the tool down, <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo the last build, <kbd>M</kbd> music on or off.
+                Undo returns the full price. It works until the next wave starts.
               </p>
             </div>
           </div>
@@ -2395,8 +2457,8 @@
           </details>
 
           <p style=${{ marginTop: 14, fontSize: 11, color: 'var(--tool-faint)', lineHeight: 1.7, maxWidth: '72ch' }}>
-            Runs entirely in your browser, nothing is sent anywhere. The address bar holds the board layout
-            and the seed. Copy the link to share a maze.
+            Runs entirely in your browser, nothing is sent anywhere. The game is not saved.
+            Reloading the page starts a new one.
           </p>
         </div></div>
       `;
@@ -2405,6 +2467,7 @@
     function renderReadout(hover, ui, res, prof, msg) {
       if (msg) return html`<span style=${{ color: 'var(--tool-sig-warn)' }}>${msg}</span>`;
       if (!hover) {
+        if (ui.tool === 'none') return html`<span>No tower selected. Pick one to see what it would change on the board.</span>`;
         return html`<span>
           Hover a cell to see what a tower there would change for the ${prof.name.toLowerCase()}:
           route time and damage taken. Watch the damage number; a longer route alone wins nothing.
@@ -2413,7 +2476,7 @@
       if (hover.sellFor !== null && hover.sellFor !== undefined) {
         return html`<span>Sell the ${hover.towerName} here for <b>${hover.sellFor}</b> gold.</span>`;
       }
-      if (hover.reason) return html`<span>Cannot build here: ${hover.reason}.</span>`;
+      if (hover.reason) return html`<span>Cannot ${hover.tool === 'sell' ? 'sell' : 'build'} here: ${hover.reason}.</span>`;
       if (!hover.preview) return html`<span></span>`;
       const p = hover.preview;
       const good = (v) => (v > 0.001 ? 'ffd-up' : v < -0.001 ? 'ffd-down' : '');
