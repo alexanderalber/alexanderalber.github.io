@@ -17,7 +17,8 @@
  * color the palette serves worst, re-converges, and rolls the round back if
  * that centroid cannot hold its own. Off by default, so nothing changes for a
  * caller that does not ask for it, and the color extractor does not.
- * rescueVivid() carries the long version.
+ * rescueVivid() carries the long version. In auto mode markRescued() then keeps
+ * the rescued colors from being pruned by refine() for their small share.
  *
  * Added 2026-12-23 for the color extractor's Exact mode: scatterSample(), which
  * picks single pixels of the original instead of scaling it down, and the
@@ -617,7 +618,53 @@
       });
       A.lab = A.lab.map(function (v, i) { return (v * A.count + B.lab[i] * B.count) / t; });
       A.count = t;
+      if (B.rescued) A.rescued = true;
       cs.splice(dropIdx, 1);
+    }
+
+    /* Auto mode with the vivid rescue on: which small clusters may stay below
+       minShare? refine() cannot tell a lamp from a speck, so without this it
+       absorbed exactly the colors the rescue had just found, and also the ones
+       k-means++ had found on its own. A cluster qualifies if the rescue pinned it
+       or if it is saturated and holds RESCUE_MIN_SHARE of the sample.
+       Not if it is an edge shade, though. The soft rim of a red logo on white is
+       pink, saturated and small as well. Such a shade lies on the straight sRGB
+       line between a color that is large and one that is more saturated than it
+       is, and that is the test. The price: a small orange next to large red and
+       yellow areas counts as their mix. */
+    var MIX_TOLERANCE = 24;   // 8-bit levels off the straight line
+    function markRescued(clusters, total, minShare) {
+      var info = clusters.map(function (c) {
+        return {
+          rgb: oklabToRgb(c.lab[0], c.lab[1], c.lab[2]),
+          chroma: Math.sqrt(c.lab[1] * c.lab[1] + c.lab[2] * c.lab[2]),
+          strong: c.count / total >= minShare
+        };
+      });
+      function isMix(x) {
+        for (var i = 0; i < info.length; i++) {
+          if (!info[i].strong || i === x) continue;
+          for (var j = 0; j < info.length; j++) {
+            if (j === i || j === x || info[j].chroma <= info[x].chroma) continue;
+            var a = info[i].rgb, b = info[j].rgb, p = info[x].rgb;
+            var d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            var e = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+            var L2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if (!L2) continue;
+            var t = (e[0] * d[0] + e[1] * d[1] + e[2] * d[2]) / L2;
+            if (t < 0.05 || t > 0.95) continue;
+            if (Math.max(Math.abs(e[0] - t * d[0]), Math.abs(e[1] - t * d[1]),
+              Math.abs(e[2] - t * d[2])) <= MIX_TOLERANCE) return true;
+          }
+        }
+        return false;
+      }
+      clusters.forEach(function (c, x) {
+        if (info[x].strong) return;
+        var vivid = c.pinned || (info[x].chroma >= RESCUE_CHROMA &&
+          c.count >= Math.max(3, total * RESCUE_MIN_SHARE));
+        if (vivid && !isMix(x)) c.rescued = true;
+      });
     }
 
     /* Auto mode, two independent criteria alternating to a fixed point:
@@ -627,7 +674,10 @@
            deleted, so the percentages still add up to 100.
        Similarity alone is not enough: white, red, yellow, pink and black all sit
        far apart, nothing merges, and you get eight "dominant" colors of which
-       five are below 1 %. */
+       five are below 1 %.
+       A cluster marked `rescued` (see markRescued) is exempt from (2) in both
+       directions: it is not absorbed, and it does not take in weak clusters,
+       which would dilute it. */
     function refine(clusters, total, thr, minShare) {
       var cs = clusters.slice();
       for (;;) {
@@ -648,6 +698,7 @@
         if (cs.length > 1) {
           var weak = -1, weakest = minShare;
           for (var w = 0; w < cs.length; w++) {
+            if (cs[w].rescued) continue;
             var s = cs[w].count / total;
             if (s < weakest) { weakest = s; weak = w; }
           }
@@ -660,8 +711,9 @@
                wins. Letting the siblings coalesce first gives them one shared
                chance to clear the threshold on their own. */
             var near = -1, nd = Infinity, nearWeak = -1, ndWeak = Infinity;
+            var others = cs.some(function (c, i) { return i !== weak && !c.rescued; });
             for (var q = 0; q < cs.length; q++) {
-              if (q === weak) continue;
+              if (q === weak || (others && cs[q].rescued)) continue;
               var dq = labDist(cs[weak], cs[q]);
               if (dq < nd) { nd = dq; near = q; }
               if (cs[q].count / total < minShare && dq < ndWeak) { ndWeak = dq; nearWeak = q; }
@@ -688,7 +740,10 @@
     function reconcile(lab, rgb, n, clusters) {
       var k = clusters.length;
       if (k < 2) return clusters;
-      var reps = clusters.map(function (c) { return representative(c.bins); });
+      // a pinned cluster is named by its centroid, see analyse()
+      var reps = clusters.map(function (c) {
+        return c.pinned ? oklabToRgb(c.lab[0], c.lab[1], c.lab[2]) : representative(c.bins);
+      });
       var plab = new Float32Array(k * 3);
       for (var i = 0; i < k; i++) {
         rgbToOklab(Math.round(reps[i][0]), Math.round(reps[i][1]), Math.round(reps[i][2]), plab, i * 3);
@@ -707,7 +762,9 @@
       var out = [];
       for (var z = 0; z < k; z++) {
         if (!counts[z]) continue;   // a color nothing is nearest to has no share
-        out.push({ lab: [plab[z * 3], plab[z * 3 + 1], plab[z * 3 + 2]], count: counts[z], bins: bins[z] });
+        var o = { lab: [plab[z * 3], plab[z * 3 + 1], plab[z * 3 + 2]], count: counts[z], bins: bins[z] };
+        if (clusters[z].pinned) o.pinned = true;
+        out.push(o);
       }
       return out;
     }
@@ -815,6 +872,7 @@
          split across two weak clusters being eaten, and swatches drifting away
          from the centroid they are named for) and their tests document that. */
       if (kSetting === 'auto') {
+        if (opts.vividRescue) markRescued(clusters, n, minShare);
         clusters = refine(clusters, n, MERGE_THRESHOLD, minShare);
         clusters = reconcile(lab, rgb, n, clusters);
       }

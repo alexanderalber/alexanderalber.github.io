@@ -17,6 +17,7 @@
  *   TraceCore.version                     -> 1
  *   maskFromThreshold(img, opts)          -> Uint8Array, 1 = inside
  *   grayField(img, opts)                  -> Float32Array 0..1, 0.5 level = the mask edge
+ *   softEdges(img, mask, opts)            -> { soft, boundary, mid }, soft goes to grayField
  *   maskFromLabels(labels, w, h, set)     -> Uint8Array
  *   despeckle(mask, w, h, opts)           -> Uint8Array
  *   smoothMask(mask, w, h, opts)          -> Uint8Array
@@ -24,7 +25,7 @@
  *   simplifyRing(xs, ys, tol)             -> { xs, ys }
  *   findCorners(xs, ys, opts)             -> Int32Array of vertex indices
  *   fitRing(xs, ys, corners, opts)        -> [{ c: [8] } | { l: [4] }]
- *                                            opts: maxError, lineTol, smooth
+ *                                            opts: maxError, lineTol, maxBow, smooth
  *   refineSubpixel(rings, field, w, h, o) -> { xs, ys, starts, areas }
  *   traceMask(mask, w, h, opts)           -> { subpaths, d, stats }
  *   svgDocument(layers, opts)             -> string
@@ -122,7 +123,13 @@
      one pixel) instead of being smeared into a ramp the fitter would then read
      as geometry. A pixel below the alpha floor is 0, fully outside, which makes
      the field discontinuous at a cutout border; that is the same cliff the mask
-     has there and the refinement clamps its displacement anyway. */
+     has there and the refinement clamps its displacement anyway.
+     opts.soft, one flag per pixel from softEdges(), limits the ramp to the
+     pixels that are a mix of their neighbours. All others get the mask value.
+     The brightness of an unmixed pixel says nothing about where its edge is: a
+     flat grey area just below the threshold would otherwise shrink by almost
+     half a pixel on every side, and a thin grey line would vanish. Where the mix
+     is with transparency, the opacity is the ramp. */
   function grayField(img, opts) {
     opts = opts || {};
     var w = img.width | 0, h = img.height | 0, n = w * h, d = img.data;
@@ -130,12 +137,69 @@
     var invert = !!opts.invert;
     var floor = opts.alphaFloor == null ? 128 : +opts.alphaFloor;
     var out = new Float32Array(n < 0 ? 0 : n);
+    var soft = opts.soft || null;
     for (var i = 0, k = 0; i < n; i++, k += 4) {
-      if (d[k + 3] < floor) { out[i] = 0; continue; }
       var s = signedLum(luma(d[k], d[k + 1], d[k + 2]), threshold, invert);
+      if (soft && soft[i] !== SOFT_LUMA) {
+        if (s < 0) out[i] = 0;
+        else if (soft[i] === SOFT_ALPHA) out[i] = clamp(0.5 + (d[k + 3] - floor) / 255, 0, 1);
+        else out[i] = d[k + 3] < floor ? 0 : 1;
+        continue;
+      }
+      if (d[k + 3] < floor) { out[i] = 0; continue; }
       out[i] = clamp(0.5 + s / 255, 0, 1);
     }
     return out;
+  }
+
+  var SOFT_LUMA = 1, SOFT_ALPHA = 2;
+  var SOFT_MARGIN = 12;   /* 8-bit levels a mix has to keep from both neighbours */
+
+  /* Which pixels along the mask border are anti-aliased, that is, a mix of the
+     two pixels on either side of them? Brightness alone cannot tell: a flat grey
+     near the threshold looks like a half covered black pixel. A mix lies
+     strictly between its left and right or its upper and lower neighbour, in
+     opacity or in luminance, and a hard edge has no such pixel.
+     Returns { soft, boundary, mid }: one flag per pixel (0, SOFT_LUMA = 1,
+     SOFT_ALPHA = 2) for grayField, the number of border pixels, and how many of
+     them are mixes within `band` levels of the threshold. */
+  function softEdges(img, mask, opts) {
+    opts = opts || {};
+    var w = img.width | 0, h = img.height | 0, d = img.data;
+    var threshold = opts.threshold == null ? 128 : +opts.threshold;
+    var floor = opts.alphaFloor == null ? 128 : +opts.alphaFloor;
+    var band = opts.band == null ? 255 : +opts.band;
+    var soft = new Uint8Array(w * h), boundary = 0, mid = 0;
+
+    function lum(i) { return luma(d[i * 4], d[i * 4 + 1], d[i * 4 + 2]); }
+    function between(v, a, b) {
+      return (v - a > SOFT_MARGIN && b - v > SOFT_MARGIN) ||
+             (a - v > SOFT_MARGIN && v - b > SOFT_MARGIN);
+    }
+    function mixed(i, step) {
+      var a = i - step, b = i + step;
+      if (between(d[i * 4 + 3], d[a * 4 + 3], d[b * 4 + 3])) return SOFT_ALPHA;
+      /* the colour of a transparent pixel means nothing */
+      if (d[a * 4 + 3] < floor || d[b * 4 + 3] < floor || d[i * 4 + 3] < floor) return 0;
+      return between(lum(i), lum(a), lum(b)) ? SOFT_LUMA : 0;
+    }
+
+    for (var y = 0, i = 0; y < h; y++) {
+      for (var x = 0; x < w; x++, i++) {
+        var m = mask[i];
+        var l = x > 0, r = x + 1 < w, u = y > 0, o = y + 1 < h;
+        if (!((l && mask[i - 1] !== m) || (r && mask[i + 1] !== m) ||
+              (u && mask[i - w] !== m) || (o && mask[i + w] !== m))) continue;
+        boundary++;
+        var kind = l && r ? mixed(i, 1) : 0;
+        if (!kind && u && o) kind = mixed(i, w);
+        if (!kind) continue;
+        soft[i] = kind;
+        var off = kind === SOFT_ALPHA ? d[i * 4 + 3] - floor : lum(i) - threshold;
+        if (off > -band && off < band) mid++;
+      }
+    }
+    return { soft: soft, boundary: boundary, mid: mid };
   }
 
   /* Colour-quantised images arrive as a label plane, one Int32 per pixel, with
@@ -153,12 +217,12 @@
 
   /* ------------------------------------------------- connected components */
 
-  /* Two-pass labelling with union-find, 4-connectivity, over the pixels equal
-     to `target`. Flat working memory, no recursion and no fill, so a mask that
+  /* Two-pass labelling with union-find over the pixels equal to `target`,
+     4-connectivity unless `diagonal` asks for 8. Flat working memory, no recursion and no fill, so a mask that
      is one giant component costs the same as one that is confetti.
      Returns compact labels 0..count-1 in the target pixels and -1 elsewhere,
      plus the area of each component and whether it touches the image border. */
-  function labelComponents(mask, w, h, target) {
+  function labelComponents(mask, w, h, target, diagonal) {
     var n = w * h;
     var labels = new Int32Array(n);
     var parent = new Int32Array(1024), np = 1;
@@ -192,7 +256,17 @@
         if (west && north) { labels[i] = west; union(west, north); }
         else if (west) labels[i] = west;
         else if (north) labels[i] = north;
-        else labels[i] = fresh();
+        else labels[i] = 0;
+        if (diagonal && y > 0) {
+          /* with north set, both diagonals already touch it in the row above */
+          if (!north) {
+            var nw = x > 0 && mask[i - w - 1] === target ? labels[i - w - 1] : 0;
+            var ne = x < w - 1 && mask[i - w + 1] === target ? labels[i - w + 1] : 0;
+            if (nw) { if (labels[i]) union(labels[i], nw); else labels[i] = nw; }
+            if (ne) { if (labels[i]) union(labels[i], ne); else labels[i] = ne; }
+          }
+        }
+        if (!labels[i]) labels[i] = fresh();
       }
     }
 
@@ -220,7 +294,13 @@
      in between, so a hole that only exists because a speck was sitting in it is
      judged on the mask as it is after the speck is gone.
      An outside component touching the image border is never a hole: it is the
-     page around the subject, and filling it would flood the whole image. */
+     page around the subject, and filling it would flood the whole image.
+     opts.policy names the contour policy the mask will be traced with, and the
+     components are then counted the way extractContours joins them: 'foreground'
+     connects inside pixels across a corner, 'background' outside ones. A
+     diagonal line one pixel wide is a chain of corners, so counted without them
+     it is a row of single specks and disappears. Without a policy both sides
+     are 4-connected. */
   function despeckle(mask, w, h, opts) {
     opts = opts || {};
     var minArea = Math.max(0, Math.round(+opts.minArea || 0));
@@ -230,14 +310,14 @@
     if (n <= 0) return out;
     var i;
     if (minArea > 0) {
-      var fg = labelComponents(out, w, h, 1);
+      var fg = labelComponents(out, w, h, 1, opts.policy === 'foreground');
       for (i = 0; i < n; i++) {
         var a = fg.labels[i];
         if (a >= 0 && fg.area[a] < minArea) out[i] = 0;
       }
     }
     if (minHole > 0) {
-      var bg = labelComponents(out, w, h, 0);
+      var bg = labelComponents(out, w, h, 0, opts.policy === 'background');
       for (i = 0; i < n; i++) {
         var b = bg.labels[i];
         if (b >= 0 && !bg.border[b] && bg.area[b] < minHole) out[i] = 1;
@@ -384,65 +464,71 @@
      permutation and the walk cannot dead-end.
      Output is flat, isoContours style: all points in one pair of arrays, the
      ring starts in a third with a sentinel end, so the whole thing crosses a
-     worker boundary as three transferables instead of a thousand small ones. */
+     worker boundary as three transferables instead of a thousand small ones.
+     The successor of an edge is read off the two pixels ahead of it, so nothing
+     is stored per corner. A Map from corner to edge did that job before and hit
+     the engine's limit of 2^24 entries on large noisy images. */
   function extractContours(mask, w, h, opts) {
     opts = opts || {};
     var fgConnected = opts.policy !== 'background';
-    var W1 = w + 1;
-    var sx = [], sy = [], sd = [];
-    var firstAt = new Map(), secondAt = new Map();
+    var x, y, i, m = 0;
 
-    function add(x, y, d) {
-      var idx = sx.length;
-      sx.push(x); sy.push(y); sd.push(d);
-      var cid = y * W1 + x;
-      if (firstAt.has(cid)) secondAt.set(cid, idx); else firstAt.set(cid, idx);
+    /* side s of pixel i is a crack edge when the neighbour there is outside;
+       the side number is also the direction of travel along it */
+    function isEdge(i, x, y, s) {
+      if (s === 0) return y === 0 || !mask[i - w];
+      if (s === 1) return x === w - 1 || !mask[i + 1];
+      if (s === 2) return y === h - 1 || !mask[i + w];
+      return x === 0 || !mask[i - 1];
+    }
+    function inside(x, y) {
+      return x >= 0 && y >= 0 && x < w && y < h && !!mask[y * w + x];
     }
 
-    for (var y = 0; y < h; y++) {
-      for (var x = 0; x < w; x++) {
-        var i = y * w + x;
+    for (y = 0, i = 0; y < h; y++) {
+      for (x = 0; x < w; x++, i++) {
         if (!mask[i]) continue;
-        if (y === 0 || !mask[i - w]) add(x, y, 0);
-        if (x === w - 1 || !mask[i + 1]) add(x + 1, y, 1);
-        if (y === h - 1 || !mask[i + w]) add(x + 1, y + 1, 2);
-        if (x === 0 || !mask[i - 1]) add(x, y + 1, 3);
+        for (var s = 0; s < 4; s++) if (isEdge(i, x, y, s)) m++;
       }
     }
 
-    var m = sx.length;
-    var used = new Uint8Array(m);
-    var px = [], py = [], starts = [], areas = [];
-    for (var s0 = 0; s0 < m; s0++) {
-      if (used[s0]) continue;
-      starts.push(px.length);
-      var e = s0, a2 = 0, guard = m + 1;
-      while (guard-- > 0) {
-        used[e] = 1;
-        var x0 = sx[e], y0 = sy[e], d = sd[e];
-        px.push(x0); py.push(y0);
-        var nx = x0 + DX[d], ny = y0 + DY[d];
-        a2 += x0 * ny - nx * y0;
-        var cid = ny * W1 + nx;
-        if (!firstAt.has(cid)) break;   /* cannot happen, see the note above */
-        var e1 = firstAt.get(cid);
-        var nxt = e1;
-        if (secondAt.has(cid)) {
-          var e2 = secondAt.get(cid);
-          var cr = DX[d] * DY[sd[e1]] - DY[d] * DX[sd[e1]];
-          var take1 = fgConnected ? cr < 0 : cr > 0;
-          nxt = take1 ? e1 : e2;
+    var used = new Uint8Array(w * h);   /* one bit per side */
+    var xs = new Float64Array(m), ys = new Float64Array(m), np = 0;
+    var starts = [], areas = [];
+    for (var y0 = 0; y0 < h; y0++) {
+      for (var x0 = 0; x0 < w; x0++) {
+        var i0 = y0 * w + x0;
+        if (!mask[i0]) continue;
+        for (var s0 = 0; s0 < 4; s0++) {
+          if (used[i0] & (1 << s0) || !isEdge(i0, x0, y0, s0)) continue;
+          starts.push(np);
+          var a2 = 0, d = s0;
+          x = x0; y = y0; i = i0;
+          while (!(used[i] & (1 << d))) {
+            used[i] |= 1 << d;
+            /* start corner of side d of pixel (x, y) */
+            var px = x + (d === 1 || d === 2 ? 1 : 0), py = y + (d === 2 || d === 3 ? 1 : 0);
+            xs[np] = px; ys[np] = py; np++;
+            a2 += px * (py + DY[d]) - (px + DX[d]) * py;
+            /* the pixel ahead on the inside, and the one ahead on the outside */
+            var ax = x + DX[d], ay = y + DY[d];
+            var left = (d + 3) & 3;
+            var bx = ax + DX[left], by = ay + DY[left];
+            var a1 = inside(ax, ay), b1 = inside(bx, by);
+            if (b1 && (a1 || fgConnected)) { x = bx; y = by; d = left; }
+            else if (a1) { x = ax; y = ay; }
+            else d = (d + 1) & 3;
+            i = y * w + x;
+          }
+          areas.push(a2 / 2);
         }
-        e = nxt;
-        if (e === s0 || used[e]) break;
       }
-      areas.push(a2 / 2);
     }
-    starts.push(px.length);
+    starts.push(np);
 
     return {
-      xs: Float64Array.from(px),
-      ys: Float64Array.from(py),
+      xs: xs,
+      ys: ys,
       starts: Int32Array.from(starts),
       areas: Float64Array.from(areas)
     };
@@ -788,6 +874,34 @@
     return { error: worst, index: at };
   }
 
+  /* The other half of the error: how far does the curve leave the polyline
+     BETWEEN the sample points? bezierMaxError cannot see that. A run of four or
+     five vertices leaves the least squares almost no redundancy, and the curve
+     can pass through every one of them and still bulge by several pixels in
+     between, which small text showed as blobs on its serifs. Four samples per
+     edge, each against the edge it belongs to and two on either side.
+     `index` is the interior vertex nearest to the worst place, for the split. */
+  function bezierBow(pts, u, bez) {
+    var n = pts.length, worst = 0, at = n >> 1;
+    for (var i = 0; i + 1 < n; i++) {
+      var lo = Math.max(0, i - 2), hi = Math.min(n - 2, i + 2);
+      for (var s = 1; s <= 4; s++) {
+        var p = bezierPoint(bez, u[i] + (u[i + 1] - u[i]) * s / 5);
+        var best = Infinity;
+        for (var j = lo; j <= hi; j++) {
+          var a = pts[j], b = pts[j + 1];
+          var dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy;
+          var t = L2 > 0 ? clamp(((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / L2, 0, 1) : 0;
+          var ex = p[0] - a[0] - dx * t, ey = p[1] - a[1] - dy * t;
+          var d2 = ex * ex + ey * ey;
+          if (d2 < best) best = d2;
+        }
+        if (best > worst) { worst = best; at = s <= 2 ? i : i + 1; }
+      }
+    }
+    return { error: Math.sqrt(worst), index: clamp(at, 1, n - 2) };
+  }
+
   function chordParams(pts) {
     var n = pts.length, u = new Float64Array(n);
     for (var i = 1; i < n; i++) {
@@ -853,6 +967,18 @@
       p0[0] + t1[0] * alpha1, p0[1] + t1[1] * alpha1,
       p3[0] + t2[0] * alpha2, p3[1] + t2[1] * alpha2,
       p3[0], p3[1]
+    ];
+  }
+
+  /* Both arms a third of the chord, the fallback of generateBezier on its own. */
+  function shortArms(pts, t1, t2) {
+    var p0 = pts[0], p3 = pts[pts.length - 1];
+    var dx = p3[0] - p0[0], dy = p3[1] - p0[1];
+    var chord = Math.sqrt(dx * dx + dy * dy);
+    var arm = (chord > 1e-9 ? chord : polyLength(pts)) / 3;
+    return [
+      p0[0], p0[1], p0[0] + t1[0] * arm, p0[1] + t1[1] * arm,
+      p3[0] + t2[0] * arm, p3[1] + t2[1] * arm, p3[0], p3[1]
     ];
   }
 
@@ -994,7 +1120,7 @@
      the visible defect this fix is about was the opposite one anyway, a curve
      tangent imposed on a straight stem rather than a line tangent imposed on a
      curve. Sharp stays sharp; the line no longer bends. */
-  function fitRun(pts, t1, t2, maxError, lineTol, out) {
+  function fitRun(pts, t1, t2, maxError, lineTol, maxBow, out) {
     var n = pts.length;
     if (n < 2) return;
     if (runIsStraight(pts, lineTol)) { emitLine(out, pts); return; }
@@ -1002,18 +1128,18 @@
     if (span) {
       var i = span[0], j = span[1];
       if (i > 0) {
-        fitRun(pts.slice(0, i + 1), t1, edgeDir(pts, i, i - 1), maxError, lineTol, out);
+        fitRun(pts.slice(0, i + 1), t1, edgeDir(pts, i, i - 1), maxError, lineTol, maxBow, out);
       }
       out.push({ l: [pts[i][0], pts[i][1], pts[j][0], pts[j][1]] });
       if (j < n - 1) {
-        fitRun(pts.slice(j), edgeDir(pts, j, j + 1), t2, maxError, lineTol, out);
+        fitRun(pts.slice(j), edgeDir(pts, j, j + 1), t2, maxError, lineTol, maxBow, out);
       }
       return;
     }
-    fitCubic(pts, t1, t2, maxError, lineTol, 0, out);
+    fitCubic(pts, t1, t2, maxError, lineTol, maxBow, 0, out);
   }
 
-  function fitCubic(pts, t1, t2, maxError, lineTol, depth, out) {
+  function fitCubic(pts, t1, t2, maxError, lineTol, maxBow, depth, out) {
     var n = pts.length;
     if (n < 2) return;
     if (n === 2 || runIsStraight(pts, lineTol)) {
@@ -1038,18 +1164,34 @@
     var u = chordParams(pts);
     var bez = generateBezier(pts, u, t1, t2);
     var err = bezierMaxError(pts, u, bez);
-    if (err.error <= maxError) { emitCubic(out, bez, lineTol); return; }
-
-    if (err.error <= maxError * 4 && depth < 12) {
-      for (var pass = 0; pass < 4; pass++) {
+    if (err.error > maxError && err.error <= maxError * 4 && depth < 12) {
+      for (var pass = 0; pass < 4 && err.error > maxError; pass++) {
         u = reparameterize(pts, u, bez);
         bez = generateBezier(pts, u, t1, t2);
         err = bezierMaxError(pts, u, bez);
-        if (err.error <= maxError) { emitCubic(out, bez, lineTol); return; }
       }
     }
+    if (err.error <= maxError) {
+      var bow = bezierBow(pts, u, bez);
+      if (bow.error <= maxBow) { emitCubic(out, bez, lineTol); return; }
+      /* The bulge comes from control arms that are too long. Arms of a third of
+         the chord often hold the run just as well; otherwise split it there. */
+      u = chordParams(pts);
+      var calm = shortArms(pts, t1, t2);
+      if (bezierMaxError(pts, u, calm).error <= maxError &&
+          bezierBow(pts, u, calm).error <= maxBow) {
+        emitCubic(out, calm, lineTol);
+        return;
+      }
+      err = bow;
+    }
 
-    if (depth >= 12) { emitCubic(out, bez, lineTol); return; }
+    /* Deep enough: the polyline itself is within every tolerance, a curve that
+       failed all of them is not. */
+    if (depth >= 12) {
+      for (var e = 0; e + 1 < n; e++) out.push({ l: [pts[e][0], pts[e][1], pts[e + 1][0], pts[e + 1][1]] });
+      return;
+    }
 
     var split = err.index;
     if (split < 1) split = 1;
@@ -1060,8 +1202,8 @@
     if (tc[0] === 0 && tc[1] === 0) {
       tc = normalize(pts[split - 1][0] - pts[split + 1][0], pts[split - 1][1] - pts[split + 1][1]);
     }
-    fitCubic(pts.slice(0, split + 1), t1, tc, maxError, lineTol, depth + 1, out);
-    fitCubic(pts.slice(split), [-tc[0], -tc[1]], t2, maxError, lineTol, depth + 1, out);
+    fitCubic(pts.slice(0, split + 1), t1, tc, maxError, lineTol, maxBow, depth + 1, out);
+    fitCubic(pts.slice(split), [-tc[0], -tc[1]], t2, maxError, lineTol, maxBow, depth + 1, out);
   }
 
   /* Split a ring into open runs and fit each one.
@@ -1080,6 +1222,7 @@
     opts = opts || {};
     var maxError = opts.maxError == null ? 1.0 : +opts.maxError;
     var lineTol = opts.lineTol == null ? LINE_TOL : +opts.lineTol;
+    var maxBow = opts.maxBow == null ? 2 * maxError : +opts.maxBow;
     var smooth = opts.smooth !== false;
     var n = xs.length;
     var segs = [];
@@ -1148,7 +1291,7 @@
       }
       if (t1[0] === 0 && t1[1] === 0) t1 = [1, 0];
       if (t2[0] === 0 && t2[1] === 0) t2 = [-1, 0];
-      fitRun(pts, t1, t2, maxError, lineTol, segs);
+      fitRun(pts, t1, t2, maxError, lineTol, maxBow, segs);
     }
     return segs;
   }
@@ -1202,7 +1345,8 @@
 
     var m = despeckle(mask, w, h, {
       minArea: opts.despeckleArea || 0,
-      minHole: opts.despeckleHole || 0
+      minHole: opts.despeckleHole || 0,
+      policy: opts.policy === 'background' ? 'background' : 'foreground'
     });
     m = smoothMask(m, w, h, {
       radius: opts.smoothRadius || 0,
@@ -1233,7 +1377,7 @@
         arm: opts.arm == null ? 4 : +opts.arm
       }) : new Int32Array(0);
       var segs = fitRing(sub.xs, sub.ys, corners,
-        { maxError: maxError, lineTol: lineTol, smooth: smooth });
+        { maxError: maxError, lineTol: lineTol, maxBow: opts.maxBow == null ? tol + maxError : +opts.maxBow, smooth: smooth });
       if (!segs.length) continue;
       var res = ringToPath(segs, dec);
       if (!res.d) continue;
@@ -1260,12 +1404,16 @@
     return String(s).replace(/[<>&"]/g, '');
   }
 
+  /* width and height are the coordinate system of the paths. displayWidth and
+     displayHeight set the size the file opens at, for a trace that ran on a
+     scaled copy of the picture; without them the two are the same. */
   function svgDocument(layers, opts) {
     opts = opts || {};
     var dec = opts.decimals == null ? 2 : opts.decimals | 0;
     var w = num(+opts.width || 0, dec), h = num(+opts.height || 0, dec);
     var parts = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + w + ' ' + h +
-                 '" width="' + w + '" height="' + h + '">'];
+                 '" width="' + num(+opts.displayWidth || +opts.width || 0, dec) +
+                 '" height="' + num(+opts.displayHeight || +opts.height || 0, dec) + '">'];
     if (opts.background != null && opts.background !== '') {
       parts.push('<rect x="0" y="0" width="' + w + '" height="' + h +
                  '" fill="' + sanitizeColor(opts.background) + '"/>');
@@ -1288,6 +1436,7 @@
     version: VERSION,
     maskFromThreshold: maskFromThreshold,
     grayField: grayField,
+    softEdges: softEdges,
     maskFromLabels: maskFromLabels,
     labelComponents: labelComponents,
     despeckle: despeckle,
@@ -1302,6 +1451,7 @@
     findCorners: findCorners,
     bezierPoint: bezierPoint,
     bezierMaxError: bezierMaxError,
+    bezierBow: bezierBow,
     fitRing: fitRing,
     traceMask: traceMask,
     svgDocument: svgDocument
