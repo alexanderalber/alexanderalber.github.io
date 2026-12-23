@@ -33,24 +33,33 @@
     /* Since touch-action: none makes the map swallow vertical swipes, the map
        must never be tall enough to leave the page unscrollable. Capping it at
        62vh keeps the controls under it and a piece of the first stop card on
-       screen, and those scroll the page as usual. The svg keeps its own aspect
-       ratio, so this shrinks the width with it rather than distorting it. */
-    @media (max-width: 899px) {
-      .wt-map { max-height: 62vh; margin: 0 auto; }
+       screen, and those scroll the page as usual. In the sticky column above
+       900px the cap leaves room for the buttons and status lines instead,
+       because whatever hangs below the window there is out of reach until the
+       end of the page.
+
+       The cap is applied to the WIDTH, through the aspect ratio the markup
+       passes in. A max-height would leave the element at full width with empty
+       bands beside the drawing, and every conversion from pixels to metres
+       (pan, pinch, wheel, the scale line) divides by the element's width. */
+    .wt-mapcol { --wt-maxh: 62vh; }
+    @media (min-width: 900px) {
+      .wt-mapcol { --wt-maxh: max(260px, calc(100vh - 220px)); }
     }
 
     /* The frame convention: anything that SHOWS something gets this border,
        radius and shadow. It sits on the svg itself, not on a wrapper. */
     .wt-map {
-      display: block; width: 100%; cursor: grab;
+      display: block; cursor: grab; margin: 0 auto;
+      width: min(100%, calc(var(--wt-maxh) * var(--wt-aspect, 1)));
       /* none, not pan-y: the map handles every touch gesture itself, so a
          vertical drag pans north-south and two fingers pinch to zoom. The
          earlier pan-y left both of those to the browser, which meant the map
          could only be panned east-west and not zoomed by touch at all.
          What pan-y bought was a scrollable page, since a map filling the
          viewport would otherwise trap the finger. That is paid for below
-         instead: max-height keeps a strip of page beside and under the map on
-         a phone, and that strip scrolls normally. */
+         instead: the height cap above keeps a strip of page beside and under
+         the map on a phone, and that strip scrolls normally. */
       touch-action: none;
       /* var(--tool-border), nicht das alte Literal #334155: der helle Skin hat
          die Variable schon immer benutzt, der dunkle nicht, und der graue fiel
@@ -107,6 +116,8 @@
       text-anchor: middle; dominant-baseline: central; user-select: none; }
     .wt-stop.active circle { fill: var(--pico-primary); stroke: var(--pico-primary); }
     .wt-stop.active text { fill: var(--page-bg); }
+    .wt-stop:focus { outline: none; }
+    .wt-stop:focus-visible { outline: 3px solid var(--tool-emph); outline-offset: 2px; }
 
     /* The position dot must stay apart from the route it is standing on. In
        the grey skin both the accent and sig-info are the same turquoise, since
@@ -114,6 +125,7 @@
        distinction: the dot is a filled disc with a page-coloured ring and a
        translucent halo, the route is a bare line. That reads in all three. */
     .wt-here { fill: var(--tool-sig-info); stroke: var(--page-bg); stroke-width: 2; }
+    .wt-here.stale { opacity: .45; }
     .wt-heraccuracy { fill: var(--tool-sig-info); opacity: .13; stroke: none; }
 
     /* Deliberate chip row of separate actions, so it opts out of the segmented
@@ -147,7 +159,10 @@
     .wt-head { display: flex; gap: 10px; align-items: baseline; }
     .wt-num { flex: 0 0 auto; width: 22px; height: 22px; border-radius: 11px;
       border: 1.5px solid var(--pico-primary); color: var(--pico-primary);
-      font-size: 12px; font-weight: 600; display: grid; place-items: center; align-self: center; }
+      font-size: 12px; font-weight: 600; display: grid; place-items: center; align-self: center;
+      /* The number is a role="button", which Pico styles as a full button. */
+      padding: 0; margin: 0; background: transparent; box-shadow: none; line-height: 1; cursor: pointer; }
+    .wt-num:focus-visible { outline: 2px solid var(--tool-emph); outline-offset: 2px; }
     .wt-card.active .wt-num { background: var(--pico-primary); color: var(--page-bg); }
     .wt-name { font-size: 1rem; font-weight: 600; color: var(--tool-emph); margin: 0; }
     .wt-local { font-size: 12px; color: var(--tool-faint); margin: 1px 0 0; }
@@ -194,7 +209,7 @@
     @media print {
       .no-print { display: none !important; }
       .wt-layout { display: block; }
-      .wt-mapcol { position: static; break-inside: avoid; margin-bottom: 18px; }
+      .wt-mapcol { --wt-maxh: 75vh; position: static; break-inside: avoid; margin-bottom: 18px; }
       .wt-map { box-shadow: none; border-color: #999; }
       .wt-card { break-inside: avoid; border-color: #bbb; background: none; }
       .wt-card.active { border-color: #bbb; }
@@ -403,10 +418,17 @@ var TC = (function () {
     return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2;
   }
 
-  function formatDistance(m) {
+  /* The unit is chosen AFTER rounding, so 949 m and 950 m both read "950 m"
+     and nothing below a full kilometre turns into "0.9 km". With a position
+     that is only good to a few hundred metres, steps of 5 m would claim a
+     precision that is not there, so the step follows the reported accuracy. */
+  function formatDistance(m, accuracy) {
     if (!isFinite(m)) return '';
-    if (m < 950) return Math.round(m / 5) * 5 + ' m';
-    return (m / 1000).toFixed(1) + ' km';
+    const step = !(accuracy > 30) ? 5 : accuracy <= 100 ? 50 : accuracy <= 300 ? 100 : 500;
+    const v = Math.round(m / step) * step;
+    if (v === 0 && step > 5) return 'under ' + step + ' m';
+    if (v < 1000) return v + ' m';
+    return (v / 1000).toFixed(1) + ' km';
   }
 
   /* Initial great-circle bearing from a to b, degrees clockwise from north.
@@ -464,7 +486,11 @@ const PATH_WIDTH = [3.4, 2.4, 1.6, 0.9];   // by class: big, medium, street, foo
 /* Everything the service worker needs for the tool to open with no network.
    Kept here rather than in the worker so that adding a tour is one line in one
    place; the worker still re-checks each path against its own allowlist. */
-function offlinePaths(slug) {
+function offlinePaths(slugs) {
+  const files = [];
+  [].concat(slugs).forEach(function (slug) {
+    files.push(TOUR_DIR + slug + '.json', TOUR_DIR + slug + '.geo.json');
+  });
   return [
     '/miscellaneous/tools/walking-tour.html',
     '/assets/js/react.production.min.js',
@@ -475,10 +501,32 @@ function offlinePaths(slug) {
     '/assets/css/pico.min.css',
     '/assets/css/custom.css',
     '/assets/img/favicon.svg',
-    TOUR_DIR + 'index.json',
-    TOUR_DIR + slug + '.json',
-    TOUR_DIR + slug + '.geo.json'
-  ];
+    TOUR_DIR + 'index.json'
+  ].concat(files);
+}
+
+/* What the offline copy holds, compared with what the page needs for ALL tours.
+   A copy saved before 2026-12-24 contains one tour only, and a later version of
+   this page may need a file the copy does not have. Neither may be shown as
+   complete. saved is null when an older worker answered without a list. */
+function offlineState(tours, saved) {
+  const have = saved || [];
+  const has = function (p) { return have.indexOf(p) >= 0; };
+  return {
+    complete: tours.length > 0 && offlinePaths(tours.map(function (t) { return t.slug; })).every(has),
+    cities: tours.filter(function (t) {
+      return has(TOUR_DIR + t.slug + '.json') && has(TOUR_DIR + t.slug + '.geo.json');
+    }).map(function (t) { return t.city; })
+  };
+}
+
+// Enter and Space for the elements that are buttons in role only.
+function onKeys(act) {
+  return function (e) {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    e.preventDefault();
+    act();
+  };
 }
 
 function fetchJson(url) {
@@ -767,8 +815,8 @@ function TourMap(props) {
            className=${'wt-map' + (dragging ? ' dragging' : '')}
            viewBox=${TC.viewBox(view, geom.aspect)}
            preserveAspectRatio="xMidYMid meet"
-           style=${{ aspectRatio: String(geom.aspect) }}
-           role="img"
+           style=${{ aspectRatio: String(geom.aspect), '--wt-aspect': String(geom.aspect) }}
+           role="group"
            aria-label=${'Map of the route with ' + stops.length + ' stops'}
            onPointerDown=${onPointerDown}
            onPointerMove=${onPointerMove}
@@ -788,13 +836,16 @@ function TourMap(props) {
           ${geom.routeD ? html`<path className="wt-route" strokeWidth=${routeW} d=${geom.routeD}/>` : null}
           ${herePt && here.accuracy ? html`
             <circle className="wt-heraccuracy" cx=${herePt[0]} cy=${-herePt[1]}
-                    r=${Math.min(400, Math.max(6, here.accuracy))}/>` : null}
-          ${herePt ? html`<circle className="wt-here" cx=${herePt[0]} cy=${-herePt[1]} r=${stopR * 0.6}/>` : null}
+                    r=${Math.max(6, here.accuracy)}/>` : null}
+          ${herePt ? html`<circle className=${'wt-here' + (props.stale ? ' stale' : '')} cx=${herePt[0]} cy=${-herePt[1]} r=${stopR * 0.6}/>` : null}
           ${geom.stopPts.map(function (p, i) {
             return html`
               <g key=${'s' + i}
                  className=${'wt-stop' + (props.active === i ? ' active' : '')}
                  transform=${'translate(' + p[0].toFixed(1) + ',' + (-p[1]).toFixed(1) + ')'}
+                 role="button" tabIndex="0"
+                 aria-label=${'Stop ' + stops[i].n + ': ' + stops[i].name}
+                 onKeyDown=${onKeys(function () { props.onPick(i); })}
                  onClick=${function () { props.onPick(i); }}>
                 <circle r=${stopR} strokeWidth=${Math.max(1.6, stopR * 0.12)}/>
                 <text style=${{ fontSize: (stopR * 1.05) + 'px' }}>${stops[i].n}</text>
@@ -826,7 +877,9 @@ function Stop(props) {
              ref=${props.innerRef}
              onClick=${function () { props.onPick(props.index); }}>
       <div className="wt-head">
-        <div className="wt-num">${s.n}</div>
+        <div className="wt-num" role="button" tabIndex="0"
+             aria-label=${'Show stop ' + s.n + ' on the map'}
+             onKeyDown=${onKeys(function () { props.onPick(props.index); })}>${s.n}</div>
         <div>
           <p className="wt-name">
             ${s.name}
@@ -836,7 +889,8 @@ function Stop(props) {
         </div>
       </div>
       ${s.dates ? html`<p className="wt-dates">${s.dates}</p>` : null}
-      ${props.distance != null ? html`<p className="wt-dist">${TC.formatDistance(props.distance) + ' away'}</p>` : null}
+      ${props.distance != null ? html`<p className="wt-dist">${TC.formatDistance(props.distance, props.accuracy)
+        + (props.stale ? ' from your last known position' : ' away')}</p>` : null}
       ${s.stand_here ? html`<p className="wt-stand">${s.stand_here}</p>` : null}
       ${hasText
         ? html`<p className="wt-text">${s.text}</p>`
@@ -859,7 +913,7 @@ function Stop(props) {
 
 function App() {
   const [index, setIndex] = useState(null);
-  const [slug, setSlug] = useState(slugFromUrl());
+  const [slug, setSlug] = useState('');
   const [tour, setTour] = useState(null);
   const [geo, setGeo] = useState(null);
   const [error, setError] = useState('');
@@ -869,11 +923,19 @@ function App() {
   const [geoError, setGeoError] = useState('');
   const [cached, setCached] = useState(null);
   const [swBusy, setSwBusy] = useState(false);
+  const [locating, setLocating] = useState(false);
+  const [stale, setStale] = useState(false);        // here is the last known position, not the current one
+  const [savedPaths, setSavedPaths] = useState(null);
+  const [saveError, setSaveError] = useState('');
+  const [attempt, setAttempt] = useState(0);        // bumped to load again after an error
 
   const cardRefs = useRef({});
   const watchRef = useRef(null);
 
+  // The slug is only set from here. Loading ?tour= directly would race the index
+  // and end in an error for a name that does not exist.
   useEffect(function () {
+    if (index) return;
     let alive = true;
     fetchJson(TOUR_DIR + 'index.json').then(function (ix) {
       if (!alive) return;
@@ -884,7 +946,7 @@ function App() {
       setSlug((found || list[0] || {}).slug || '');
     }, function (e) { if (alive) setError(String(e.message || e)); });
     return function () { alive = false; };
-  }, []);
+  }, [attempt]);
 
   useEffect(function () {
     if (!slug) return;
@@ -892,6 +954,8 @@ function App() {
     setTour(null);
     setGeo(null);
     setActive(null);
+    setFocus(null);
+    setError('');
     Promise.all([fetchJson(TOUR_DIR + slug + '.json'), fetchJson(TOUR_DIR + slug + '.geo.json')])
       .then(function (res) {
         if (!alive) return;
@@ -899,7 +963,7 @@ function App() {
         setGeo(res[1]);
       }, function (e) { if (alive) setError(String(e.message || e)); });
     return function () { alive = false; };
-  }, [slug]);
+  }, [slug, attempt]);
 
   // Service worker: registered on load so it can control the page, but it caches
   // nothing until the button below asks it to.
@@ -907,19 +971,37 @@ function App() {
     if (!('serviceWorker' in navigator) || location.protocol === 'file:') return;
     const onMessage = function (e) {
       const d = e.data || {};
-      if (d.type === 'cached') { setCached(d.count); setSwBusy(false); }
-      if (d.type === 'error') { setSwBusy(false); }
+      if (d.type === 'cached') {
+        setCached(d.count);
+        setSavedPaths(d.paths || null);
+        setSwBusy(false);
+        const failed = (d.failed || []).length;
+        setSaveError(failed ? failed + (failed === 1 ? ' file' : ' files')
+          + ' could not be saved. Check your connection and save again.' : '');
+      }
+      if (d.type === 'error') {
+        setSwBusy(false);
+        setSaveError('The offline copy could not be changed on this device.');
+      }
     };
+    const askStatus = function () {
+      navigator.serviceWorker.ready.then(function (reg) {
+        const t = reg.active || navigator.serviceWorker.controller;
+        if (t) t.postMessage({ type: 'status' });
+      });
+    };
+    // An updated worker takes over while the page is open. Ask it again, since
+    // the answer of the previous one may lack the list of files.
+    navigator.serviceWorker.addEventListener('controllerchange', askStatus);
     navigator.serviceWorker.addEventListener('message', onMessage);
     navigator.serviceWorker.register('/miscellaneous/tools/tour-sw.js',
       { scope: '/miscellaneous/tools/walking-tour.html' })
-      .then(function () { return navigator.serviceWorker.ready; })
-      .then(function (reg) {
-        const t = reg.active || navigator.serviceWorker.controller;
-        if (t) t.postMessage({ type: 'status' });
-      })
-      .catch(function () { /* no offline support here, the rest still works */ });
-    return function () { navigator.serviceWorker.removeEventListener('message', onMessage); };
+      .catch(function () { /* offline, or no support here: the rest still works */ })
+      .then(askStatus);
+    return function () {
+      navigator.serviceWorker.removeEventListener('message', onMessage);
+      navigator.serviceWorker.removeEventListener('controllerchange', askStatus);
+    };
   }, []);
 
   const sendSw = useCallback(function (msg) {
@@ -931,19 +1013,28 @@ function App() {
   }, []);
 
   const toggleGps = useCallback(function () {
-    if (watchRef.current != null) {
-      navigator.geolocation.clearWatch(watchRef.current);
+    const stop = function () {
+      if (watchRef.current != null) navigator.geolocation.clearWatch(watchRef.current);
       watchRef.current = null;
       setHere(null);
-      return;
-    }
+      setStale(false);
+      setLocating(false);
+    };
+    if (watchRef.current != null) { stop(); setGeoError(''); return; }
     if (!navigator.geolocation) { setGeoError('Your location is unavailable. You can still follow the route on the map.'); return; }
     setGeoError('');
+    setLocating(true);
     watchRef.current = navigator.geolocation.watchPosition(function (p) {
       setHere({ lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy });
+      setStale(false);
+      setGeoError('');
     }, function (err) {
-      setGeoError(err.code === 1 ? 'Location permission denied.' : 'Could not get a position.');
-      if (watchRef.current != null) { navigator.geolocation.clearWatch(watchRef.current); watchRef.current = null; }
+      // Only a refused permission is final. A timeout or a lost signal in a
+      // narrow lane passes, so the watch keeps running and the next fix
+      // repairs everything by itself.
+      if (err.code === 1) { stop(); setGeoError('Location permission denied.'); return; }
+      setStale(true);
+      setGeoError('No position signal right now. Still trying.');
     }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 });
   }, []);
 
@@ -989,8 +1080,18 @@ function App() {
     const u = new URL(location.href);
     u.searchParams.set('tour', s);
     history.replaceState(null, '', u);
+    setFocus(null);
     setSlug(s);
   }, []);
+
+  const tourList = (index && index.tours) || [];
+
+  // From the error page: load the chosen tour, also when it is the one that failed.
+  const retry = function (s) {
+    if (s) switchTour(s);
+    setError('');
+    setAttempt(function (n) { return n + 1; });
+  };
 
   if (error) {
     return html`
@@ -999,6 +1100,17 @@ function App() {
         <p className="wt-pending">Could not load the tour data: ${error}</p>
         <p className="wt-note">This page loads its data from a web server. Opened directly from
            disk, it cannot load the tour.</p>
+        ${tourList.length ? html`<p>Choose a tour:</p>` : null}
+        <div className="wt-row">
+          ${tourList.map(function (t) {
+            return html`<button key=${t.slug} className="lang-seg"
+                                onClick=${function () { retry(t.slug); }}>${t.city}</button>`;
+          })}
+          ${tourList.length ? null : html`
+            <button className="tool-btn tool-btn-sm" onClick=${function () { retry(''); }}>
+              ${ToolIcons.el('reset')} Try again
+            </button>`}
+        </div>
       </div>`;
   }
 
@@ -1011,7 +1123,8 @@ function App() {
   }
 
   const km = (TC.routeLength(tour.route) / 1000);
-  const tourList = (index && index.tours) || [];
+  const offline = offlineState(tourList, savedPaths);
+  const accuracy = here ? here.accuracy : null;
 
   return html`
     <div>
@@ -1049,22 +1162,28 @@ function App() {
       <div className="wt-layout" style=${{ marginTop: 18 }}>
         <div className="wt-mapcol">
           <${TourMap} geo=${geo} stops=${stops} route=${tour.route} active=${active} focus=${focus}
-                  here=${here} onPick=${pick}>
-            <button className=${'tool-btn tool-btn-sm' + (here ? ' tool-btn-primary' : '')}
+                  here=${here} stale=${stale} onPick=${pick}>
+            <button className=${'tool-btn tool-btn-sm' + (locating || here ? ' tool-btn-primary' : '')}
                     onClick=${toggleGps}>
-              ${here ? 'Stop locating' : 'Show my position'}
+              ${locating || here ? 'Stop locating' : 'Show my position'}
             </button>
-            ${cached != null ? html`
-              ${cached > 0
-                ? html`<button className="tool-danger tool-btn-sm" disabled=${swBusy}
-                               onClick=${function () { sendSw({ type: 'clear' }); }}>
-                    ${ToolIcons.el('remove')} Remove offline copy
-                  </button>`
-                : html`<button className="tool-btn tool-btn-sm" disabled=${swBusy}
-                               onClick=${function () { sendSw({ type: 'cache', paths: offlinePaths(slug) }); }}>
-                    ${ToolIcons.el('download')} Save for offline
-                  </button>`}` : null}
+            ${cached != null && !(cached > 0 && offline.complete) ? html`
+              <button className="tool-btn tool-btn-sm" disabled=${swBusy}
+                      onClick=${function () {
+                        sendSw({ type: 'cache', paths: offlinePaths(tourList.map(function (t) { return t.slug; })) });
+                      }}>
+                ${ToolIcons.el('download')} Save for offline
+              </button>` : null}
+            ${cached > 0 ? html`
+              <button className="tool-danger tool-btn-sm" disabled=${swBusy}
+                      onClick=${function () { sendSw({ type: 'clear' }); }}>
+                ${ToolIcons.el('remove')} Remove offline copy
+              </button>` : null}
           <//>
+          ${locating && !here && !geoError ? html`<p className="wt-status">Looking for your position...</p>` : null}
+          ${here && stale ? html`<p className="wt-status">The dot shows your last known position.</p>` : null}
+          ${here && !stale && accuracy > 100 ? html`
+            <p className="wt-status">${'Your position is only accurate to about ' + TC.formatDistance(accuracy) + '.'}</p>` : null}
           ${geoError ? html`<p className="wt-status">${geoError}</p>` : null}
           ${near && near.index >= 0 && near.far ? html`
             <div className="wt-far" onClick=${function () { pick(near.index); }}>
@@ -1073,7 +1192,8 @@ function App() {
                 <path d="M12 3 L12 21 M12 3 L6 10 M12 3 L18 10"/>
               </svg>
               <p>
-                ${'The tour is ' + TC.formatDistance(near.meters) + ' to the ' + near.compass
+                ${(stale ? 'From your last known position, the tour is ' : 'The tour is ')
+                  + TC.formatDistance(near.meters, accuracy) + ' to the ' + near.compass
                   + '. Nearest stop: ' + stops[near.index].n + '. '
                   + stops[near.index].name + '.'}
               </p>
@@ -1081,10 +1201,17 @@ function App() {
           ${near && near.index >= 0 && !near.far ? html`
             <p className="wt-status">
               ${'Nearest stop: ' + stops[near.index].n + '. ' + stops[near.index].name + ', '
-                + TC.formatDistance(near.meters) + ' away.'}
+                + TC.formatDistance(near.meters, accuracy)
+                + (stale ? ' from your last known position.' : ' away.')}
             </p>` : null}
-          ${cached > 0 ? html`
-            <p className="wt-status">Saved for offline use. ${cached} files stored on this device.</p>` : null}
+          ${cached > 0 && offline.complete ? html`
+            <p className="wt-status">${'Saved for offline use: ' + offline.cities.join(' and ') + '.'}</p>` : null}
+          ${cached > 0 && !offline.complete ? html`
+            <p className="wt-status">${'The offline copy is incomplete. '
+              + (offline.cities.length && offline.cities.length < tourList.length
+                ? 'It contains only ' + offline.cities.join(' and ') + '. ' : '')
+              + 'Save again while you are online to store all tours.'}</p>` : null}
+          ${saveError ? html`<p className="wt-status">${saveError}</p>` : null}
         </div>
 
         <div>
@@ -1092,6 +1219,7 @@ function App() {
             return html`<${Stop} key=${s.wikidata || i} stop=${s} index=${i}
                                  active=${active === i}
                                  distance=${here ? TC.haversine([here.lat, here.lon], s.coord) : null}
+                                 accuracy=${accuracy} stale=${stale}
                                  onPick=${pick}
                                  innerRef=${function (el) { cardRefs.current[i] = el; }}/>`;
           })}
