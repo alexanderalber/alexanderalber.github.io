@@ -607,7 +607,8 @@ const ENG = {
   // the 1 px stamp spacing floor and the rim falloff both break the
   // proportionality between footprint area and deposit.
   // Calibrated on the size-24 round brush at full pressure with every toggle
-  // on: the charge is spent (< 0.01) after ~4400 px of stroke, as before.
+  // on: the charge is spent (< 0.01) after ~4300 px of stroke, at any mouse
+  // report rate, because the stamp spacing carries over between segments.
   // The paint stops flowing earlier than that now, at ~2400 px instead of
   // ~3400: consumption follows the deposit, the deposit fades with the
   // charge below MODEL.depositKnee, so the last tenth of the charge is spent
@@ -761,6 +762,13 @@ function createEngine(w, h, opts) {
   const sKey = new Uint8Array(P);
   const sPick = new Float64Array(P);
 
+  // Which stroke last laid paint on a pixel. With wet smearing off, a stroke
+  // dries foreign wet paint the moment it first covers it, while its own fresh
+  // paint keeps building up in one wet layer. One byte per pixel; 0 means no
+  // stroke was ever announced with beginStroke, and then nothing is dried.
+  const strokeOf = new Uint8Array(wh);
+  let strokeId = 0;
+
   // wet-mix K,S of a pixel's wetC bytes, normalized by their sum
   function mixWetInto(i) {
     let total = 0;
@@ -804,6 +812,30 @@ function createEngine(w, h, opts) {
     for (let p = 0; p < P; p++) sKey[p] = wetC[p * wh + i];
   }
 
+  // Bake one pixel's wet layer into its dry layer. Strokes are locally
+  // uniform, so the previous pixel's wet mix is reused where it matches. The
+  // key is shared with compositeRect: callers reset dryKeyValid before a run.
+  let dryKeyValid = false;
+  function dryPixel(i) {
+    const T = wetT[i];
+    if (T === 0) return;
+    if (!dryKeyValid || !sameWetKey(i)) {
+      mixWetInto(i);
+      naiveTopInto(i, sTop);
+      storeWetKey(i);
+      dryKeyValid = true;
+    }
+    for (let b = 0; b < BANDS; b++) sSub[b] = dryR[b * wh + i] / 65535;
+    _kmInto(sK, sS, T / ENG.T_SCALE, sSub, sR);
+    for (let b = 0; b < BANDS; b++) dryR[b * wh + i] = Math.round(sR[b] * 65535);
+    const a = wetAlpha(T);
+    for (let c = 0; c < 3; c++) {
+      dryN[c * wh + i] = Math.round(a * sTop[c] + (1 - a) * dryN[c * wh + i]);
+    }
+    wetT[i] = 0;
+    for (let p = 0; p < P; p++) wetC[p * wh + i] = 0;
+  }
+
   function clampRect(rect) {
     const x0 = Math.max(0, Math.floor(rect.x));
     const y0 = Math.max(0, Math.floor(rect.y));
@@ -840,7 +872,28 @@ function createEngine(w, h, opts) {
         // (entries mature into carried after CARRY_LAG_SIZE * size travel)
         _travel: 0,
         _pending: [],
+        // travel in px left until the next stamp is due (see beginStroke)
+        _gap: 0,
       };
+    },
+
+    // Call when the brush touches down, before the first stampSegment. The
+    // first stamp then lands right at the start, so a single click leaves a
+    // dab. All later segments continue the stamp spacing where the previous
+    // one stopped. Restarting it per segment would tie the amount of paint to
+    // how often the mouse reports.
+    beginStroke(brush) {
+      brush._gap = 0;
+      if (strokeId === 255) { strokeOf.fill(0); strokeId = 0; }
+      strokeId++;
+    },
+
+    // Forget paint lifted off the canvas or the palette.
+    dropCarry(brush) {
+      brush.carried.amount = 0;
+      brush.carried.concs.fill(0);
+      brush._travel = 0;
+      brush._pending = [];
     },
 
     reloadBrush(brush, concs) {
@@ -927,7 +980,10 @@ function createEngine(w, h, opts) {
       const spacing = stampSpacing(radius, pressure);
       const carried = brush.carried;
 
-      const stampRad = rEff + 1;
+      // bristle discs reach beyond the round footprint (up to 1.13 x rEff)
+      const stampRad = (toggles.bristles
+        ? rEff * (ENG.BRISTLE_SPREAD + ENG.BRISTLE_SUBR) : rEff) + 1;
+      dryKeyValid = false;
       // capacity: a bigger brush holds more paint (see DEPLETE_SIZE_REF)
       const cap = Math.pow(brush.size / ENG.DEPLETE_SIZE_REF, ENG.DEPLETE_SIZE_EXP);
       const volScaled = ENG.DEPLETE_VOL_SCALE / cap;
@@ -1009,6 +1065,11 @@ function createEngine(w, h, opts) {
         if (effSum <= 0) return;
         const dT = Math.round(baseDep * pressure * ds * brush.dilution * cov * wgt * depScale);
         if (dT <= 0) return;
+        if (strokeOf[i] !== strokeId) {
+          // smearing off: what lies here from earlier strokes counts as dry
+          if (!toggles.wetdry) dryPixel(i);
+          strokeOf[i] = strokeId;
+        }
         const oldT = wetT[i];
         let sum = 0;
         for (let p = 0; p < P; p++) {
@@ -1091,7 +1152,11 @@ function createEngine(w, h, opts) {
           ds = 1; dryTh = 0; dryF = 0;
         }
         const wcRef = waterBrush ? ENG.WATER_FULL : ENG.CARRIED_CAP;
-        const wc = Math.min(carried.amount, wcRef) / wcRef * ENG.CARRY_TINT;
+        // With smearing off, lifted paint must not tint the stroke: nothing
+        // would ever replace it, so it would stay on the brush for good. A
+        // water brush still lays down the stock it holds.
+        const wc = toggles.wetdry || waterBrush
+          ? Math.min(carried.amount, wcRef) / wcRef * ENG.CARRY_TINT : 0;
         offerVol = 0;
         capLost = 0;
         laidVol = 0;
@@ -1163,9 +1228,10 @@ function createEngine(w, h, opts) {
         return true;
       }
 
-      for (let d = 0; d <= len || d === 0; d += spacing) {
+      let d = brush._gap;
+      for (; d <= len; d += spacing) {
         const cx = x0 + ux * d, cy = y0 + uy * d;
-        if (!grow(cx, cy)) { if (len === 0) break; continue; }
+        if (!grow(cx, cy)) continue;
         stepState(brush._travel + d);
         if (offs) {
           for (let k = 0; k < offs.length; k++) {
@@ -1186,8 +1252,8 @@ function createEngine(w, h, opts) {
         }
         stepConsume();
         queuePickup(brush._travel + d);
-        if (len === 0) break;
       }
+      brush._gap = d - len;
       brush._travel += len;
 
       if (minX === Infinity) return null;
@@ -1197,29 +1263,9 @@ function createEngine(w, h, opts) {
     dryRect(rect) {
       const r = clampRect(rect);
       if (!r) return;
-      let keyValid = false;
+      dryKeyValid = false;
       for (let y = r.y; y < r.y + r.h; y++) {
-        for (let x = r.x; x < r.x + r.w; x++) {
-          const i = y * w + x;
-          const T = wetT[i];
-          if (T === 0) continue;
-          // strokes are locally uniform: reuse the previous pixel's wet mix
-          if (!keyValid || !sameWetKey(i)) {
-            mixWetInto(i);
-            naiveTopInto(i, sTop);
-            storeWetKey(i);
-            keyValid = true;
-          }
-          for (let b = 0; b < BANDS; b++) sSub[b] = dryR[b * wh + i] / 65535;
-          _kmInto(sK, sS, T / ENG.T_SCALE, sSub, sR);
-          for (let b = 0; b < BANDS; b++) dryR[b * wh + i] = Math.round(sR[b] * 65535);
-          const a = wetAlpha(T);
-          for (let c = 0; c < 3; c++) {
-            dryN[c * wh + i] = Math.round(a * sTop[c] + (1 - a) * dryN[c * wh + i]);
-          }
-          wetT[i] = 0;
-          for (let p = 0; p < P; p++) wetC[p * wh + i] = 0;
-        }
+        for (let x = r.x; x < r.x + r.w; x++) dryPixel(y * w + x);
       }
     },
 
@@ -1363,6 +1409,36 @@ function createEngine(w, h, opts) {
       return { tiles, bytes };
     },
 
+    // Every tile that differs from blank paper, in the snapshotTiles format:
+    // the undo record for clear(). Blank tiles are left out, because clear()
+    // does not change them and a sketch then costs little memory.
+    snapshotPainted() {
+      const TS = ENG.TILE;
+      const blankR = Array.from(paper, (v) => Math.round(v * 65535));
+      function painted(x, y) {
+        const x1 = Math.min(w, x + TS), y1 = Math.min(h, y + TS);
+        for (let py = y; py < y1; py++) {
+          for (let i = py * w + x; i < py * w + x1; i++) {
+            if (wetT[i] !== 0) return true;
+            for (let b = 0; b < BANDS; b++) if (dryR[b * wh + i] !== blankR[b]) return true;
+            for (let c = 0; c < 3; c++) if (dryN[c * wh + i] !== paperRgb[c]) return true;
+          }
+        }
+        return false;
+      }
+      const tiles = [];
+      let bytes = 0;
+      for (let y = 0; y < h; y += TS) {
+        for (let x = 0; x < w; x += TS) {
+          if (!painted(x, y)) continue;
+          const s = engine.snapshotTiles({ x, y, w: 1, h: 1 });
+          tiles.push(s.tiles[0]);
+          bytes += s.bytes;
+        }
+      }
+      return { tiles, bytes };
+    },
+
     restoreTiles(snap) {
       if (!snap || !snap.tiles.length) return null;
       let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -1390,7 +1466,10 @@ function createEngine(w, h, opts) {
       return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
     },
 
-    dipFrom(src, x, y, r, brush) {
+    // Load the brush from a puddle in another engine. Paint still on the
+    // brush, including what it lifted off the canvas, blends in as in dipTube
+    // and the carried pool is emptied. clean=true loads the pure puddle color.
+    dipFrom(src, x, y, r, brush, clean) {
       const sw = src.w, sh = src.h, swh = sw * sh;
       const sWetT = src.wetT, sWetC = src.wetC;
       const px0 = Math.max(0, Math.ceil(x - r));
@@ -1421,6 +1500,8 @@ function createEngine(w, h, opts) {
       let bSum = 0;
       for (let p = 0; p < P; p++) bSum += brush.concs[p];
       let nSum = 0;
+      const carried = brush.carried;
+      const wc = Math.min(carried.amount, ENG.CARRIED_CAP) / ENG.CARRIED_CAP * ENG.CARRY_TINT;
       // `source` is the puddle's own color, before it is blended with whatever
       // was already on the brush. The caller needs it to answer "what pot did
       // this brush last come out of", which the resulting brush color cannot:
@@ -1429,12 +1510,14 @@ function createEngine(w, h, opts) {
       for (let p = 0; p < P; p++) {
         const avg = sumC[p] / sumT;
         source[p] = avg;
-        const v = bSum > 0 ? brush.concs[p] * (1 - wNew) + avg * wNew : avg;
+        const old = brush.concs[p] * (1 - wc) + carried.concs[p] * wc;
+        const v = !clean && bSum > 0 ? old * (1 - wNew) + avg * wNew : avg;
         brush.concs[p] = v;
         nSum += v;
       }
       if (nSum > 0) for (let p = 0; p < P; p++) brush.concs[p] /= nSum;
       brush.charge = Math.min(1, brush.charge + picked / ENG.DIP_CHARGE_SCALE);
+      engine.dropCarry(brush);
       return { x: px0, y: py0, w: px1 - px0 + 1, h: py1 - py0 + 1, source };
     },
   };
@@ -1464,13 +1547,16 @@ function createEngine(w, h, opts) {
       { key: 'grain', label: 'Paper grain',
         tip: 'Off: smooth paper without tooth. Repaints the whole picture.' },
       { key: 'wetdry', label: 'Wet smearing',
-        tip: 'Off: fresh paint covers wet paint without smearing it. Affects new strokes only.' },
+        tip: 'Off: fresh paint covers wet paint without smearing it, and a water brush has nothing to move. Affects new strokes only.' },
       { key: 'bristles', label: 'Bristles',
         tip: 'Off: the brush is one round dot instead of twelve bristles. Affects new strokes only.' },
       { key: 'dirty', label: 'Dirty brush',
         tip: 'On: a used brush keeps its old paint and mixes it into the next load. Rinse to get rid of it. Off: every tube loads a pure color.' },
     ];
-    const UNDO_MAX = 8; // strokes kept; each stroke holds full-state tiles, so keep it small
+    const UNDO_MAX = 8; // steps kept; each holds full-state tiles, so keep it small
+    // A step over the whole picture holds 33 bytes per pixel (53 MB at 1.6 MP).
+    // Beyond this total the oldest steps go first; the newest always stays.
+    const UNDO_MAX_BYTES = 200e6;
 
     const PIG_INDEX = {};
     PIGMENTS.forEach((p, i) => { PIG_INDEX[p.id] = i; });
@@ -1532,7 +1618,9 @@ function createEngine(w, h, opts) {
         let bSum = 0;
         for (let p = 0; p < b.concs.length; p++) bSum += b.concs[p];
         const ref = bSum > 0 ? ENG.CARRIED_CAP : ENG.WATER_FULL;
-        const wc = Math.min(b.carried.amount, ref) / ref * ENG.CARRY_TINT;
+        // with smearing off, lifted paint does not reach the picture
+        const wc = P.toggles.wetdry || bSum <= 0
+          ? Math.min(b.carried.amount, ref) / ref * ENG.CARRY_TINT : 0;
         const out = new Array(b.concs.length);
         for (let p = 0; p < b.concs.length; p++) {
           out[p] = b.concs[p] * (1 - wc) + b.carried.concs[p] * wc;
@@ -1556,6 +1644,17 @@ function createEngine(w, h, opts) {
         for (let p = 0; p < b.concs.length; p++) s += b.concs[p];
         return s;
       }
+
+      /* With wet smearing off, paint the brush lifted earlier (or on the
+         palette) neither shows in the swatches nor reaches the picture. Drop
+         it before a stroke or a load, so that it cannot come back later. The
+         lifted paint of a water brush is all it has, so that stays. */
+      function settleCarry(P) {
+        if (!P.toggles.wetdry && pigmentSum(P.brush) > 0) P.engine.dropCarry(P.brush);
+      }
+
+      // Every load that can blend goes in pure when the brush is washed first.
+      function loadsClean(P) { return P.rinseOnReload || !P.toggles.dirty; }
 
       /* Remember the paint the brush was last loaded FROM, so "Reload brush"
          can dip into it again. This is the pot, not the brush: pass the source
@@ -1591,13 +1690,14 @@ function createEngine(w, h, opts) {
 
       // full recomposite in ~64 px row bands spread over rAFs, so pigment/grain
       // flips and Dry stay responsive on large canvases
-      function recompositeAll(P) {
+      // sync=true finishes in this call, for the export
+      function recompositeAll(P, sync) {
         if (P.recomposeRaf) { cancelAnimationFrame(P.recomposeRaf); P.recomposeRaf = 0; }
         let y = 0;
         const step = () => {
           P.recomposeRaf = 0;
           const t0 = performance.now();
-          while (y < P.h && performance.now() - t0 < 12) {
+          while (y < P.h && (sync || performance.now() - t0 < 12)) {
             const bh = Math.min(64, P.h - y);
             const im = P.ctx.createImageData(P.w, bh);
             P.engine.compositeRect({ x: 0, y, w: P.w, h: bh }, P.toggles, im.data);
@@ -1624,6 +1724,17 @@ function createEngine(w, h, opts) {
           S.undo.tiles.push(t);
           S.undo.bytes += t.wetT.byteLength + t.wetC.byteLength + t.dryR.byteLength + t.dryN.byteLength;
         }
+      }
+
+      function pushUndo(P, rec) {
+        const st = P.undoStack;
+        st.push(rec);
+        let total = 0;
+        for (let i = 0; i < st.length; i++) total += st[i].bytes;
+        while (st.length > UNDO_MAX || (st.length > 1 && total > UNDO_MAX_BYTES)) {
+          total -= st.shift().bytes;
+        }
+        setUndoN(st.length);
       }
 
       /* ---- stroke pipeline ---- */
@@ -1686,6 +1797,8 @@ function createEngine(w, h, opts) {
         canvas.setPointerCapture(e.pointerId);
         // per-stroke bristle pattern
         P.brush.bristleSeed = (P.brush.bristleSeed + 1) | 0;
+        settleCarry(P);
+        P.engine.beginStroke(P.brush);
         const r = canvas.getBoundingClientRect();
         const sx = canvas.width / r.width, sy = canvas.height / r.height;
         const bx = (e.clientX - r.left) * sx, by = (e.clientY - r.top) * sy;
@@ -1727,9 +1840,7 @@ function createEngine(w, h, opts) {
         drainQueue(P, S); // flush the tail of the stroke
         P.stroke = null;
         if (S.undo.tiles.length) {
-          P.undoStack.push({ tiles: S.undo.tiles, bytes: S.undo.bytes });
-          while (P.undoStack.length > UNDO_MAX) P.undoStack.shift();
-          setUndoN(P.undoStack.length);
+          pushUndo(P, { tiles: S.undo.tiles, bytes: S.undo.bytes });
         }
         // status updates at stroke end only, never per frame
         setCharge(Math.round(P.brush.charge * 100));
@@ -1824,13 +1935,19 @@ function createEngine(w, h, opts) {
           return { x: (e.clientX - r.left) * canvas.width / r.width, y: (e.clientY - r.top) * canvas.height / r.height };
         }
         // Same stamp pipeline as the picture, with the palette overrides:
-        // dilution 1, pressure 1, and the brush scaled to the 2x buffer so it
-        // matches its on-screen size on the picture.
+        // dilution 1, pressure 1, and the brush scaled so it matches its
+        // on-screen size on the picture. Neither canvas has one buffer pixel
+        // per CSS pixel, so both scales count.
+        function palBrushSize(P) {
+          const pic = canvasRef.current;
+          const picScale = pic.getBoundingClientRect().width / pic.width;
+          return P.brush.size * picScale * canvas.width / canvas.getBoundingClientRect().width;
+        }
         function stamp(P, x0, y0, x1, y1) {
           const b = P.brush;
           const sd = b.dilution, ss = b.size;
           b.dilution = 1;
-          b.size = ss * PAL_SCALE;
+          b.size = palBrushSize(P);
           Q.engine.stampSegment(x0, y0, x1, y1, b, 1, palToggles(P));
           b.dilution = sd;
           b.size = ss;
@@ -1844,7 +1961,8 @@ function createEngine(w, h, opts) {
           if (!P || !e.isPrimary || e.button !== 0 || Q.stroke) return;
           const pt = toBuf(e);
           if (palMode === 'dip') {
-            const r = P.engine.dipFrom(Q.engine, pt.x, pt.y, P.brush.size, P.brush);
+            settleCarry(P);
+            const r = P.engine.dipFrom(Q.engine, pt.x, pt.y, palBrushSize(P) / 2, P.brush, loadsClean(P));
             if (r) {
               palRedraw(P, Q);
               setCharge(Math.round(P.brush.charge * 100));
@@ -1858,6 +1976,7 @@ function createEngine(w, h, opts) {
           }
           canvas.setPointerCapture(e.pointerId);
           Q.stroke = { id: e.pointerId, last: pt };
+          Q.engine.beginStroke(P.brush);
           stamp(P, pt.x, pt.y, pt.x, pt.y);
           redraw(P);
         }
@@ -1959,8 +2078,9 @@ function createEngine(w, h, opts) {
       function doReload() {
         const P = paintRef.current;
         if (!P) return;
+        settleCarry(P);
         if (P.srcWater) P.engine.rinseBrush(P.brush);
-        else P.engine.dipTube(P.brush, P.srcConcs, P.rinseOnReload || !P.toggles.dirty);
+        else P.engine.dipTube(P.brush, P.srcConcs, loadsClean(P));
         setCharge(100);
         bumpBrush();
       }
@@ -1973,9 +2093,10 @@ function createEngine(w, h, opts) {
       function loadTube(i) {
         const P = paintRef.current;
         if (!P) return;
-        P.engine.dipTube(P.brush, PIGMENTS.map((p, j) => (j === i ? 1 : 0)),
-          P.rinseOnReload || !P.toggles.dirty);
-        rememberLoad(P);
+        settleCarry(P);
+        const tube = PIGMENTS.map((p, j) => (j === i ? 1 : 0));
+        P.engine.dipTube(P.brush, tube, loadsClean(P));
+        rememberLoad(P, tube); // the tube, not the contaminated brush
         setCharge(100);
         bumpBrush();
       }
@@ -2013,9 +2134,11 @@ function createEngine(w, h, opts) {
         palRedraw(P, Q);
       }
 
+      // Dry and Clear do nothing during a stroke (the keyboard can reach them):
+      // the stroke's undo tiles would bring back paint from before.
       function doDry() {
         const P = paintRef.current;
-        if (!P) return;
+        if (!P || P.stroke) return;
         P.engine.dryAll();
         recompositeAll(P);
         // drying rewrites every wet pixel outside the recorded tiles' scope,
@@ -2026,11 +2149,12 @@ function createEngine(w, h, opts) {
 
       function doClear() {
         const P = paintRef.current;
-        if (!P) return;
+        if (!P || P.stroke) return;
+        const rec = P.engine.snapshotPainted();
+        if (!rec.tiles.length) return; // blank already
         P.engine.clear();
         recompositeAll(P);
-        P.undoStack = [];
-        setUndoN(0);
+        pushUndo(P, rec);
       }
 
       function doUndo() {
@@ -2038,7 +2162,9 @@ function createEngine(w, h, opts) {
         if (!P || P.stroke || !P.undoStack.length) return;
         const rec = P.undoStack.pop();
         const rect = P.engine.restoreTiles(rec);
-        if (rect) blit(P, rect);
+        // undoing Clear can touch the whole picture: repaint that in bands
+        if (rect && rect.w * rect.h > 4e5) recompositeAll(P);
+        else if (rect) blit(P, rect);
         setUndoN(P.undoStack.length);
         // note: brush charge is not part of the record; undo restores the
         // canvas, not the brush
@@ -2047,6 +2173,9 @@ function createEngine(w, h, opts) {
       function doExport() {
         const canvas = canvasRef.current;
         if (!canvas) return;
+        // a repaint may still be running in bands: finish it first
+        const P = paintRef.current;
+        if (P && P.recomposeRaf) recompositeAll(P, true);
         canvas.toBlob((blob) => {
           if (!blob) return;
           const a = document.createElement('a');
@@ -2183,13 +2312,14 @@ function createEngine(w, h, opts) {
                   onClick=${() => setRinse(false)}>Top up</button><button
                   className=${'lang-seg' + (rinseOnReload ? ' active' : '')} disabled=${!tog.dirty}
                   title=${tog.dirty
-                    ? 'Wash the brush before every dip, so a color always comes up pure. Applies to "Reload brush", right-click on the canvas and the tubes.'
+                    ? 'Wash the brush before every dip, so a color always comes up pure. Applies to "Reload brush", right-click on the canvas, the tubes and "Dip" on the palette.'
                     : '"Dirty brush" is off, so every load is already pure.'}
                   onClick=${() => setRinse(true)}>Rinse first</button></span>
               <button className="tool-btn tool-btn-sm" onClick=${doDry}
                 title="Dry all wet paint on the canvas at once, so new strokes no longer smear it. This clears the undo history.">Dry</button>
               <button className="tool-btn tool-btn-sm" onClick=${doUndo} disabled=${undoN === 0}>Undo</button>
-              <button className="tool-btn tool-btn-sm" onClick=${doClear}>Clear</button>
+              <button className="tool-btn tool-btn-sm" onClick=${doClear}
+                title="Remove all paint from the canvas. Undo brings it back.">Clear</button>
               <button className="tool-btn tool-btn-sm" onClick=${doExport}>${ToolIcons.el('download')}Export PNG</button>
             </div>
             <div className="tp-main">
