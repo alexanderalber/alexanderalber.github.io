@@ -153,7 +153,7 @@
   </main>
 
   <script id="iecore">
-  /* IMG-CORE-START -- pure geometry, no DOM/JSX; also runnable under Node for tests */
+  /* IMG-CORE-START -- pure geometry and pixel loops, no DOM/JSX; also runnable under Node for tests */
   var IMG = (function () {
     'use strict';
 
@@ -166,48 +166,197 @@
       return { x: lerp(topx, botx, v), y: lerp(topy, boty, v) };
     }
 
-    function det3(m) {
-      return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-           - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-           + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    /* ---------- pixel buffers (RGBA, straight alpha, as in ImageData) ---------- */
+
+    /* Size limits. work: loaded images, 16 megapixels (iOS refuses larger canvases).
+       out: result of a resize or perspective step. edge: longest side a GPU canvas takes. */
+    var LIMITS = { work: 16e6, out: 64e6, edge: 16384 };
+
+    /* factor <= 1 that brings w x h under both limits. q is the scale of a drag proxy:
+       the limits shrink with it, so the proxy is cut at the same place as the original. */
+    function fitScale(w, h, area, q) {
+      q = q || 1;
+      return Math.min(1, Math.sqrt(area * q * q / (w * h)), LIMITS.edge * q / Math.max(w, h));
+    }
+    function fitDims(w, h, area, q) {
+      var s = fitScale(w, h, area, q), r = s < 1 ? Math.floor : Math.round;
+      return { w: Math.max(1, r(w * s)), h: Math.max(1, r(h * s)) };
     }
 
-    /* solve M * x = b for a 3x3 system via Cramer's rule; null if singular */
-    function solve3(M, b) {
-      var det = det3(M);
-      if (Math.abs(det) < 1e-12) return null;
-      var out = [];
-      for (var k = 0; k < 3; k++) {
-        var Mk = [M[0].slice(), M[1].slice(), M[2].slice()];
-        Mk[0][k] = b[0]; Mk[1][k] = b[1]; Mk[2][k] = b[2];
-        out[k] = det3(Mk) / det;
+    /* Bilinear samples for one output row, written to dd from offset o on. fxs/fys are
+       source positions in pixel-centre coordinates (clamped to the edge), covs multiplies
+       the alpha, 0 skips the pixel. Colours are weighted by alpha. Otherwise the (usually
+       black) colour stored under fully transparent pixels bleeds into the visible edge.
+       Works on whole rows because a call per pixel would dominate the running time. */
+    function sampleRow(sd, w, h, fxs, fys, covs, n, dd, o) {
+      var mx = w - 1, my = h - 1, stride = w * 4;
+      for (var i = 0; i < n; i++, o += 4) {
+        var cov = covs[i];
+        if (!(cov > 0)) continue;
+        var fx = fxs[i], fy = fys[i];
+        fx = fx < 0 ? 0 : fx > mx ? mx : fx;
+        fy = fy < 0 ? 0 : fy > my ? my : fy;
+        var x0 = fx | 0, y0 = fy | 0, tx = fx - x0, ty = fy - y0;
+        var a = y0 * stride + x0 * 4, b = x0 < mx ? a + 4 : a;
+        var dn = y0 < my ? stride : 0, c = a + dn, d = b + dn;
+        var wd = tx * ty, wb = tx - wd, wc = ty - wd, wa = 1 - tx - wc;
+        var al = 255;
+        if ((sd[a + 3] & sd[b + 3] & sd[c + 3] & sd[d + 3]) !== 255) {
+          wa *= sd[a + 3]; wb *= sd[b + 3]; wc *= sd[c + 3]; wd *= sd[d + 3];
+          al = wa + wb + wc + wd;
+          if (!(al > 0)) continue;
+          wa /= al; wb /= al; wc /= al; wd /= al;
+        }
+        dd[o] = sd[a] * wa + sd[b] * wb + sd[c] * wc + sd[d] * wd;
+        dd[o + 1] = sd[a + 1] * wa + sd[b + 1] * wb + sd[c + 1] * wc + sd[d + 1] * wd;
+        dd[o + 2] = sd[a + 2] * wa + sd[b + 2] * wb + sd[c + 2] * wc + sd[d + 2] * wd;
+        dd[o + 3] = al * cov;
+      }
+    }
+
+    /* overlap weights of the source cells under each of the n output cells */
+    function boxSpans(from, n) {
+      var out = [], r = from / n;
+      for (var i = 0; i < n; i++) {
+        var a = i * r, b = (i + 1) * r;
+        var i0 = Math.floor(a + 1e-9), i1 = Math.max(i0 + 1, Math.min(from, Math.ceil(b - 1e-9))), wt = [];
+        for (var k = i0; k < i1; k++) wt.push((Math.min(b, k + 1) - Math.max(a, k)) / r);
+        out.push({ at: i0, wt: wt });
       }
       return out;
     }
 
-    /* affine [a,b,c,d,e,f] mapping src triangle -> dst triangle,
-       for ctx.setTransform: x' = a*x + c*y + e, y' = b*x + d*y + f */
-    function affineFromTriangle(s, d) {
-      var S = [[s[0].x, s[0].y, 1], [s[1].x, s[1].y, 1], [s[2].x, s[2].y, 1]];
-      var cx = solve3(S, [d[0].x, d[1].x, d[2].x]);
-      var cy = solve3(S, [d[0].y, d[1].y, d[2].y]);
-      if (!cx || !cy) return null;
-      return [cx[0], cy[0], cx[1], cy[1], cx[2], cy[2]];
+    /* Shrink by averaging every source pixel under an output pixel (dw <= sw, dh <= sh).
+       drawImage leaves the filter to the browser, and on a GPU it may read only four
+       pixels per output pixel. That gives moire, and a pixelated block then shows single
+       samples of what it is meant to hide. */
+    function areaShrink(sd, sw, sh, dw, dh) {
+      var out = new Uint8ClampedArray(dw * dh * 4);
+      var cols = boxSpans(sw, dw), rows = boxSpans(sh, dh);
+      var line = new Float64Array(dw * 4), acc = new Float64Array(dw * 4), have = -1;
+      function readLine(y) {
+        have = y;
+        for (var x = 0; x < dw; x++) {
+          var sp = cols[x], wt = sp.wt, p = (y * sw + sp.at) * 4;
+          var r = 0, g = 0, b = 0, a = 0;
+          for (var k = 0; k < wt.length; k++, p += 4) {
+            var wa = wt[k] * sd[p + 3];
+            r += sd[p] * wa; g += sd[p + 1] * wa; b += sd[p + 2] * wa; a += wa;
+          }
+          var o = x * 4;
+          line[o] = r; line[o + 1] = g; line[o + 2] = b; line[o + 3] = a;
+        }
+      }
+      for (var y = 0; y < dh; y++) {
+        acc.fill(0);
+        var row = rows[y];
+        for (var j = 0; j < row.wt.length; j++) {
+          if (have !== row.at + j) readLine(row.at + j);
+          for (var i = 0; i < acc.length; i++) acc[i] += line[i] * row.wt[j];
+        }
+        for (var x = 0; x < dw; x++) {
+          var q = x * 4, o = y * dw * 4 + q, al = acc[q + 3];
+          if (!(al > 0)) continue;
+          out[o] = acc[q] / al; out[o + 1] = acc[q + 1] / al; out[o + 2] = acc[q + 2] / al; out[o + 3] = al;
+        }
+      }
+      return out;
     }
 
-    /* nudge a triangle's vertices outward from its centroid by eps px,
-       so adjacent warp cells overlap slightly and seams disappear */
-    function inflate(tri, eps) {
-      var cx = (tri[0].x + tri[1].x + tri[2].x) / 3;
-      var cy = (tri[0].y + tri[1].y + tri[2].y) / 3;
-      return tri.map(function (p) {
-        var dx = p.x - cx, dy = p.y - cy, L = Math.hypot(dx, dy) || 1;
-        return { x: p.x + dx / L * eps, y: p.y + dy / L * eps };
-      });
+    /* ---------- bilinear corner warp, applied inversely ----------
+       P(u,v) = A + B u + C v + D u v. For every output pixel we solve for (u,v) instead
+       of drawing a mesh of clipped triangles: those need an overlap to hide their seams,
+       and the overlap shows as a grid as soon as the image is translucent.
+       Eliminating u leaves a quadratic in v whose root sqrt(disc) is, up to sign, the
+       Jacobian determinant at that solution. A convex quad has one sign throughout, so
+       it needs one root. A folded quad can cover a pixel twice and gets both tried. */
+
+    /* +1 / -1 for a convex quad (sign = orientation), 0 if concave, twisted or flat */
+    function quadConvex(c) {
+      var sign = 0;
+      for (var i = 0; i < 4; i++) {
+        var a = c[i], b = c[(i + 1) % 4], d = c[(i + 2) % 4];
+        var z = (b.x - a.x) * (d.y - b.y) - (b.y - a.y) * (d.x - b.x);
+        if (Math.abs(z) < 1e-6) return 0;
+        if (sign && (z > 0 ? 1 : -1) !== sign) return 0;
+        sign = z > 0 ? 1 : -1;
+      }
+      return sign;
+    }
+
+    /* Size to shrink a source to before warping it into the quad c, in powers of two.
+       The bilinear sample reads 2 x 2 pixels, which is only enough down to half size. */
+    function warpSourceDims(sw, sh, c) {
+      var side = function (a, b) { return Math.hypot(b.x - a.x, b.y - a.y); };
+      var halve = function (n, len) {
+        while (n > 1 && n >= 2 * Math.max(1, len) - 1e-6) n /= 2;
+        return Math.max(1, Math.round(n));
+      };
+      return {
+        w: halve(sw, Math.max(side(c[0], c[1]), side(c[3], c[2]))),
+        h: halve(sh, Math.max(side(c[0], c[3]), side(c[1], c[2])))
+      };
+    }
+
+    /* Warp sd (sw x sh) into the quad c on a W x H frame. Returns only the covered box
+       {x, y, w, h, data}, or null if nothing is visible. Edges are antialiased by the
+       distance to them in output pixels; the undistorted quad reproduces the source. */
+    function warpPixels(sd, sw, sh, c, W, H) {
+      var xs = c.map(function (p) { return p.x; }), ys = c.map(function (p) { return p.y; });
+      var bx = Math.max(0, Math.floor(Math.min.apply(null, xs) - 0.5));
+      var by = Math.max(0, Math.floor(Math.min.apply(null, ys) - 0.5));
+      var bw = Math.min(W, Math.ceil(Math.max.apply(null, xs) + 0.5)) - bx;
+      var bh = Math.min(H, Math.ceil(Math.max.apply(null, ys) + 0.5)) - by;
+      if (!(bw > 0) || !(bh > 0)) return null;
+      var dd = new Uint8ClampedArray(bw * bh * 4);
+      var Ax = c[0].x, Ay = c[0].y;
+      var Bx = c[1].x - Ax, By = c[1].y - Ay, Cx = c[3].x - Ax, Cy = c[3].y - Ay;
+      var Dx = c[2].x - c[1].x - Cx, Dy = c[2].y - c[1].y - Cy;
+      var a2 = Cy * Dx - Cx * Dy, CB = Cx * By - Cy * Bx;
+      var conv = quadConvex(c), first = conv || 1, last = conv || -1;
+      // upper bounds of the edge lengths |Pu| and |Pv| anywhere in the quad
+      var eMax = Math.abs(Bx) + Math.abs(By) + Math.abs(Dx) + Math.abs(Dy);
+      var fMax = Math.abs(Cx) + Math.abs(Cy) + Math.abs(Dx) + Math.abs(Dy);
+      var fxs = new Float64Array(bw), fys = new Float64Array(bw), covs = new Float64Array(bw);
+      for (var y = 0; y < bh; y++) {
+        var qy = by + y + 0.5 - Ay;
+        covs.fill(0);
+        for (var x = 0; x < bw; x++) {
+          var qx = bx + x + 0.5 - Ax;
+          var a1 = qx * Dy - qy * Dx - CB, a0 = qx * By - qy * Bx;
+          var disc = a1 * a1 - 4 * a2 * a0;
+          if (!(disc > 0)) continue;
+          var s = Math.sqrt(disc), cov = 0, u = 0, v = 0;
+          for (var g = first; ; g = last) {
+            // two forms of the same root; this picks the one without cancellation
+            var vv = g * a1 > 0 ? -2 * a0 / (a1 + g * s) : (g * s - a1) / (2 * a2);
+            var ex = Bx + Dx * vv, ey = By + Dy * vv;
+            var uu = ex * ex > ey * ey ? (qx - Cx * vv) / ex : (qy - Cy * vv) / ey;
+            if (conv && s * uu >= fMax && s * (1 - uu) >= fMax && s * vv >= eMax && s * (1 - vv) >= eMax) {
+              cov = 1; u = uu; v = vv;       // safely inside, which is nearly every pixel
+              break;
+            }
+            // image pixels per unit of u and v, measured perpendicular to the edges
+            // (Math.hypot is many times slower than sqrt, and this runs per pixel)
+            var fx = Cx + Dx * uu, fy = Cy + Dy * uu;
+            var gu = s / Math.sqrt(fx * fx + fy * fy), gv = s / Math.sqrt(ex * ex + ey * ey);
+            var cu = Math.min(1, uu * gu + 0.5) + Math.min(1, (1 - uu) * gu + 0.5) - 1;
+            var cv = Math.min(1, vv * gv + 0.5) + Math.min(1, (1 - vv) * gv + 0.5) - 1;
+            if (cu > 0 && cv > 0) {
+              var k = cu * cv;
+              if (k > cov + 1e-9 || (k > cov - 1e-9 && uu > u)) { cov = k; u = uu; v = vv; }
+            }
+            if (g === last) break;
+          }
+          fxs[x] = u * sw - 0.5; fys[x] = v * sh - 0.5; covs[x] = cov;
+        }
+        sampleRow(sd, sw, sh, fxs, fys, covs, bw, dd, y * bw * 4);
+      }
+      return { x: bx, y: by, w: bw, h: bh, data: dd };
     }
 
     /* ---------- projective (homography) geometry, used by the perspective op ----------
-       The corner warp above is a FORWARD BILINEAR map: it stretches the source rectangle
+       The corner warp above is a BILINEAR map: it stretches the source rectangle
        into the dragged quad, and straight lines through the interior do not stay straight.
        That is fine for free distortion but wrong for pulling a perspective out of a photo,
        where the whole point is that the facade's mullions have to end up straight.
@@ -257,6 +406,25 @@
       var w = H[6] * x + H[7] * y + H[8];
       if (Math.abs(w) < 1e-12) w = 1e-12;
       return { x: (H[0] * x + H[1] * y + H[2]) / w, y: (H[3] * x + H[4] * y + H[5]) / w };
+    }
+
+    /* fill dd (ow x oh) by looking up each pixel through H (output -> source). Pixels that
+       fall outside the source stay transparent. */
+    function projectPixels(sd, w, h, H, dd, ow, oh) {
+      var fxs = new Float64Array(ow), fys = new Float64Array(ow), covs = new Float64Array(ow);
+      for (var y = 0; y < oh; y++) {
+        var yc = y + 0.5;
+        covs.fill(0);
+        for (var x = 0; x < ow; x++) {
+          var xc = x + 0.5;
+          var wq = H[6] * xc + H[7] * yc + H[8];
+          var sx = (H[0] * xc + H[1] * yc + H[2]) / wq - 0.5;
+          var sy = (H[3] * xc + H[4] * yc + H[5]) / wq - 0.5;
+          if (!(sx >= -1 && sy >= -1 && sx <= w && sy <= h)) continue;
+          fxs[x] = sx; fys[x] = sy; covs[x] = 1;
+        }
+        sampleRow(sd, w, h, fxs, fys, covs, ow, dd, y * ow * 4);
+      }
     }
 
     /* --- aspect ratio of the real-world rectangle behind a photographed quad ---
@@ -354,9 +522,11 @@
     /* Output size for a perspective op. `mode` is 'auto' (estimate from perspective),
        'source' (keep the input image's ratio) or a positive number (explicit w/h).
        The pixel count follows the quad's mean side lengths, so a small marked area
-       does not blow up into a huge canvas. Always returns integers >= 1. */
+       does not blow up into a huge canvas. Always returns integers >= 1. A quad that is
+       not convex has no straightened version; the step is then skipped. */
     function perspectiveDims(op, w, h) {
       var c = op.corners, ms = quadMeanSides(c);
+      if (!quadConvex(c)) return { w: w, h: h };
       var ar;
       if (op.aspect === 'source') ar = w / h;
       else if (typeof op.aspect === 'number' && op.aspect > 0) ar = op.aspect;
@@ -367,9 +537,7 @@
       // preserve the quad's area: w*h = ms.w*ms.h, w/h = ar
       var area = Math.max(1, ms.w * ms.h);
       var ow = Math.sqrt(area * ar), oh = ow / ar;
-      var cap = 6000;                                  // keep the canvas allocatable
-      var s = Math.min(1, cap / Math.max(ow, oh));
-      return { w: Math.max(1, Math.round(ow * s)), h: Math.max(1, Math.round(oh * s)) };
+      return fitDims(ow, oh, LIMITS.out, op.q);
     }
 
     /* clamp an integer crop rect to the bounds of a w x h canvas */
@@ -381,12 +549,109 @@
       return { x: x, y: y, w: rw, h: rh };
     }
 
+    function rectOutside(r, w, h) { return r.x >= w || r.y >= h || r.x + r.w <= 0 || r.y + r.h <= 0; }
+
+    /* The rect a crop step really cuts. An earlier step may have shrunk the image since
+       the crop was drawn: a rect that no longer touches it moves back inside, and a fixed
+       ratio is kept when the image border cuts the rect. */
+    function cropRect(op, w, h) {
+      var r = op.rect;
+      if (rectOutside(r, w, h)) r = { x: Math.max(0, Math.min(r.x, w - r.w)), y: Math.max(0, Math.min(r.y, h - r.h)), w: r.w, h: r.h };
+      var c = clampRect(r, w, h);
+      if (op.ar && (c.w < Math.round(r.w) || c.h < Math.round(r.h))) {
+        var cw = Math.min(c.w, c.h * op.ar);
+        c.w = Math.max(1, Math.round(cw)); c.h = Math.max(1, Math.round(cw / op.ar));
+      }
+      return c;
+    }
+
+    /* rect spanned from a fixed corner to the pointer, inside w x h. ar > 0 fixes w/h,
+       and the rect is then in whole pixels so that rounding cannot break the ratio. */
+    function dragRect(anchor, p, ar, w, h) {
+      var ax = Math.max(0, Math.min(anchor.x, w)), ay = Math.max(0, Math.min(anchor.y, h));
+      var min = Math.max(1, Math.min(4, Math.floor(Math.min(w, h) / 4)));
+      var sx = p.x >= ax ? 1 : -1, sy = p.y >= ay ? 1 : -1;
+      if ((sx > 0 ? w - ax : ax) < min) sx = -sx;
+      if ((sy > 0 ? h - ay : ay) < min) sy = -sy;
+      var roomW = sx > 0 ? w - ax : ax, roomH = sy > 0 ? h - ay : ay;
+      var rw = Math.min(roomW, Math.max(min, (p.x - ax) * sx)), rh = Math.min(roomH, Math.max(min, (p.y - ay) * sy));
+      if (!ar) return { x: sx > 0 ? ax : ax - rw, y: sy > 0 ? ay : ay - rh, w: rw, h: rh };
+      rw = Math.min(Math.max(rw, rh * ar), roomW, roomH * ar);
+      rh = Math.max(1, Math.round(rw / ar)); rw = Math.max(1, Math.round(rw));
+      return {
+        x: Math.max(0, Math.min(Math.round(sx > 0 ? ax : ax - rw), w - rw)),
+        y: Math.max(0, Math.min(Math.round(sy > 0 ? ay : ay - rh), h - rh)), w: rw, h: rh
+      };
+    }
+
+    function clampPoint(p, box) {
+      return { x: Math.max(box.x, Math.min(p.x, box.x + box.w)), y: Math.max(box.y, Math.min(p.y, box.y + box.h)) };
+    }
+
+    /* Output of a resize step. With the lock on, the side the user set last (op.by)
+       leads and the other follows the CURRENT input, so an earlier step that changes
+       the shape does not leave the picture distorted. */
+    function resizeDims(op, w, h) {
+      var ow = Math.max(1e-6, op.w), oh = Math.max(1e-6, op.h);
+      if (op.lock) { if (op.by === 'h') ow = oh * w / h; else oh = ow * h / w; }
+      return fitDims(ow, oh, LIMITS.out, op.q);
+    }
+
+    /* whole-number magnification for images too small to work on at their own size */
+    function tinyZoom(w, h) { return Math.max(1, Math.floor(240 / Math.max(w, h))); }
+
+    /* Guide lines from ops[0..upto-1] as they lie in the input of ops[upto]. Flips and
+       rotations carry them along. A step that cuts or reshapes the frame drops them, and
+       they are only shown while the frame has the size they were drawn for. */
+    function guidesAt(sw, sh, ops, upto) {
+      var lines = [], w = sw, h = sh;
+      for (var i = 0; i < upto && i < ops.length; i++) {
+        var op = ops[i];
+        if (!op.enabled) continue;
+        if (op.type === 'guides') {
+          (op.lines || []).forEach(function (L) { lines.push({ axis: L.axis, t: L.t, w: w, h: h }); });
+          continue;
+        }
+        var d = opDims(op, w, h), q = op.type === 'rotate' ? ((op.quarter % 4) + 4) % 4 : 0;
+        if (op.type === 'perspective' || (op.type === 'crop' && (d.w !== w || d.h !== h))) lines = [];
+        else if (op.type === 'flip') {
+          lines = lines.map(function (L) { return (L.axis === 'v') === (op.axis === 'h') ? { axis: L.axis, t: 1 - L.t, w: L.w, h: L.h } : L; });
+        }
+        for (var k = 0; k < q; k++) {      // one clockwise quarter turn at a time
+          lines = lines.map(function (L) { return L.axis === 'v' ? { axis: 'h', t: L.t, w: L.w, h: L.h } : { axis: 'v', t: 1 - L.t, w: L.w, h: L.h }; });
+        }
+        w = d.w; h = d.h;
+      }
+      return lines.filter(function (L) { return L.w === w && L.h === h; })
+        .map(function (L) { return { axis: L.axis, t: L.t }; });
+    }
+
+    /* Undo entries hold the image they belong to. Keep the newest `max` entries and at
+       most `images` different images, because each one can take 64 MB. */
+    function trimHistory(past, max, images) {
+      var seen = [], i = past.length;
+      while (i > 0 && past.length - i < max) {
+        var s = past[i - 1].source;
+        if (seen.indexOf(s) < 0) { if (seen.length === images) break; seen.push(s); }
+        i--;
+      }
+      return past.slice(i);
+    }
+
+    /* true for fields with their own text editing, where Ctrl+Z and paste belong to the
+       field. Sliders, checkboxes, colours and selects have no text to undo. */
+    function isTextField(el) {
+      if (!el || !el.tagName) return false;
+      if (el.tagName === 'TEXTAREA') return true;
+      return el.tagName === 'INPUT' && !/^(range|checkbox|radio|color|file|button|submit|reset)$/.test(el.type || 'text');
+    }
+
     /* analytic output dimensions of one op given its input dims (no pixels touched) */
     function opDims(op, w, h) {
       if (!op.enabled) return { w: w, h: h };
       if (op.type === 'rotate') return (((op.quarter % 4) + 4) % 4) % 2 === 1 ? { w: h, h: w } : { w: w, h: h };
-      if (op.type === 'crop') { var c = clampRect(op.rect, w, h); return { w: c.w, h: c.h }; }
-      if (op.type === 'resize') return { w: Math.max(1, Math.round(op.w)), h: Math.max(1, Math.round(op.h)) };
+      if (op.type === 'crop') { var c = cropRect(op, w, h); return { w: c.w, h: c.h }; }
+      if (op.type === 'resize') return resizeDims(op, w, h);
       if (op.type === 'perspective') return perspectiveDims(op, w, h);
       // guides are a viewing aid only: they never touch pixels and never change dims
       return { w: w, h: h }; // flip, warp, stroke, text, pixelate, guides all preserve dims
@@ -402,8 +667,11 @@
     }
 
     return {
-      lerp: lerp, bilinearPoint: bilinearPoint, det3: det3, solve3: solve3,
-      affineFromTriangle: affineFromTriangle, inflate: inflate,
+      lerp: lerp, bilinearPoint: bilinearPoint,
+      LIMITS: LIMITS, fitScale: fitScale, fitDims: fitDims, areaShrink: areaShrink,
+      quadConvex: quadConvex, warpSourceDims: warpSourceDims, warpPixels: warpPixels, projectPixels: projectPixels,
+      rectOutside: rectOutside, cropRect: cropRect, dragRect: dragRect, clampPoint: clampPoint,
+      resizeDims: resizeDims, tinyZoom: tinyZoom, guidesAt: guidesAt, trimHistory: trimHistory, isTextField: isTextField,
       solveN: solveN, homography: homography, applyH: applyH,
       rectAspect: rectAspect, quadMeanSides: quadMeanSides, perspectiveDims: perspectiveDims,
       clampRect: clampRect, opDims: opDims, dimsUpTo: dimsUpTo
@@ -418,14 +686,11 @@
     const { useState, useRef, useEffect, useMemo, useCallback } = React;
     const html = htm.bind(React.createElement);
 
-    const WORKING_MAX = 4096;          // longest edge; larger uploads are downscaled
-    const WARP_GRID = 20;              // subdivisions per axis for the bilinear warp
-    // While a corner is being dragged we redraw on every pointermove, so the full-res
-    // path (a 4096px image through 2*20*20 clipped drawImage calls) is far too slow on
-    // phone GPUs. During a drag we render a downscaled proxy through a coarser grid and
-    // only go back to full quality on pointerup.
-    const DRAG_MAX = 1100;             // longest edge of the proxy used while dragging
-    const DRAG_WARP_GRID = 7;          // warp subdivisions while dragging
+    // While a handle is dragged we redraw on every pointermove, and the per-pixel warp and
+    // perspective loops are too slow for that at full size. During a drag we render a
+    // downscaled proxy and only go back to full quality on pointerup.
+    const DRAG_MAX = 900;              // longest edge of that proxy, about the width of the stage
+    const CANT_READ = 'Could not read this file as an image. PNG, JPEG and WebP always work. Most browsers cannot open HEIC or SVG here.';
     let OP_SEQ = 1;
     const uid = () => 'op' + (OP_SEQ++);
 
@@ -441,24 +706,36 @@
       return c;
     }
 
-    /* ---------- op application (pure: input canvas -> output canvas) ---------- */
-    function drawTriangle(ctx, img, src, dst) {
-      const m = IMG.affineFromTriangle(src, dst);
-      if (!m) return;
-      const d = IMG.inflate(dst, 0.6);
-      ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(d[0].x, d[0].y); ctx.lineTo(d[1].x, d[1].y); ctx.lineTo(d[2].x, d[2].y);
-      ctx.closePath(); ctx.clip();
-      ctx.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
-      ctx.drawImage(img, 0, 0);
-      ctx.restore();
+    const pixelsOf = c => c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    function canvasFrom(data, w, h) {
+      const c = newCanvas(w, h), ctx = c.getContext('2d');
+      const id = ctx.createImageData(w, h);
+      id.data.set(data);
+      ctx.putImageData(id, 0, 0);
+      return c;
     }
 
+    /* Warp a canvas into a quad on a w x h frame -> {canvas, x, y} or null. The source
+       pixels are the same on every frame of a drag, so they are kept per canvas: always
+       when shrunk (small then), at full size only for drag proxies. */
+    const warpSrc = new WeakMap();
+    function warpCanvas(img, corners, w, h, draft) {
+      const d = IMG.warpSourceDims(img.width, img.height, corners);
+      let s = warpSrc.get(img);
+      if (!s || s.w !== d.w || s.h !== d.h) {
+        const shrunk = d.w !== img.width || d.h !== img.height;
+        const px = pixelsOf(img);
+        s = { w: d.w, h: d.h, data: shrunk ? IMG.areaShrink(px, img.width, img.height, d.w, d.h) : px };
+        if (shrunk || draft) warpSrc.set(img, s);
+      }
+      const r = IMG.warpPixels(s.data, s.w, s.h, corners, w, h);
+      return r && { canvas: canvasFrom(r.data, r.w, r.h), x: r.x, y: r.y };
+    }
+
+    /* ---------- op application (pure: input canvas -> output canvas) ---------- */
     function applyOp(op, inC, draft) {
       if (!op.enabled) return inC;
       const w = inC.width, h = inC.height;
-      const grid = draft ? DRAG_WARP_GRID : WARP_GRID;
       switch (op.type) {
         case 'rotate': {
           const q = (((op.quarter % 4) + 4) % 4);
@@ -479,30 +756,29 @@
           return out;
         }
         case 'crop': {
-          const r = IMG.clampRect(op.rect, w, h);
+          const r = IMG.cropRect(op, w, h);
           const out = newCanvas(r.w, r.h);
           out.getContext('2d').drawImage(inC, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
           return out;
         }
         case 'resize': {
-          const ow = Math.max(1, Math.round(op.w)), oh = Math.max(1, Math.round(op.h));
-          const out = newCanvas(ow, oh); const ctx = out.getContext('2d');
+          const d = IMG.resizeDims(op, w, h);
+          if (d.w === w && d.h === h) return inC;
+          // shrink by averaging, leave only the enlarging direction to the browser
+          const sw = Math.min(w, d.w), sh = Math.min(h, d.h);
+          const small = sw < w || sh < h ? canvasFrom(IMG.areaShrink(pixelsOf(inC), w, h, sw, sh), sw, sh) : inC;
+          if (sw === d.w && sh === d.h) return small;
+          const out = newCanvas(d.w, d.h); const ctx = out.getContext('2d');
           ctx.imageSmoothingQuality = 'high';
-          ctx.drawImage(inC, 0, 0, ow, oh);
+          ctx.drawImage(small, 0, 0, d.w, d.h);
           return out;
         }
         case 'warp': {
-          const out = newCanvas(w, h); const ctx = out.getContext('2d');
-          const N = grid, c = op.corners;
-          for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
-            const u0 = i / N, u1 = (i + 1) / N, v0 = j / N, v1 = (j + 1) / N;
-            const s00 = { x: u0 * w, y: v0 * h }, s10 = { x: u1 * w, y: v0 * h },
-                  s11 = { x: u1 * w, y: v1 * h }, s01 = { x: u0 * w, y: v1 * h };
-            const d00 = IMG.bilinearPoint(c, u0, v0), d10 = IMG.bilinearPoint(c, u1, v0),
-                  d11 = IMG.bilinearPoint(c, u1, v1), d01 = IMG.bilinearPoint(c, u0, v1);
-            drawTriangle(ctx, inC, [s00, s10, s11], [d00, d10, d11]);
-            drawTriangle(ctx, inC, [s00, s11, s01], [d00, d11, d01]);
-          }
+          const c = op.corners;
+          if ([[0, 0], [w, 0], [w, h], [0, h]].every((p, i) => c[i].x === p[0] && c[i].y === p[1])) return inC;
+          const out = newCanvas(w, h);
+          const r = warpCanvas(inC, c, w, h, draft);
+          if (r) out.getContext('2d').drawImage(r.canvas, r.x, r.y);
           return out;
         }
         case 'perspective': {
@@ -517,43 +793,12 @@
           // H maps output (rectangle) -> input (the marked quad)
           const H = IMG.homography(
             [{ x: 0, y: 0 }, { x: ow, y: 0 }, { x: ow, y: oh }, { x: 0, y: oh }], c);
-          if (!H) return inC;                      // degenerate quad: leave the image alone
+          if (!H || !IMG.quadConvex(c)) return inC;   // no straightened version: leave the image alone
           const sctx = inC.getContext('2d', { willReadFrequently: true });
           const sd = sctx.getImageData(0, 0, w, h).data;
           const octx = out.getContext('2d');
           const od = octx.createImageData(ow, oh);
-          const dd = od.data;
-          const bilerp = !draft;                   // nearest neighbour while dragging
-          for (let y = 0; y < oh; y++) {
-            const yc = y + 0.5;
-            for (let x = 0; x < ow; x++) {
-              const xc = x + 0.5;
-              const wq = H[6] * xc + H[7] * yc + H[8];
-              const sx = (H[0] * xc + H[1] * yc + H[2]) / wq - 0.5;
-              const sy = (H[3] * xc + H[4] * yc + H[5]) / wq - 0.5;
-              const o = (y * ow + x) * 4;
-              if (sx < -1 || sy < -1 || sx > w || sy > h) continue;   // stays transparent
-              if (bilerp) {
-                const x0 = Math.floor(sx), y0 = Math.floor(sy);
-                const fx = sx - x0, fy = sy - y0;
-                for (let ch = 0; ch < 4; ch++) {
-                  let acc = 0;
-                  for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) {
-                    const px = Math.min(w - 1, Math.max(0, x0 + i));
-                    const py = Math.min(h - 1, Math.max(0, y0 + j));
-                    acc += sd[(py * w + px) * 4 + ch]
-                         * (i ? fx : 1 - fx) * (j ? fy : 1 - fy);
-                  }
-                  dd[o + ch] = acc;
-                }
-              } else {
-                const px = Math.min(w - 1, Math.max(0, Math.round(sx)));
-                const py = Math.min(h - 1, Math.max(0, Math.round(sy)));
-                const s = (py * w + px) * 4;
-                dd[o] = sd[s]; dd[o + 1] = sd[s + 1]; dd[o + 2] = sd[s + 2]; dd[o + 3] = sd[s + 3];
-              }
-            }
-          }
+          IMG.projectPixels(sd, w, h, H, od.data, ow, oh);
           octx.putImageData(od, 0, 0);
           return out;
         }
@@ -561,21 +806,10 @@
         case 'overlay': {
           const out = cloneCanvas(inC); const ctx = out.getContext('2d');
           const img = op.img; if (!img) return out;
-          const iw = img.width, ih = img.height, N = grid, c = op.corners;
-          // warp the overlay into a transparent temp canvas, then composite it once
-          // with the chosen opacity (avoids seam artifacts at low opacity)
-          const tmp = newCanvas(w, h); const tctx = tmp.getContext('2d');
-          for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
-            const u0 = i / N, u1 = (i + 1) / N, v0 = j / N, v1 = (j + 1) / N;
-            const s00 = { x: u0 * iw, y: v0 * ih }, s10 = { x: u1 * iw, y: v0 * ih },
-                  s11 = { x: u1 * iw, y: v1 * ih }, s01 = { x: u0 * iw, y: v1 * ih };
-            const d00 = IMG.bilinearPoint(c, u0, v0), d10 = IMG.bilinearPoint(c, u1, v0),
-                  d11 = IMG.bilinearPoint(c, u1, v1), d01 = IMG.bilinearPoint(c, u0, v1);
-            drawTriangle(tctx, img, [s00, s10, s11], [d00, d10, d11]);
-            drawTriangle(tctx, img, [s00, s11, s01], [d00, d11, d01]);
-          }
+          const r = warpCanvas(img, op.corners, w, h, draft);
+          if (!r) return out;
           ctx.globalAlpha = op.opacity == null ? 1 : op.opacity;
-          ctx.drawImage(tmp, 0, 0);
+          ctx.drawImage(r.canvas, r.x, r.y);
           return out;
         }
         case 'stroke': {
@@ -605,13 +839,15 @@
           return out;
         }
         case 'pixelate': {
+          if (IMG.rectOutside(op.rect, w, h)) return inC;
           const out = cloneCanvas(inC); const ctx = out.getContext('2d');
           const r = IMG.clampRect(op.rect, w, h);
           const block = Math.max(2, op.block);
           const sw = Math.max(1, Math.round(r.w / block)), sh = Math.max(1, Math.round(r.h / block));
-          const tmp = newCanvas(sw, sh);
-          tmp.getContext('2d').drawImage(inC, r.x, r.y, r.w, r.h, 0, 0, sw, sh);
+          const px = inC.getContext('2d').getImageData(r.x, r.y, r.w, r.h).data;
+          const tmp = canvasFrom(IMG.areaShrink(px, r.w, r.h, sw, sh), sw, sh);
           ctx.imageSmoothingEnabled = false;
+          ctx.clearRect(r.x, r.y, r.w, r.h);   // or the original shows through translucent blocks
           ctx.drawImage(tmp, 0, 0, sw, sh, r.x, r.y, r.w, r.h);
           return out;
         }
@@ -622,7 +858,7 @@
     /* fold ops over source -> array of intermediate canvases (states[i] = after op i)
        `prefix` (optional) supplies already-computed states for ops[0..prefix.length-1];
        during a drag only the selected op changes, so its inputs are recomputed once at
-       pointerdown instead of on every pointermove. `draft` selects the fast warp grid. */
+       pointerdown instead of on every pointermove. `draft` marks drag proxies, whose pixels are worth caching. */
     function computeStates(source, ops, prefix, draft) {
       const states = []; let cur = source.canvas;
       const reuse = prefix ? Math.min(prefix.length, ops.length) : 0;
@@ -636,7 +872,7 @@
     function scaleOps(ops, q) {
       if (q === 1) return ops;
       return ops.map(op => {
-        const o = { ...op };
+        const o = { ...op, q };           // q also scales the size limits, see fitScale
         if (op.corners) o.corners = op.corners.map(p => ({ x: p.x * q, y: p.y * q }));
         if (op.rect) o.rect = { x: op.rect.x * q, y: op.rect.y * q, w: op.rect.w * q, h: op.rect.h * q };
         if (op.paths) o.paths = op.paths.map(p => p.map(pt => ({ x: pt.x * q, y: pt.y * q })));
@@ -650,7 +886,7 @@
         if (op.type === 'stroke') o.size = op.size * q;
         if (op.type === 'pixelate') o.block = Math.max(2, op.block * q);
         if (op.type === 'overlay' && op.img) {
-          // the overlay bitmap is warped cell by cell too, so shrink it as well; cache
+          // the overlay bitmap is warped pixel by pixel too, so shrink it as well; cache
           // the proxy on the source op so a drag builds it once, not once per frame
           const want = Math.max(1, Math.round(Math.max(op.img.width, op.img.height) * q));
           if (!op._proxy || op._proxyFor !== want) {
@@ -699,10 +935,11 @@
       if (op.shadow) c.shadow = { ...op.shadow };
       return c;
     }
-    function opLabel(op) {
+    // dims (optional) = the step's real output size, for a resize that follows its input
+    function opLabel(op, dims) {
       if (op.type === 'rotate') return 'Rotate ' + ((((op.quarter % 4) + 4) % 4) * 90) + '°';
       if (op.type === 'flip') return 'Flip ' + (op.axis === 'h' ? 'horizontal' : 'vertical');
-      if (op.type === 'resize') return 'Resize ' + Math.round(op.w) + '×' + Math.round(op.h);
+      if (op.type === 'resize') return 'Resize ' + Math.round((dims || op).w) + '×' + Math.round((dims || op).h);
       if (op.type === 'guides') return 'Guides (' + (op.lines || []).length + ')';
       if (op.type === 'perspective') return 'Perspective';
       if (op.type === 'text') return 'Text “' + String(op.text).split('\n')[0].slice(0, 12) + '”';
@@ -711,8 +948,8 @@
     function makeOp(type, w, h) {
       const base = { id: uid(), type, enabled: true };
       switch (type) {
-        case 'crop': return { ...base, rect: { x: Math.round(w * .1), y: Math.round(h * .1), w: Math.round(w * .8), h: Math.round(h * .8) } };
-        case 'resize': return { ...base, w: w, h: h, lock: true };
+        case 'crop': return { ...base, ar: 0, rect: { x: Math.round(w * .1), y: Math.round(h * .1), w: Math.max(1, Math.round(w * .8)), h: Math.max(1, Math.round(h * .8)) } };
+        case 'resize': return { ...base, w: w, h: h, lock: true, by: 'w' };
         case 'warp': return { ...base, corners: [{ x: 0, y: 0 }, { x: w, y: 0 }, { x: w, y: h }, { x: 0, y: h }] };
         // start well inside the frame: the marked quad is a shape IN the image, not the
         // image's own outline, so an inset default says what to do without a sentence
@@ -722,7 +959,7 @@
                     { x: Math.round(w * .85), y: Math.round(h * .88) }, { x: Math.round(w * .15), y: Math.round(h * .82) }]
         };
         case 'guides': return { ...base, lines: [] };
-        case 'pixelate': return { ...base, rect: { x: Math.round(w * .3), y: Math.round(h * .3), w: Math.round(w * .4), h: Math.round(h * .4) }, block: Math.max(6, Math.round(Math.min(w, h) * .03)) };
+        case 'pixelate': return { ...base, rect: { x: Math.round(w * .3), y: Math.round(h * .3), w: Math.max(1, Math.round(w * .4)), h: Math.max(1, Math.round(h * .4)) }, block: Math.max(6, Math.round(Math.min(w, h) * .03)) };
         case 'stroke': return { ...base, size: Math.max(3, Math.round(h * .008)), color: '#ff3b30', opacity: 1, paths: [] };
         case 'text': return {
           ...base, x: Math.round(w * .1), y: Math.round(h * .1), text: 'Text',
@@ -742,7 +979,7 @@
 
     /* ============================================================ App ============================================================ */
     function App() {
-      const [source, setSource] = useState(null);   // {canvas,w,h,name}
+      const [source, setSource] = useState(null);   // {canvas,w,h,name,orig}; orig = size before reduction
       const [ops, setOps] = useState([]);
       const [selId, setSelId] = useState(null);
       const [liveOps, setLiveOps] = useState(null);  // during drag: ops with draft substituted
@@ -763,14 +1000,21 @@
       const [guideAxis, setGuideAxis] = useState('v');    // axis a click on the canvas creates
       const [snapOn, setSnapOn] = useState(true);         // corner handles snap to nearby guides
       const hist = useRef({ past: [], future: [] });
+      // Current document, for callbacks that finish later (image decoding) and must not
+      // write back the state they were started with.
+      const live = useRef(null);
+      const loadSeq = useRef(0);                     // only the image asked for last is loaded
+      const expSeq = useRef(0);                      // bumped by every change: older exports are stale
       const editRef = useRef({ key: null, t: 0 });   // coalesces bursts of slider edits into one undo step
       const rafRef = useRef(0);
       const [, forceHist] = useState(0);
       const fileInput = useRef(null);
       const overlayInput = useRef(null);
+      const dlUrl = useRef(null);         // object URL behind dl
       const canvasRef = useRef(null);
       const svgRef = useRef(null);
       const dragRef = useRef(null);
+      const dragging = () => !!(dragRef.current && dragRef.current.mode);
       const proxyRef = useRef(null);      // cached downscaled source used during drags
       // Sliders fire far faster than a full-quality warp can render but are not pointer
       // drags, so they mark a short "busy" window that puts the renderer on the fast path
@@ -789,76 +1033,94 @@
       }, []);
       useEffect(() => () => clearTimeout(busyRef.current.timer), []);
 
+      live.current = { source, ops, sel: selId };
       const effOps = liveOps || ops;
       const selIndex = selId ? effOps.findIndex(o => o.id === selId) : -1;
       const selOp = selIndex >= 0 ? effOps[selIndex] : null;
 
       /* ---- history-aware commit ---- */
-      const commit = useCallback((nextOps, nextSel) => {
-        hist.current.past.push({ ops, sel: selId });
-        if (hist.current.past.length > 100) hist.current.past.shift();
-        hist.current.future = [];
-        setOps(nextOps);
-        if (nextSel !== undefined) setSelId(nextSel);
-        setDl(null);
-        editRef.current = { key: null, t: 0 };
+      function show(doc) {
+        live.current = doc;
+        setSource(doc.source); setOps(doc.ops); setSelId(doc.sel);
+        dropExport();
         forceHist(n => n + 1);
-      }, [ops, selId]);
+      }
+      function record() {
+        hist.current.past.push(live.current);
+        hist.current.past = IMG.trimHistory(hist.current.past, 100, 4);
+        hist.current.future = [];
+      }
+      // the cached inputs of a slider burst belong to the step list it started with
+      function endBurst() {
+        editRef.current = { key: null, t: 0 };
+        busyRef.current.until = 0; busyRef.current.prefix = null;
+      }
+      function commit(nextOps, nextSel) {
+        const cur = live.current;
+        record(); endBurst();
+        show({ source: cur.source, ops: nextOps, sel: nextSel === undefined ? cur.sel : nextSel });
+      }
 
       // like commit, but consecutive edits to the same field (within 700ms) collapse
       // into a single undo step, so dragging a slider is one history entry, not dozens
-      const commitEdit = useCallback((nextOps, key) => {
+      function commitEdit(nextOps, key) {
         const now = performance.now();
         const cont = editRef.current.key === key && (now - editRef.current.t) < 700;
         editRef.current = { key, t: now };
-        if (!cont) {
-          hist.current.past.push({ ops, sel: selId });
-          if (hist.current.past.length > 100) hist.current.past.shift();
-          hist.current.future = [];
-        }
-        setOps(nextOps); setDl(null); forceHist(n => n + 1);
-      }, [ops, selId]);
+        if (!cont) record();
+        show({ ...live.current, ops: nextOps });
+      }
 
-      const undo = useCallback(() => {
-        const h = hist.current; if (!h.past.length) return;
-        h.future.push({ ops, sel: selId });
-        const prev = h.past.pop();
-        setOps(prev.ops); setSelId(prev.sel); setLiveOps(null); setDl(null);
-        editRef.current = { key: null, t: 0 };
-        forceHist(n => n + 1);
-      }, [ops, selId]);
+      function travel(from, to) {
+        if (!from.length || dragging()) return;
+        to.push(live.current);
+        endBurst(); setLiveOps(null);
+        show(from.pop());
+      }
+      const undo = () => travel(hist.current.past, hist.current.future);
+      const redo = () => travel(hist.current.future, hist.current.past);
 
-      const redo = useCallback(() => {
-        const h = hist.current; if (!h.future.length) return;
-        h.past.push({ ops, sel: selId });
-        const nx = h.future.pop();
-        setOps(nx.ops); setSelId(nx.sel); setLiveOps(null); setDl(null);
-        editRef.current = { key: null, t: 0 };
-        forceHist(n => n + 1);
-      }, [ops, selId]);
+      /* Every change makes an existing or still running export stale. The old file is
+         released with a delay, because a download of it may just have started. */
+      function dropExport() {
+        expSeq.current++;
+        if (dlUrl.current) { const u = dlUrl.current; dlUrl.current = null; setTimeout(() => URL.revokeObjectURL(u), 60000); }
+        setDl(null);
+      }
 
       /* ---- image loading ---- */
-      function loadBlob(blob, name) {
-        createImageBitmap(blob).then(bmp => {
-          const scale = Math.min(1, WORKING_MAX / Math.max(bmp.width, bmp.height));
-          const sw = Math.max(1, Math.round(bmp.width * scale)), sh = Math.max(1, Math.round(bmp.height * scale));
-          const cv = newCanvas(sw, sh);
-          cv.getContext('2d').drawImage(bmp, 0, 0, sw, sh);
+      function decode(blob) {
+        return createImageBitmap(blob).then(bmp => {
+          const d = IMG.fitDims(bmp.width, bmp.height, IMG.LIMITS.work);
+          const cv = newCanvas(d.w, d.h), ctx = cv.getContext('2d');
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(bmp, 0, 0, d.w, d.h);
+          const orig = { w: bmp.width, h: bmp.height };
           if (bmp.close) bmp.close();
-          hist.current = { past: [], future: [] };
-          setSource({ canvas: cv, w: sw, h: sh, name: name || 'image' });
-          setOps([]); setSelId(null); setLiveOps(null); setDl(null);
-          forceHist(n => n + 1);
-        }).catch(() => alert('Could not read that image.'));
+          return { canvas: cv, w: d.w, h: d.h, orig };
+        });
       }
-      function onFile(file) { if (file && file.type.indexOf('image/') === 0) loadBlob(file, file.name); }
+      function loadBlob(blob, name) {
+        const seq = ++loadSeq.current;
+        decode(blob).then(img => {
+          if (seq !== loadSeq.current) return;      // another image was chosen meanwhile
+          dragRef.current = null; setLiveOps(null);
+          if (live.current.source) record();        // replacing an image can be undone
+          endBurst();
+          show({ source: { ...img, name: name || 'image' }, ops: [], sel: null });
+        }).catch(() => { if (seq === loadSeq.current) alert(CANT_READ); });
+      }
+      // No check of file.type: it is empty for HEIC on Windows, and the file would then
+      // be ignored without a word. The decoder decides, and its failure is reported.
+      function onFile(file) { if (file) loadBlob(file, file.name); }
 
       /* image handed over by meme-maker or color-grading */
       useEffect(() => {
         const from = new URLSearchParams(location.search).get('from');
         if (from !== 'meme' && from !== 'grading') return;
+        const seq = ++loadSeq.current;
         window.AlberHandoff.take('image').then(f => {
-          if (f) loadBlob(f, f.name);
+          if (f && seq === loadSeq.current) loadBlob(f, f.name);
           const url = new URL(location.href);
           url.searchParams.delete('from');
           history.replaceState(null, '', url.href);
@@ -869,6 +1131,8 @@
         const onPaste = e => {
           const items = e.clipboardData && e.clipboardData.items;
           if (!items) return;
+          // Excel and Word put a picture of the text next to the text
+          if (IMG.isTextField(e.target) && e.clipboardData.getData('text/plain')) return;
           for (let i = 0; i < items.length; i++) {
             if (items[i].type.indexOf('image/') === 0) { const f = items[i].getAsFile(); if (f) { onFile(f); e.preventDefault(); return; } }
           }
@@ -877,12 +1141,28 @@
         return () => window.removeEventListener('paste', onPaste);
       }, []);
 
+      /* A file dropped next to the drop zone would otherwise make the browser leave the
+         page and lose the work. In the loaded editor it replaces the image. */
+      useEffect(() => {
+        const hasFile = e => e.dataTransfer && Array.from(e.dataTransfer.types || []).indexOf('Files') >= 0;
+        const over = e => { if (hasFile(e)) e.preventDefault(); };
+        const drop = e => {
+          if (!hasFile(e) || e.defaultPrevented) return;
+          e.preventDefault();
+          onFile(e.dataTransfer.files[0]);
+        };
+        window.addEventListener('dragover', over);
+        window.addEventListener('drop', drop);
+        return () => { window.removeEventListener('dragover', over); window.removeEventListener('drop', drop); };
+      }, []);
+
       useEffect(() => {
         const onKey = e => {
-          if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+          if (IMG.isTextField(e.target) || dragging()) return;
           const mod = e.ctrlKey || e.metaKey;
           if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
           else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
+          else if (e.target && /INPUT|SELECT/.test(e.target.tagName)) return;   // Delete on a slider is not meant for the step
           else if ((e.key === 'Delete' || e.key === 'Backspace') && selId) { e.preventDefault(); deleteOp(selId); }
           else if (e.key === 'Escape') setSelId(null);
         };
@@ -903,26 +1183,9 @@
       })() : null;
       /* Guide lines are drawn under every later op, not just their own, because their
          whole purpose is to be a reference WHILE dragging something else. Only guides
-         from enabled ops before the selected one count, and only when no op in between
-         changed the frame's dimensions: after a crop or a rotate a fraction of the frame
-         no longer means the same place, and a line silently pointing at the wrong pixel
-         is worse than no line. */
-      const activeGuides = (() => {
-        if (!source || selIndex < 0 || !inDims) return [];
-        const out = [];
-        let dims = { w: source.w, h: source.h };
-        for (let i = 0; i < selIndex; i++) {
-          const op = effOps[i];
-          if (op.type === 'guides') {
-            if (op.enabled && dims.w === inDims.w && dims.h === inDims.h) {
-              (op.lines || []).forEach(L => out.push(L));
-            }
-          } else {
-            dims = IMG.opDims(op, dims.w, dims.h);
-          }
-        }
-        return out;
-      })();
+         from enabled ops before the selected one count, and only while the frame still
+         has the size they were drawn for (see guidesAt). */
+      const activeGuides = (source && selIndex >= 0) ? IMG.guidesAt(source.w, source.h, effOps, selIndex) : [];
 
       /* pull a dragged corner onto a guide when it comes within a few pixels of one.
          Each axis snaps independently, so a corner can land on a vertical and a
@@ -946,7 +1209,7 @@
       /* ---- render to the display canvas (throttled to one draw per frame) ----
          While dragging we cut the work three ways: the ops before the selected one come
          from a cache built at pointerdown, the selected op runs against a downscaled
-         proxy of its input through a coarse warp grid, and the display canvas is sized
+         proxy of its input, and the display canvas is sized
          to the proxy (CSS scales it up). pointerup re-runs this at full quality. */
       useEffect(() => {
         if (!source || !canvasRef.current) return;
@@ -992,7 +1255,10 @@
           // full-res layout size (what the user sees) vs backing-store size (what we paint)
           const cssW = Math.max(1, Math.round(vp ? vp.w : display.width / q));
           const cssH = Math.max(1, Math.round(vp ? vp.h : display.height / q));
-          const w = Math.max(1, Math.round(cssW * q)), h = Math.max(1, Math.round(cssH * q));
+          // The padded viewport can be 25 times the image. Browsers show nothing at all for
+          // a canvas beyond their limit, so the stage paints at a lower resolution then.
+          const k = q * IMG.fitScale(cssW * q, cssH * q, IMG.LIMITS.work);
+          const w = Math.max(1, Math.round(cssW * k)), h = Math.max(1, Math.round(cssH * k));
           // reassigning width/height reallocates the backing buffer, so only do it on change
           if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
           // The backing store changes size when the drag proxy swaps in, which would move
@@ -1003,10 +1269,14 @@
           // a fraction, and the holder would show a sliver of checkerboard at the edge.
           // (Do not set aspect-ratio here: it resolves against the unscaled width and
           // fights max-width:100%.)
-          cv.style.width = (cv.width / q) + 'px';
+          const zoom = IMG.tinyZoom(cssW, cssH);
+          cv.style.width = (cv.width / k * zoom) + 'px';
+          cv.style.imageRendering = zoom > 1 ? 'pixelated' : '';
           const ctx = cv.getContext('2d');
           ctx.clearRect(0, 0, w, h);
-          ctx.drawImage(display, vp ? -Math.round(vp.x * q) : 0, vp ? -Math.round(vp.y * q) : 0);
+          const dx = vp ? -Math.round(vp.x * k) : 0, dy = vp ? -Math.round(vp.y * k) : 0;
+          if (k === q) ctx.drawImage(display, dx, dy);
+          else ctx.drawImage(display, dx, dy, display.width * k / q, display.height * k / q);
           if (sess) sess.pending = false;   // this move is on screen; accept the next one
         });
         return () => cancelAnimationFrame(rafRef.current);
@@ -1018,7 +1288,7 @@
         const d = curDims;
         if (type === 'rotate') {
           const last = ops[ops.length - 1];
-          if (last && last.type === 'rotate') {
+          if (last && last.type === 'rotate' && last.enabled) {
             const q = (((last.quarter + 1) % 4) + 4) % 4;
             const next = ops.slice(0, -1);
             if (q !== 0) next.push({ ...last, quarter: q });
@@ -1028,31 +1298,29 @@
         }
         if (type === 'flip') return; // handled by addFlip
         const op = makeOp(type, d.w, d.h);
-        commit([...ops, op], HANDLE_OPS[type] ? op.id : null);
+        commit([...ops, op], HANDLE_OPS[type] || type === 'resize' ? op.id : null);
       }
       function addFlip(axis) {
         if (!source) return;
         const last = ops[ops.length - 1];
-        if (last && last.type === 'flip' && last.axis === axis) { commit(ops.slice(0, -1), null); return; }
+        if (last && last.type === 'flip' && last.enabled && last.axis === axis) { commit(ops.slice(0, -1), null); return; }
         const op = { id: uid(), type: 'flip', enabled: true, axis }; commit([...ops, op], null);
       }
       function addOverlayFile(file) {
-        if (!source || !file || file.type.indexOf('image/') !== 0) return;
-        createImageBitmap(file).then(bmp => {
-          const scale = Math.min(1, WORKING_MAX / Math.max(bmp.width, bmp.height));
-          const iw = Math.max(1, Math.round(bmp.width * scale)), ih = Math.max(1, Math.round(bmp.height * scale));
-          const cv = newCanvas(iw, ih); cv.getContext('2d').drawImage(bmp, 0, 0, iw, ih);
-          if (bmp.close) bmp.close();
-          const d = curDims, ar = iw / ih;
+        if (!source || !file) return;
+        decode(file).then(img => {
+          // decoding takes a moment: build on the steps as they are now
+          const { source: src, ops } = live.current;
+          const d = IMG.dimsUpTo(src.w, src.h, ops, ops.length - 1), ar = img.w / img.h;
           let w = d.w * 0.5, h = w / ar;
           if (h > d.h * 0.6) { h = d.h * 0.6; w = h * ar; }
           const x = (d.w - w) / 2, y = (d.h - h) / 2;
           const op = {
-            id: uid(), type: 'overlay', enabled: true, img: cv, opacity: 1,
+            id: uid(), type: 'overlay', enabled: true, img: img.canvas, opacity: 1,
             corners: [{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }]
           };
-          commit([...ops, op], op.id);
-        }).catch(() => alert('Could not read that image.'));
+          commit([...ops, op], dragging() ? undefined : op.id);   // keep a running drag
+        }).catch(() => alert(CANT_READ));
       }
       function updateOp(id, patch) {
         const key = id + ':' + Object.keys(patch).join(',');
@@ -1083,6 +1351,7 @@
       function beginDraft() {
         // start a live editing session cloned from the committed op
         const d = cloneOp(ops.find(o => o.id === selId));
+        if (d.type === 'crop') d.rect = IMG.cropRect(d, inDims.w, inDims.h);
         // freeze 'auto' for the duration of the drag: pin it to a concrete number so
         // the output size cannot change under the pointer, and restore the mode on drop
         if (d.type === 'perspective' && d.aspect === 'auto') {
@@ -1094,7 +1363,7 @@
         return d;
       }
       function setLive(draftOp) {
-        setLiveOps(ops.map(o => o.id === selId ? draftOp : o));
+        setLiveOps(ops.map(o => o.id === draftOp.id ? draftOp : o));
       }
       function endDraft(draftOp) {
         setLiveOps(null);
@@ -1107,7 +1376,7 @@
           final = { ...final, aspect: final._frozen };
           delete final._frozen;
         }
-        commit(ops.map(o => o.id === selId ? final : o), selId);
+        commit(ops.map(o => o.id === final.id ? final : o));
       }
 
       // proxy of the source image reused for the whole drag; rebuilt when the image changes
@@ -1122,18 +1391,28 @@
         return proxy;
       }
 
+      // a drag ends with its step: without this a step that vanishes mid-drag would leave
+      // a session behind that blocks every later one
+      useEffect(() => {
+        if (dragging() && dragRef.current.draft.id !== selId) { dragRef.current = null; setLiveOps(null); }
+      }, [selId]);
+
+      // a handle outside the visible box is shown, and can be grabbed, at its edge
+      const shown = p => IMG.clampPoint(p, ovBox);
+
       function onDown(e) {
-        if (!selOp) return;
+        // left button or first finger only: a second finger would end the first one's stroke
+        if (!selOp || e.button !== 0 || dragging()) return;
         e.target.setPointerCapture && e.target.setPointerCapture(e.pointerId);
         const p = evtPoint(e);
         const hr = 10 / p.scale; // hit radius in input px
         const draft = beginDraft();
         // every branch below stores its session through this, so the proxy and the
         // (initially empty) prefix cache are attached no matter which mode is picked
-        const sess = s => { dragRef.current = s && { ...s, proxySource: dragProxy(), prefix: null }; };
+        const sess = s => { dragRef.current = s && { ...s, pid: e.pointerId, down: { x: e.clientX, y: e.clientY }, moved: false, proxySource: dragProxy(), prefix: null }; };
         if (QUAD_OPS[selOp.type]) {
           let idx = -1, best = hr;
-          draft.corners.forEach((c, i) => { const dd = Math.hypot(c.x - p.x, c.y - p.y); if (dd < best) { best = dd; idx = i; } });
+          draft.corners.map(shown).forEach((c, i) => { const dd = Math.hypot(c.x - p.x, c.y - p.y); if (dd < best) { best = dd; idx = i; } });
           if (idx >= 0) sess({ draft, mode: 'corner', idx });
           else if (pointInPoly(p, draft.corners)) sess({ draft, mode: 'moveQuad', start: { x: p.x, y: p.y }, orig: draft.corners.map(c => ({ ...c })) });
           else sess(null);
@@ -1142,16 +1421,16 @@
           // the axis chosen in the panel. Positions are fractions of the frame so the
           // lines survive a resize of the ops before them.
           const lines = draft.lines || (draft.lines = []);
-          let hit = -1, bestD = 12 / p.scale;
+          let hit = -1, bestD = 12 / p.scale, added = false;
           lines.forEach((L, i) => {
             const d = L.axis === 'v' ? Math.abs(L.t * inDims.w - p.x) : Math.abs(L.t * inDims.h - p.y);
             if (d < bestD) { bestD = d; hit = i; }
           });
           if (hit < 0) {
             lines.push({ axis: guideAxis, t: guideAxis === 'v' ? p.x / inDims.w : p.y / inDims.h });
-            hit = lines.length - 1;
+            hit = lines.length - 1; added = true;
           }
-          sess({ draft, mode: 'guide', idx: hit });
+          sess({ draft, mode: 'guide', idx: hit, added });
           setLive(draft);
         } else if (selOp.type === 'text') {
           sess({ draft, mode: 'move', off: { x: p.x - draft.x, y: p.y - draft.y } });
@@ -1161,7 +1440,7 @@
           setLive(draft);
         } else if (selOp.type === 'crop' || selOp.type === 'pixelate') {
           const r = draft.rect;
-          const corners = [{ x: r.x, y: r.y, cx: 1, cy: 1 }, { x: r.x + r.w, y: r.y, cx: -1, cy: 1 }, { x: r.x + r.w, y: r.y + r.h, cx: -1, cy: -1 }, { x: r.x, y: r.y + r.h, cx: 1, cy: -1 }];
+          const corners = [{ x: r.x, y: r.y, cx: 1, cy: 1 }, { x: r.x + r.w, y: r.y, cx: -1, cy: 1 }, { x: r.x + r.w, y: r.y + r.h, cx: -1, cy: -1 }, { x: r.x, y: r.y + r.h, cx: 1, cy: -1 }].map(c => ({ ...c, ...shown(c) }));
           let hit = null, best = hr;
           corners.forEach(c => { const dd = Math.hypot(c.x - p.x, c.y - p.y); if (dd < best) { best = dd; hit = c; } });
           if (hit) sess({ draft, mode: 'resizeRect', anchor: { x: hit.cx > 0 ? r.x + r.w : r.x, y: hit.cy > 0 ? r.y + r.h : r.y } });
@@ -1170,10 +1449,20 @@
         }
       }
       function onMove(e) {
-        const dr = dragRef.current; if (!dr || !dr.mode) return;
+        const dr = dragRef.current; if (!dr || !dr.mode || e.pointerId !== dr.pid) return;
+        if (!hasMoved(dr, e)) return;
         // touchscreens sample faster than they paint; skip a move if the previous one has
         // not been drawn yet, otherwise React reconciles several times per frame for nothing
         if (dr.pending && dr.mode !== 'draw') return;
+        applyMove(dr, e);
+        dr.pending = true;
+        setLive(dr.draft);
+      }
+      function hasMoved(dr, e) {
+        if (e.clientX !== dr.down.x || e.clientY !== dr.down.y) dr.moved = true;
+        return dr.moved;
+      }
+      function applyMove(dr, e) {
         const p = evtPoint(e); const d = dr.draft;
         if (dr.mode === 'corner') { d.corners[dr.idx] = snapToGuides(p, d, dr.idx); }
         else if (dr.mode === 'guide') {
@@ -1190,30 +1479,40 @@
           d.rect.x = Math.max(0, Math.min(p.x - dr.off.x, inDims.w - d.rect.w));
           d.rect.y = Math.max(0, Math.min(p.y - dr.off.y, inDims.h - d.rect.h));
         } else if (dr.mode === 'resizeRect') {
-          const x0 = Math.max(0, Math.min(p.x, inDims.w)), y0 = Math.max(0, Math.min(p.y, inDims.h));
-          d.rect.x = Math.min(dr.anchor.x, x0); d.rect.y = Math.min(dr.anchor.y, y0);
-          d.rect.w = Math.max(4, Math.abs(dr.anchor.x - x0)); d.rect.h = Math.max(4, Math.abs(dr.anchor.y - y0));
+          d.rect = IMG.dragRect(dr.anchor, p, d.type === 'crop' ? d.ar : 0, inDims.w, inDims.h);
         }
-        dr.pending = true;
-        setLive(d);
       }
-      function onUp() {
-        const dr = dragRef.current; dragRef.current = null;
-        if (!dr || !dr.mode) { setLiveOps(null); return; }
-        endDraft(dr.draft);
+      function onUp(e) {
+        const dr = dragRef.current;
+        if (!dr || !dr.mode) { dragRef.current = null; return; }
+        if (e.pointerId !== dr.pid) return;
+        // the last move may have been skipped, so the release position counts as well
+        if (e.type === 'pointerup' && hasMoved(dr, e)) applyMove(dr, e);
+        dragRef.current = null;
+        // a click that moved nothing is no step, and must not cost the redo list
+        if (dr.moved || dr.mode === 'draw' || dr.added) endDraft(dr.draft);
+        else { setLiveOps(null); }
       }
 
       /* ---- export ---- */
       function doExport() {
         if (!source) return;
+        const seq = ++expSeq.current;
         const states = computeStates(source, ops);
-        const out = states.length ? states[states.length - 1] : source.canvas;
+        let out = states.length ? states[states.length - 1] : source.canvas;
+        if (exp.type === 'image/jpeg') {          // JPEG has no transparency, unfilled it turns black
+          const flat = newCanvas(out.width, out.height), ctx = flat.getContext('2d');
+          ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, flat.width, flat.height);
+          ctx.drawImage(out, 0, 0);
+          out = flat;
+        }
         const ext = exp.type === 'image/png' ? 'png' : exp.type === 'image/webp' ? 'webp' : 'jpg';
         const base = (source.name || 'image').replace(/\.[^.]+$/, '');
         out.toBlob(blob => {
+          if (seq !== expSeq.current) return;     // edited meanwhile: this file is out of date
           if (!blob) { alert('The browser couldn’t create the image file. Try another export format.'); return; }
-          if (dl && dl.url) URL.revokeObjectURL(dl.url);
-          setDl({ url: URL.createObjectURL(blob), name: base + '-edited.' + ext, size: blob.size, blob: blob });
+          dlUrl.current = URL.createObjectURL(blob);
+          setDl({ url: dlUrl.current, name: base + '-edited.' + ext, size: blob.size, blob: blob });
         }, exp.type, exp.type === 'image/png' ? undefined : exp.quality);
       }
 
@@ -1230,8 +1529,15 @@
       }
 
       /* ---- overlay geometry (in the overlay box's coords) ---- */
-      const handleR = ovBox ? Math.max(4, ovBox.w / 110) : 6;
-      const strokeW = ovBox ? Math.max(1, ovBox.w / 400) : 1;
+      const zoom = ovBox ? IMG.tinyZoom(ovBox.w, ovBox.h) : 1;
+      const handleR = ovBox ? Math.max(4 / zoom, ovBox.w / 110) : 6;
+      const strokeW = ovBox ? Math.max(1 / zoom, ovBox.w / 400) : 1;
+
+      // size a resize step has (or would have, while switched off) with its current input
+      const resizeAt = i => {
+        const d = IMG.dimsUpTo(source.w, source.h, ops, i - 1);
+        return IMG.resizeDims(ops[i], d.w, d.h);
+      };
 
       /* ============ render ============ */
       if (!source) {
@@ -1254,7 +1560,8 @@
       return html`
         <div className="container" style=${{ paddingBottom: '2rem' }}>
           <div className="ie-meta">
-            <b>${source.name}</b> · source ${source.w}×${source.h} · current <b>${curDims.w}×${curDims.h}</b>
+            <b>${source.name}</b> · source ${source.w}×${source.h}${source.orig.w !== source.w || source.orig.h !== source.h
+              ? ' (reduced from ' + source.orig.w + '×' + source.orig.h + ', the editor works with up to 16 megapixels)' : ''} · current <b>${curDims.w}×${curDims.h}</b>
             ${' '}· <button type="button" className="tool-linkbtn" onClick=${() => fileInput.current.click()}>replace image</button>
           </div>
           <input type="file" accept="image/*" ref=${fileInput} style=${{ display: 'none' }}
@@ -1273,14 +1580,15 @@
                        onPointerDown=${onDown} onPointerMove=${onMove} onPointerUp=${onUp} onPointerCancel=${onUp}>
                     <!-- crop: darken outside -->
                     ${selOp.type === 'crop' && (() => {
-                      const r = selOp.rect;
+                      const r = IMG.cropRect(selOp, inDims.w, inDims.h);
                       return html`<path fillRule="evenodd" fill="rgba(0,0,0,0.5)"
                         d=${`M0 0H${inDims.w}V${inDims.h}H0Z M${r.x} ${r.y}H${r.x + r.w}V${r.y + r.h}H${r.x}Z`} />`;
                     })()}
                     <!-- rect (crop / pixelate) -->
                     ${(selOp.type === 'crop' || selOp.type === 'pixelate') && (() => {
-                      const r = selOp.rect;
-                      const cs = [[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]];
+                      const r = selOp.type === 'crop' ? IMG.cropRect(selOp, inDims.w, inDims.h) : selOp.rect;
+                      const cs = [[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]]
+                        .map(c => shown({ x: c[0], y: c[1] })).map(c => [c.x, c.y]);
                       return html`<g>
                         <rect x=${r.x} y=${r.y} width=${r.w} height=${r.h} fill="none" stroke="#fff" strokeWidth=${strokeW} />
                         ${cs.map((c, i) => html`<rect key=${i} x=${c[0] - handleR} y=${c[1] - handleR} width=${handleR * 2} height=${handleR * 2} fill="#fff" stroke="#111" strokeWidth=${strokeW} />`)}
@@ -1310,7 +1618,7 @@
                         <rect x=${0} y=${0} width=${inDims.w} height=${inDims.h} fill="none"
                           stroke="rgba(255,255,255,0.35)" strokeWidth=${strokeW} strokeDasharray=${handleR + ' ' + handleR} />
                         <polygon points=${c.map(p => p.x + ',' + p.y).join(' ')} fill="none" stroke="#4fc3f7" strokeWidth=${strokeW} />
-                        ${c.map((p, i) => html`<circle key=${i} cx=${p.x} cy=${p.y} r=${handleR} fill="#4fc3f7" stroke="#04263a" strokeWidth=${strokeW} />`)}
+                        ${c.map(shown).map((p, i) => html`<circle key=${i} cx=${p.x} cy=${p.y} r=${handleR} fill="#4fc3f7" stroke="#04263a" strokeWidth=${strokeW} />`)}
                       </g>`;
                     })()}
                     <!-- perspective: the quad marked IN the image that becomes the rectangle -->
@@ -1325,7 +1633,7 @@
                           stroke="rgba(79,195,247,0.4)" strokeWidth=${strokeW} />
                         <line x1=${c[1].x} y1=${c[1].y} x2=${c[3].x} y2=${c[3].y}
                           stroke="rgba(79,195,247,0.4)" strokeWidth=${strokeW} />
-                        ${c.map((p, i) => html`<circle key=${i} cx=${p.x} cy=${p.y} r=${handleR} fill="#4fc3f7" stroke="#04263a" strokeWidth=${strokeW} />`)}
+                        ${c.map(shown).map((p, i) => html`<circle key=${i} cx=${p.x} cy=${p.y} r=${handleR} fill="#4fc3f7" stroke="#04263a" strokeWidth=${strokeW} />`)}
                       </g>`;
                     })()}
                     <!-- guides: a grab dot on each line so it is obvious they can be moved -->
@@ -1340,7 +1648,7 @@
                     ${selOp.type === 'text' && (
                       html`<g>
                         <line x1=${selOp.x} y1=${selOp.y} x2=${selOp.x} y2=${selOp.y + selOp.size} stroke="#4fc3f7" strokeWidth=${strokeW} />
-                        <circle cx=${selOp.x} cy=${selOp.y} r=${handleR} fill="#4fc3f7" stroke="#04263a" strokeWidth=${strokeW} />
+                        <circle cx=${shown(selOp).x} cy=${shown(selOp).y} r=${handleR} fill="#4fc3f7" stroke="#04263a" strokeWidth=${strokeW} />
                       </g>`
                     )}
                   </svg>`
@@ -1379,9 +1687,9 @@
                       onClick=${() => setSelId(op.id === selId ? null : op.id)}
                       onDragStart=${e => { dragRef.current = { reorder: i }; e.dataTransfer.effectAllowed = 'move'; }}
                       onDragOver=${e => e.preventDefault()}
-                      onDrop=${e => { e.preventDefault(); if (dragRef.current && dragRef.current.reorder != null) moveOp(dragRef.current.reorder, i); dragRef.current = null; }}>
+                      onDrop=${e => { if (!dragRef.current || dragRef.current.reorder == null) return; e.preventDefault(); moveOp(dragRef.current.reorder, i); dragRef.current = null; }}>
                     <input type="checkbox" checked=${op.enabled} onClick=${e => e.stopPropagation()} onChange=${() => toggleOp(op.id)} title="Enable / disable" />
-                    <span className="ie-op-label">${i + 1}. ${opLabel(op)}</span>
+                    <span className="ie-op-label">${i + 1}. ${opLabel(op, op.type === 'resize' ? resizeAt(i) : null)}</span>
                     <button className="ie-op-btn" title="Move up" disabled=${i === 0} onClick=${e => { e.stopPropagation(); moveOp(i, i - 1); }}>↑</button>
                     <button className="ie-op-btn" title="Move down" disabled=${i === ops.length - 1} onClick=${e => { e.stopPropagation(); moveOp(i, i + 1); }}>↓</button>
                     <button className="ie-op-btn" title="Delete" onClick=${e => { e.stopPropagation(); deleteOp(op.id); }}>×</button>
@@ -1400,7 +1708,7 @@
               <div className="ie-export">
                 <div className="ie-field">
                   <label>Format</label>
-                  <select value=${exp.type} onChange=${e => { setExp({ ...exp, type: e.target.value }); setDl(null); }}>
+                  <select value=${exp.type} onChange=${e => { setExp({ ...exp, type: e.target.value }); dropExport(); }}>
                     <option value="image/png">PNG (lossless)</option>
                     <option value="image/jpeg">JPEG</option>
                     <option value="image/webp">WebP</option>
@@ -1410,9 +1718,10 @@
                   html`<div className="ie-field">
                     <label>Quality: ${Math.round(exp.quality * 100)}%</label>
                     <input type="range" min="0.1" max="1" step="0.01" value=${exp.quality}
-                           onChange=${e => { setExp({ ...exp, quality: +e.target.value }); setDl(null); }} />
+                           onChange=${e => { setExp({ ...exp, quality: +e.target.value }); dropExport(); }} />
                   </div>`
                 )}
+                ${exp.type === 'image/jpeg' && html`<p style=${{ fontSize: '.75rem', margin: '0 0 .5rem', color: 'var(--pico-muted-color)' }}>JPEG has no transparency. Transparent areas become white.</p>`}
                 ${!dl
                   ? html`<button className="tool-btn tool-btn-primary" onClick=${doExport}>${ToolIcons.el('download')}Export image (${curDims.w}×${curDims.h})</button>`
                   : html`<a role="button" className="tool-btn" href=${dl.url} download=${dl.name}>${ToolIcons.el('download')}Download ${dl.name} (${(dl.size / 1024).toFixed(0)} KB)</a>`}
@@ -1437,6 +1746,7 @@
        change and keeps the main canvas free of the per-frame reframing. */
     function PerspectivePreview({ op, input, inDims }) {
       const ref = useRef(null);
+      const ok = IMG.quadConvex(op.corners) !== 0;
       useEffect(() => {
         const cv = ref.current;
         if (!cv || !input) return;
@@ -1451,7 +1761,9 @@
         ctx.clearRect(0, 0, pw, ph);
         // the same inverse map as the op, straight onto the small canvas
         const H = IMG.homography(
-          [{ x: 0, y: 0 }, { x: pw, y: 0 }, { x: pw, y: ph }, { x: 0, y: ph }], op.corners);
+          [{ x: 0, y: 0 }, { x: pw, y: 0 }, { x: pw, y: ph }, { x: 0, y: ph }],
+          // during a drag the input is the downscaled proxy, the quad is not
+          op.corners.map(p => ({ x: p.x * input.width / inDims.w, y: p.y * input.height / inDims.h })));
         if (!H) return;
         const src = input.getContext('2d', { willReadFrequently: true })
           .getImageData(0, 0, input.width, input.height).data;
@@ -1468,7 +1780,17 @@
         }
         ctx.putImageData(out, 0, 0);
       });
+      if (!ok) return html`<div className="ie-preview-box"><p style=${{ fontSize: '.78rem', margin: 0, padding: '0 1rem' }}>This shape cannot be straightened, so the step is skipped. Move the handles until no corner points inwards.</p></div>`;
       return html`<div className="ie-preview-box"><canvas ref=${ref} className="ie-preview"></canvas></div>`;
+    }
+
+    /* Number field that can be emptied while typing. It reports every valid number and
+       shows the step's own value again when the focus leaves. */
+    function NumField({ value, onValue }) {
+      const [text, setText] = useState(null);
+      return html`<input type="number" min="1" value=${text == null ? value : text}
+        onChange=${e => { setText(e.target.value); const n = Math.round(+e.target.value); if (n >= 1) onValue(n); }}
+        onBlur=${() => setText(null)} />`;
     }
 
     function OpControls({ op, inDims, onChange, warpMargin, onMargin, guideAxis, onGuideAxis, snapOn, onSnap, hasGuides, previewInput }) {
@@ -1479,34 +1801,40 @@
       if (op.type === 'crop') {
         const aspects = [['Free', 0], ['1:1', 1], ['4:3', 4 / 3], ['3:2', 3 / 2], ['16:9', 16 / 9], ['3:4', 3 / 4], ['9:16', 9 / 16]];
         const setAspect = ar => {
-          if (!ar) return;
-          const r = { ...op.rect };
-          let nw = r.w, nh = r.w / ar;
-          if (nh > inDims.h) { nh = inDims.h; nw = nh * ar; }
-          r.w = Math.round(nw); r.h = Math.round(nh);
-          r.x = Math.min(r.x, inDims.w - r.w); r.y = Math.min(r.y, inDims.h - r.h);
-          onChange({ rect: r });
+          const r = IMG.cropRect(op, inDims.w, inDims.h);
+          if (ar) {
+            const nw = Math.min(r.w, inDims.w, inDims.h * ar);
+            r.w = Math.max(1, Math.round(nw)); r.h = Math.max(1, Math.round(nw / ar));
+            r.x = Math.min(r.x, inDims.w - r.w); r.y = Math.min(r.y, inDims.h - r.h);
+          }
+          onChange({ rect: r, ar });       // the ratio also holds while dragging a corner
         };
         return html`<div className="ie-controls"><h4>${title}</h4>
           <div className="ie-field"><label>Aspect ratio</label>
-            <div className="ie-presets">${aspects.map(a => html`<button key=${a[0]} className="tool-btn tool-btn-sm" onClick=${() => setAspect(a[1])}>${a[0]}</button>`)}</div>
+            <div className="ie-presets">${aspects.map(a => html`<button key=${a[0]} className=${'tool-btn tool-btn-sm' + ((op.ar || 0) === a[1] ? ' tool-btn-primary' : '')} onClick=${() => setAspect(a[1])}>${a[0]}</button>`)}</div>
           </div>
           <p style=${{ fontSize: '.78rem', margin: '.3rem 0 0', color: 'var(--pico-muted-color)' }}>Drag the rectangle or its corners on the image.</p>
         </div>`;
       }
       if (op.type === 'resize') {
-        const set = (w, h) => onChange({ w: Math.max(1, Math.round(w)), h: Math.max(1, Math.round(h)) });
-        return html`<div className="ie-controls"><h4>${title}</h4>
+        const L = IMG.LIMITS;
+        const eff = IMG.resizeDims(op, inDims.w, inDims.h);
+        const put = o => { const d = IMG.resizeDims({ ...op, ...eff, ...o }, inDims.w, inDims.h); onChange({ w: d.w, h: d.h, by: o.by }); };
+        // without the lock only the edited side gives way to the limit
+        const side = (by, v) => put({ by, [by]: op.lock ? v : Math.min(v, L.edge, Math.floor(L.out / eff[by === 'w' ? 'h' : 'w'])) });
+        const scale = pc => put({ by: inDims.w >= inDims.h ? 'w' : 'h', w: inDims.w * pc / 100, h: inDims.h * pc / 100 });
+        return html`<div className="ie-controls"><h4>${opLabel(op, eff)}</h4>
           <div className="ie-row">
             <div className="ie-field"><label>Width</label>
-              <input type="number" min="1" value=${Math.round(op.w)} onChange=${e => { const w = +e.target.value; set(w, op.lock ? w * inDims.h / inDims.w : op.h); }} /></div>
+              <${NumField} value=${eff.w} onValue=${v => side('w', v)} /></div>
             <div className="ie-field"><label>Height</label>
-              <input type="number" min="1" value=${Math.round(op.h)} onChange=${e => { const h = +e.target.value; set(op.lock ? h * inDims.w / inDims.h : op.w, h); }} /></div>
+              <${NumField} value=${eff.h} onValue=${v => side('h', v)} /></div>
           </div>
-          <label className="ie-inline"><input type="checkbox" checked=${op.lock} onChange=${e => onChange({ lock: e.target.checked })} /> Lock aspect ratio</label>
+          <label className="ie-inline"><input type="checkbox" checked=${op.lock} onChange=${e => onChange({ lock: e.target.checked, w: eff.w, h: eff.h, by: op.by })} /> Lock aspect ratio</label>
           <div className="ie-field"><label>Scale</label>
-            <div className="ie-presets">${[25, 50, 75, 100, 150, 200].map(pc => html`<button key=${pc} className="tool-btn tool-btn-sm" onClick=${() => set(inDims.w * pc / 100, inDims.h * pc / 100)}>${pc}%</button>`)}</div>
+            <div className="ie-presets">${[25, 50, 75, 100, 150, 200].map(pc => html`<button key=${pc} className="tool-btn tool-btn-sm" onClick=${() => scale(pc)}>${pc}%</button>`)}</div>
           </div>
+          <p style=${{ fontSize: '.78rem', margin: 0, color: 'var(--pico-muted-color)' }}>At most 64 megapixels and 16384 pixels per side.</p>
         </div>`;
       }
       if (op.type === 'stroke') {
@@ -1609,7 +1937,7 @@
       if (op.type === 'perspective') {
         const est = IMG.rectAspect(op.corners, inDims.w / 2, inDims.h / 2);
         const out = IMG.perspectiveDims(op, inDims.w, inDims.h);
-        const presets = [['Auto', 'auto'], ['Source', 'source'], ['1:1', 1], ['4:3', 4 / 3], ['3:2', 3 / 2], ['16:9', 16 / 9], ['A4', 297 / 210]];
+        const presets = [['Auto', 'auto'], ['Source', 'source'], ['1:1', 1], ['4:3', 4 / 3], ['3:2', 3 / 2], ['16:9', 16 / 9], ['A4 landscape', 297 / 210], ['A4 portrait', 210 / 297]];
         const cur = op.aspect;
         const same = v => (typeof v === 'number' && typeof cur === 'number') ? Math.abs(v - cur) < 1e-6 : v === cur;
         return html`<div className="ie-controls"><h4>Perspective</h4>
