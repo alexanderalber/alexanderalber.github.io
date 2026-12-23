@@ -214,7 +214,7 @@
     var NORM = { F: [0.005, 0.11], k: [0.030, 0.075] };
 
     /* RANGES is the part worth showing, and it is a measured crop rather than a
-       taste decision. Above k = 0.068 nothing survives at all.
+       taste decision. Above k = 0.068 nothing survives.
 
        The lower cut had a wrong reason at first: an early scan called everything
        below k = 0.045 uniform, but that scan used the single horizon that cannot
@@ -223,14 +223,19 @@
        k=0.040 the standard deviation is 0.174 at step 500 and exactly 0 from
        step 1000 on). So the cut stands, for the honest reason: down there the
        show is over in a couple of seconds, while the transients inside the crop
-       last thousands of steps.
+       last thousands of steps. The exception is the far left: below F = 0.02 or
+       so, patterns outlast it (F=0.015, k=0.042 still has one at step 6000).
+
+       Du stops at 1.10 because of the Euler step, not the chemistry. The nine-
+       point stencil needs 1.6*Du + F + V^2 < 2; above roughly 1.15 the field
+       breaks up into a checkerboard of single cells.
 
        Cropping both ends roughly doubles the vertical resolution of the map
        where it counts. F is not cropped: patterns reach both ends of it.        */
     var RANGES = {
       F: [0.005, 0.11],
       k: [0.045, 0.068],
-      Du: [0.20, 1.20],
+      Du: [0.20, 1.10],
       Dv: [0.05, 0.80],
       steps: [1, 30],
       height: [0, 30],
@@ -281,8 +286,8 @@
         note: 'Never settles. Blobs merge, split and drift forever.' },
       { id: 'loops',     name: 'Spots & loops', F: 0.018, k: 0.051,  color: '#2c3f6b',
         note: 'Spots that grow tails and close into rings.' },
-      { id: 'moving',    name: 'Moving spots', F: 0.034,  k: 0.056,  color: '#4a2c56',
-        note: 'Spots that wander and punch holes in each other.' },
+      { id: 'moving',    name: 'Moving spots', F: 0.014,  k: 0.054,  color: '#4a2c56',
+        note: 'Spots that wander, split and run into each other.' },
       { id: 'maze',      name: 'Mazes',        F: 0.029,  k: 0.057,  color: '#2f4858',
         note: 'Labyrinth of even-width corridors. Grows until it fills.' },
       { id: 'holes',     name: 'Holes',        F: 0.039,  k: 0.058,  color: '#523a2c',
@@ -330,6 +335,14 @@
         if (d < bestD) { bestD = d; best = p; }
       }
       return bestD > UNCHARTED_DIST * UNCHARTED_DIST ? UNCHARTED : best;
+    }
+
+    /* Map, names and state mask were all made at one pair of diffusion rates.
+       With other rates the plane looks different: coral with Dv = 0.7 is blank
+       after 500 steps. */
+    var MAP_DU = 1.0, MAP_DV = 0.5;
+    function mapApplies(Du, Dv) {
+      return Math.abs(Du - MAP_DU) < 0.005 && Math.abs(Dv - MAP_DV) < 0.005;
     }
 
     /* ---------- what actually happens where ----------
@@ -607,6 +620,16 @@
     var SEED_SQUARE = 12;    // half-width of the centre square, in texels
     var SEED_BLOB_R = 8;     // blob radius, in texels
     var SEED_RING_BAND = 6;  // ring thickness, in texels
+    // Noise is specks, not single cells: a lone cell is diluted by diffusion
+    // before the reaction starts, and with single cells every regime died.
+    var SEED_SPECK_R = [2, 3.5];     // speck radius from/to, in texels
+    var SEED_SPECK_DENSITY = 0.0012; // specks per cell
+
+    /* A brush dab ignites from about 3 texels radius on. The slider is a
+       fraction of the grid height, and its low end is a single texel on the
+       small grids, where a click did nothing. */
+    var BRUSH_MIN = 3;
+    function brushRadius(brush, gridH) { return Math.max(brush, BRUSH_MIN / Math.max(1, gridH)); }
 
     var SEEDS = [
       { id: 'center', name: 'Square' },
@@ -653,8 +676,9 @@
         var n = Math.round(clamp(18 * (w * h) / (512 * 512), 6, 400));
         for (i = 0; i < n; i++) disc(rnd() * w, rnd() * h, SEED_BLOB_R * (0.6 + rnd()));
       } else if (kind === 'noise') {
-        for (i = 0; i < w * h; i++) {
-          if (rnd() < 0.004) { out[i * 2] = SEED_U; out[i * 2 + 1] = SEED_V; }
+        var specks = Math.max(6, Math.round(w * h * SEED_SPECK_DENSITY));
+        for (i = 0; i < specks; i++) {
+          disc(rnd() * w, rnd() * h, SEED_SPECK_R[0] + rnd() * (SEED_SPECK_R[1] - SEED_SPECK_R[0]));
         }
       } else if (kind === 'rings') {
         var cx = w / 2, cy = h / 2, maxR = Math.min(w, h) * 0.46;
@@ -739,7 +763,7 @@
     /* Grid dimensions for a viewport: the long side gets the chosen resolution
        and the short side follows the aspect, so nothing is ever stretched.
 
-       Reallocating wipes the pattern, so an existing grid is kept whenever the
+       Reallocating moves the pattern, so an existing grid is kept whenever the
        aspect has only wobbled. Rounding alone is not enough for that: a mobile
        URL bar sliding away moves the aspect by several percent and would step
        over any grid boundary it happened to be sitting near. Hence hysteresis
@@ -759,6 +783,25 @@
       return next;
     }
 
+    /* Where a cell of a new grid takes its content from when the window changes
+       shape: same cell size, same centre, and the old field repeats past its
+       edges, which is seamless because it wraps around anyway. Stretching it
+       would distort the pattern, whose features have a fixed size in cells.
+       The CARRY shader does the same with the same offsets. */
+    function carryOffset(oldN, newN) { return Math.floor((oldN - newN) / 2); }
+
+    function carryField(f, ow, oh, w, h) {
+      var out = new Float32Array(w * h * 2), dx = carryOffset(ow, w), dy = carryOffset(oh, h);
+      for (var y = 0; y < h; y++) {
+        for (var x = 0; x < w; x++) {
+          var sx = (((x + dx) % ow) + ow) % ow, sy = (((y + dy) % oh) + oh) % oh;
+          out[(y * w + x) * 2] = f[(sy * ow + sx) * 2];
+          out[(y * w + x) * 2 + 1] = f[(sy * ow + sx) * 2 + 1];
+        }
+      }
+      return out;
+    }
+
     return {
       mulberry32: mulberry32,
       saddleK: saddleK,
@@ -775,7 +818,9 @@
       PALETTES: PALETTES, PALETTE_BY_ID: PALETTE_BY_ID,
       SEEDS: SEEDS, seedField: seedField, SEED_U: SEED_U, SEED_V: SEED_V,
       encodeState: encodeState, decodeState: decodeState,
-      gridFor: gridFor
+      MAP_DU: MAP_DU, MAP_DV: MAP_DV, mapApplies: mapApplies,
+      BRUSH_MIN: BRUSH_MIN, brushRadius: brushRadius,
+      gridFor: gridFor, carryOffset: carryOffset, carryField: carryField
     };
   })();
   /* RD-CORE-END */
@@ -856,6 +901,20 @@
       '}'
     ].join('\n');
 
+    /* Moves the running field to a grid of another shape, see RDCore.carryField. */
+    var CARRY = [
+      '#version 300 es',
+      'precision highp float;',
+      'uniform sampler2D uState;',
+      'uniform ivec2 uOld, uOff;',
+      'out vec4 frag;',
+      'void main(){',
+      '  ivec2 q = ivec2(gl_FragCoord.xy) + uOff;',
+      '  q = ((q % uOld) + uOld) % uOld;',
+      '  frag = vec4(texelFetch(uState, q, 0).rg, 0.0, 1.0);',
+      '}'
+    ].join('\n');
+
     /* Display: treat V as a height field, light it, and put a rim term on the
        slopes. That rim is what makes the edges glow. */
     var SHOW = [
@@ -931,11 +990,12 @@
       container.innerHTML = '';
       container.appendChild(canvas);
 
-      var simP, brushP, showP, simU, brushU, showU;
+      var simP, brushP, showP, carryP, simU, brushU, showU, carryU;
       try {
         simP = makeProg(gl, VERT, SIM); simU = uni(gl, simP);
         brushP = makeProg(gl, VERT, BRUSH); brushU = uni(gl, brushP);
         showP = makeProg(gl, VERT, SHOW); showU = uni(gl, showP);
+        carryP = makeProg(gl, VERT, CARRY); carryU = uni(gl, carryP);
       } catch (e) {
         container.innerHTML = '';
         return null;
@@ -954,22 +1014,34 @@
 
       var params = Object.assign({}, core.DEFAULTS, opts.params || {});
       var running = opts.running !== false;
-      var brushRadius = params.brush;
+      var erasing = false;
       var res = params.res;
       var seedKind = params.seed;
       var seedNum = params.seedNum || 1;
       var palette = core.PALETTE_BY_ID[params.palette] || core.PALETTES[0];
 
+      /* The field needs full 32-bit floats. In half floats one step changes V by
+         less than the last digit over much of the plane, and what happens then
+         is up to the card: some round, others cut off. On a card that cuts off
+         (measured on an RTX 3060 under Windows) every step loses a little V,
+         and Moving spots and Mitosis died from the Square seed.
+
+         Filtering 32-bit textures is an extension of its own. Where it is
+         missing, the picture is drawn from a half-float copy made once per
+         frame; the computation stays the same everywhere. */
+      var floatLinear = !!gl.getExtension('OES_texture_float_linear');
+      var view = null;
+
       var GW = 0, GH = 0;
       var tex = [null, null], fbo = [null, null], cur = 0;
       var disposed = false, ctxLost = false, rafId = 0;
 
-      function makeTarget(w, h) {
+      function makeTarget(w, h, ifmt, filter) {
         var t = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, t);
-        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RG16F, w, h);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texStorage2D(gl.TEXTURE_2D, 1, ifmt, w, h);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
         var f = gl.createFramebuffer();
@@ -986,19 +1058,40 @@
           if (fbo[i]) gl.deleteFramebuffer(fbo[i]);
           tex[i] = null; fbo[i] = null;
         }
+        if (view) { gl.deleteTexture(view.tex); gl.deleteFramebuffer(view.fbo); view = null; }
+      }
+
+      function carryInto(target, src, oldW, oldH) {
+        gl.useProgram(carryP);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, src);
+        gl.uniform1i(carryU.uState, 0);
+        gl.uniform2i(carryU.uOld, oldW, oldH);
+        gl.uniform2i(carryU.uOff, core.carryOffset(oldW, GW), core.carryOffset(oldH, GH));
+        drawInto(target);
       }
 
       var allocOk = true;
-      function allocate(w, h) {
+      function allocate(w, h, carry) {
+        var old = carry ? tex[cur] : null, oldW = GW, oldH = GH;
+        if (old) { gl.deleteFramebuffer(fbo[cur]); tex[cur] = null; fbo[cur] = null; }
         freeTargets();
         GW = w; GH = h;
         allocOk = true;
         for (var i = 0; i < 2; i++) {
-          var t = makeTarget(w, h);
+          var t = makeTarget(w, h, gl.RG32F, floatLinear ? gl.LINEAR : gl.NEAREST);
           tex[i] = t.tex; fbo[i] = t.fbo;
           if (!t.ok) allocOk = false;
         }
+        if (!floatLinear) {
+          view = makeTarget(w, h, gl.RG16F, gl.LINEAR);
+          if (!view.ok) allocOk = false;
+        }
         cur = 0;
+        if (old) {
+          carryInto(fbo[0], old, oldW, oldH);
+          gl.deleteTexture(old);
+        }
         return allocOk;
       }
 
@@ -1014,7 +1107,7 @@
       }
 
       function drawInto(target) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, target === null ? null : fbo[target]);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, target);
         if (target === null) gl.viewport(0, 0, canvas.width, canvas.height);
         else gl.viewport(0, 0, GW, GH);
         gl.bindVertexArray(vao);
@@ -1034,7 +1127,7 @@
         gl.uniform1f(simU.uDu, params.Du);
         gl.uniform1f(simU.uDv, params.Dv);
         gl.uniform1f(simU.uDt, 1.0);
-        drawInto(dst);
+        drawInto(fbo[dst]);
         cur = dst;
       }
 
@@ -1047,17 +1140,18 @@
         gl.uniform2f(brushU.uA, ax, ay);
         gl.uniform2f(brushU.uB, bx, by);
         gl.uniform2f(brushU.uSeed, core.SEED_U, core.SEED_V);
-        gl.uniform1f(brushU.uRadius, brushRadius);
+        gl.uniform1f(brushU.uRadius, core.brushRadius(params.brush, GH));
         gl.uniform1f(brushU.uAspect, GH > 0 ? GW / GH : 1);
         gl.uniform1f(brushU.uErase, erase ? 1 : 0);
-        drawInto(dst);
+        drawInto(fbo[dst]);
         cur = dst;
       }
 
       function display() {
+        if (view) carryInto(view.fbo, tex[cur], GW, GH);
         gl.useProgram(showP);
         gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, tex[cur]);
+        gl.bindTexture(gl.TEXTURE_2D, view ? view.tex : tex[cur]);
         gl.uniform1i(showU.uState, 0);
         gl.uniform2f(showU.uTexel, 1 / GW, 1 / GH);
         gl.uniform3fv(showU.uLo, palette.lo);
@@ -1082,15 +1176,18 @@
         }
         cssW = w; cssH = h;
         var g = core.gridFor(res, w, h, force ? null : { w: GW, h: GH });
-        if (force || g.w !== GW || g.h !== GH) {
-          allocate(g.w, g.h);
+        if (force) {
+          allocate(g.w, g.h, false);
           reseed(seedKind, seedNum);
+        } else if (g.w !== GW || g.h !== GH) {
+          allocate(g.w, g.h, true);        // new window shape: the field moves along
+          if (!running) display();
         }
       }
 
       var ro = null;
       if (window.ResizeObserver) {
-        ro = new ResizeObserver(function () { if (!disposed) resize(false); });
+        ro = new ResizeObserver(function () { if (!disposed && !ctxLost) resize(false); });
         ro.observe(container);
       } else {
         window.addEventListener('resize', function () { resize(false); });
@@ -1114,14 +1211,14 @@
         painting = true; pid = ev.pointerId;
         lastU = p.u; lastV = p.v;
         if (canvas.setPointerCapture) { try { canvas.setPointerCapture(pid); } catch (e) {} }
-        brushStroke(p.u, p.v, p.u, p.v, ev.shiftKey);
+        brushStroke(p.u, p.v, p.u, p.v, erasing || ev.shiftKey);
         if (!running) display();
         ev.preventDefault();
       }
       function onMove(ev) {
         if (!painting || ev.pointerId !== pid) return;
         var p = toUv(ev);
-        brushStroke(lastU, lastV, p.u, p.v, ev.shiftKey);
+        brushStroke(lastU, lastV, p.u, p.v, erasing || ev.shiftKey);
         lastU = p.u; lastV = p.v;
         if (!running) display();
         ev.preventDefault();
@@ -1167,13 +1264,15 @@
       return {
         setParams: function (p) {
           for (var key in p) if (p.hasOwnProperty(key)) params[key] = p[key];
-          if (p.brush !== undefined) brushRadius = p.brush;
           if (p.palette !== undefined) palette = core.PALETTE_BY_ID[p.palette] || palette;
         },
         setRunning: function (on) { running = !!on; },
         stepOnce: function () { simStep(); display(); },
         reseed: function (kind, num) { reseed(kind, num); if (!running) display(); },
-        clear: function () { reseed('empty', seedNum); if (!running) display(); },
+        // leaves seedKind alone: a later grid change starts from the seed the
+        // panel shows, not from an empty field
+        clear: function () { upload(core.seedField('empty', GW, GH, seedNum)); if (!running) display(); },
+        setErase: function (on) { erasing = !!on; },
         setResolution: function (n) {
           if (n === res) return;
           res = n;
@@ -1197,12 +1296,14 @@
           gl.deleteBuffer(quad);
           gl.deleteVertexArray(vao);
           gl.deleteProgram(simP); gl.deleteProgram(brushP); gl.deleteProgram(showP);
+          gl.deleteProgram(carryP);
           if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
         }
       };
     }
 
-    return { create: create };
+    // SIM is exposed for the Node test that runs the shader text
+    return { create: create, SIM: SIM };
   })();
   </script>
 
@@ -1432,23 +1533,31 @@
       `;
     }
 
+    // Blocked browser storage throws on every access, even on reading. The tool
+    // works without it, it only forgets which panel was open.
+    const store = {
+      get: (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } },
+      set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} }
+    };
+
     function App() {
       const [st, setSt] = useState(() => C.decodeState(location.hash));
       const [running, setRunning] = useState(true);
       const [view, setView] = useState('map');
-      const [open, setOpen] = useState(() => localStorage.getItem('rd.panel') !== '0');
-      const [sec, setSec] = useState(() => localStorage.getItem('rd.sec') || 'space');
-      const [webgl, setWebgl] = useState(true);
+      const [open, setOpen] = useState(() => store.get('rd.panel') !== '0');
+      const [sec, setSec] = useState(() => store.get('rd.sec') || 'space');
+      const [webgl, setWebgl] = useState(true);   // true, false (not available) or 'lost'
       const [hud, setHud] = useState(null);
       const [copied, setCopied] = useState(false);
+      const [brushMode, setBrushMode] = useState('paint');
 
       const stageRef = useRef(null);
       const engineRef = useRef(null);
 
       const set = useCallback((patch) => setSt(s => Object.assign({}, s, patch)), []);
 
-      useEffect(() => { localStorage.setItem('rd.panel', open ? '1' : '0'); }, [open]);
-      useEffect(() => { localStorage.setItem('rd.sec', sec); }, [sec]);
+      useEffect(() => { store.set('rd.panel', open ? '1' : '0'); }, [open]);
+      useEffect(() => { store.set('rd.sec', sec); }, [sec]);
 
       const toggleSec = useCallback((id) => setSec(s => (s === id ? '' : id)), []);
 
@@ -1462,7 +1571,7 @@
             params: st,
             running: true,
             onTick: s => setHud(s),
-            onLost: () => setWebgl(false)
+            onLost: () => setWebgl('lost')
           });
         } catch (e) { eng = null; }
         if (!eng) { setWebgl(false); return; }
@@ -1486,20 +1595,30 @@
         if (e) e.setRunning(running);
       }, [running]);
 
+      useEffect(() => {
+        const e = engineRef.current;
+        if (e) e.setErase(brushMode === 'erase');
+      }, [brushMode]);
+
       const regime = C.classify(st.F, st.k);
       const mState = C.stateAt(st.F, st.k);
       const alive = mState === C.STATE_PATTERN;
       const transient = mState === C.STATE_TRANSIENT;
-      const stateLabel = alive ? regime.name
+      const mapped = C.mapApplies(st.Du, st.Dv);
+      const stateLabel = !mapped ? 'Off the map' : alive ? regime.name
         : transient ? regime.name + ', briefly'
-        : (mState === C.STATE_FLAT ? 'Floods over' : 'Nothing takes hold');
-      const stateColor = alive ? COL.text : transient ? '#fbbf24' : '#f87171';
-      const stateNote = alive ? regime.note
+        : (mState === C.STATE_FLAT ? 'Floods over' : 'Square seed fades');
+      const stateColor = !mapped ? '#fbbf24' : alive ? COL.text : transient ? '#fbbf24' : '#f87171';
+      const stateNote = !mapped
+        ? 'Map and names were measured with diffusion ' + C.MAP_DU.toFixed(2) + ' for U and ' + C.MAP_DV.toFixed(2)
+          + ' for V. You have ' + st.Du.toFixed(2) + ' and ' + st.Dv.toFixed(2)
+          + ', so the outcome can differ. Each pattern button sets both back.'
+        : alive ? regime.note
         : transient
           ? 'A pattern forms here, then the field flattens to one uniform value. Worth watching, but it will not stay.'
           : mState === C.STATE_FLAT
             ? 'V fills the whole field evenly. No structure forms, and the screen shows one flat surface.'
-            : 'Any seed placed here fades away. Painting does not help: nothing holds.';
+            : 'The Square seed fades away here. Near the red line, larger seeds such as Blobs or Rings can survive.';
       const paletteName = (C.PALETTE_BY_ID[st.palette] || C.PALETTES[0]).name;
       const seedEntry = C.SEEDS.filter(s => s.id === st.seed)[0];
       const seedName = seedEntry ? seedEntry.name : st.seed;
@@ -1517,7 +1636,7 @@
         if (!url) return;
         const a = document.createElement('a');
         a.href = url;
-        a.download = 'reaction-diffusion-' + regime.id + '.png';
+        a.download = 'reaction-diffusion-' + (mapped ? regime.id : 'custom') + '.png';
         a.click();
       };
 
@@ -1531,6 +1650,24 @@
           navigator.clipboard.writeText(url).then(() => show('ok'), () => show('fail'));
         } else show('fail');
       };
+
+      if (webgl === 'lost') {
+        return html`
+          <${React.Fragment}>
+            <h1 className="rd-sr">Reaction Diffusion</h1>
+            <!-- the key keeps React from reusing the stage div, dead canvas included -->
+            <div key="lost" className="rd-fallback">
+              <div>
+                <p style=${{ color: COL.text }}>The browser took the graphics card away from this page.</p>
+                <p style=${{ fontSize: 13, color: COL.foot }}>
+                  This can happen after standby or a driver restart. The pattern is gone. Reload the page to start again.
+                </p>
+                <button type="button" className="lang-seg" onClick=${() => location.reload()}>Reload</button>
+              </div>
+            </div>
+          <//>
+        `;
+      }
 
       if (!webgl) {
         return html`
@@ -1559,7 +1696,7 @@
               <b>${hud.fps.toFixed(0)} fps</b>
               <span>${hud.grid}</span>
               <span>${hud.steps.toLocaleString('en-US')} steps</span>
-              <span>drag to paint, shift-drag to erase</span>
+              <span>${brushMode === 'erase' ? 'drag to erase' : 'drag to paint, shift-drag to erase'}</span>
             </div>
           `}
 
@@ -1632,7 +1769,9 @@
                     <${Slider} label="Diffusion V" value=${st.Dv} min=${C.RANGES.Dv[0]} max=${C.RANGES.Dv[1]}
                             step=${0.01} fmt=${v => v.toFixed(2)} onChange=${v => set({ Dv: v })} />
                     <p style=${{ fontSize: 11, color: COL.foot, margin: '0 0 2px' }}>
-                      ${alive
+                      ${!mapped
+                        ? html`<${React.Fragment}><b style=${{ color: stateColor }}>${stateLabel}.</b> ${stateNote}<//>`
+                        : alive
                         ? html`<${React.Fragment}>Nearest cataloged regime: <b style=${{ color: COL.label }}>${regime.name}</b><//>`
                         : html`<b style=${{ color: stateColor }}>${stateLabel} (measured).</b>`}
                     </p>
@@ -1642,9 +1781,9 @@
                 <div className="rd-row" style=${{ marginTop: 9 }}>
                   ${C.PRESETS.map(p => html`
                     <button key=${p.id} type="button"
-                            className=${'rd-chip' + (regime.id === p.id ? ' active' : '')}
+                            className=${'rd-chip' + (mapped && regime.id === p.id ? ' active' : '')}
                             title=${p.note}
-                            onClick=${() => set({ F: p.F, k: p.k })}>${p.name}</button>
+                            onClick=${() => set({ F: p.F, k: p.k, Du: C.MAP_DU, Dv: C.MAP_DV })}>${p.name}</button>
                   `)}
                 </div>
               <//>
@@ -1674,8 +1813,10 @@
                 <div style=${{ height: 9 }} />
                 <${Slider} label="Brush size" value=${st.brush} min=${C.RANGES.brush[0]} max=${C.RANGES.brush[1]}
                         step=${0.002} fmt=${v => (v * 100).toFixed(1) + '%'} onChange=${v => set({ brush: v })} />
-                <p style=${{ fontSize: 11, color: COL.foot, margin: '0 0 2px', lineHeight: 1.6 }}>
-                  Drag on the canvas to paint, hold shift to erase.
+                <${Seg} items=${[{ id: 'paint', name: 'Paint' }, { id: 'erase', name: 'Erase' }]}
+                     value=${brushMode} onChange=${setBrushMode} />
+                <p style=${{ fontSize: 11, color: COL.foot, margin: '7px 0 2px', lineHeight: 1.6 }}>
+                  Drag on the canvas to paint. Holding shift erases too.
                 </p>
               <//>
 
@@ -1688,7 +1829,7 @@
                        value=${st.res} onChange=${v => set({ res: v })} />
                 </div>
                 <p style=${{ fontSize: 11, color: COL.foot, margin: '7px 0 0', lineHeight: 1.6 }}>
-                  Grid cells along the long screen edge. Changing the grid restarts the field.
+                  Grid cells along the long screen edge. Changing the number restarts the field. Resizing the window keeps it.
                 </p>
               <//>
 
@@ -1713,7 +1854,8 @@
                     <p>
                       <b>Picture.</b> The screen shows V as a lit height map. "Relief" sets the
                       height, "Light angle" the light direction, "Edge glow" the shine on the
-                      slopes. Drag on the canvas to paint V, hold shift to erase.
+                      slopes. Drag on the canvas to paint V. To erase, hold shift or pick "Erase" under
+                      "Seed & brush".
                     </p>
                     <p>
                       <b>Map colors.</b> Each colored area belongs to the nearest named example
@@ -1722,18 +1864,24 @@
                       "Uncharted" means no named example is nearby.
                     </p>
                     <p>
+                      <b>Diffusion.</b> The map and its names hold for diffusion 1.00 for U and
+                      0.50 for V. The sliders can change both, and then the same F and k can
+                      give another pattern or none.
+                    </p>
+                    <p>
                       <b>Outlines.</b> The red line, the amber dashed line and the hatching are measured. This simulation
-                      was run offline across the map, seeded the way this tool seeds. Inside the
+                      was run offline across the map, always from the Square seed. Inside the
                       red line the pattern stays. In the hatched area a pattern forms and then
                       flattens to one uniform value. The amber dashed line marks the outer edge of
-                      both areas, and mostly lies under the red line. Outside it, the seed fades or V floods the
-                      field evenly. The offline grid was smaller than yours, and chaotic regimes
+                      both areas, and mostly lies under the red line. Outside it, the Square seed fades or V
+                      floods the field evenly. Just outside, larger seeds can still survive. The offline grid was smaller than yours, and chaotic regimes
                       can survive on a large grid where they collapse on a small one.
                     </p>
                     <p>
-                      <b>Crop.</b> Above k = 0.068 nothing survives. Below k = 0.045 patterns
-                      vanish within 1000 steps, about five seconds at the default speed. The map
-                      leaves both ranges out.
+                      <b>Crop.</b> Above k = 0.068 nothing survives. Below k = 0.045 most
+                      patterns vanish within 1000 steps, about five seconds at the default speed.
+                      Only at feed rates below about 0.02 do some last. The map leaves both
+                      ranges out.
                     </p>
                     <p>
                       <b>Gray dashed line.</b> k = √F/2 − F, the one exact curve on the map. Above
