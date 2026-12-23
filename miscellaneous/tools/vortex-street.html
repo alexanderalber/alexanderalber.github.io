@@ -388,11 +388,16 @@
          back halfway (Ladd 1994); slip reflects specularly, taking the
          mirrored population from the same row.
        - from a solid cell: halfway bounce-back, and the momentum handed to
-         the wall, 2 c f*, is added to the force on the obstacles (momentum
-         exchange, Ladd 1994; Mei et al. 2002).
+         the wall, 2 c (f* - w), is added to the force on the obstacles
+         (momentum exchange, Ladd 1994; Mei et al. 2002). The weight w is
+         what f* is in fluid at rest at density 1. Around a closed body these
+         rest parts cancel; on a body cut off by the edge of the tunnel they
+         do not, and without the subtraction the still pressure pushed it
+         with a lift coefficient of -200.
 
        p: { u, nu, cs, collision: 'trt'|'reg', walls: 'slip'|'noslip'|'periodic',
-            profile (optional override: 'uniform'|'parabolic') }            */
+            profile (optional override: 'uniform'|'parabolic'),
+            ramp (optional, length of the soft start in steps) }            */
 
     function createSim(w, h) {
       var n = w * h;
@@ -417,6 +422,19 @@
        airfoil. Peak stir speed KICK * U. Solid cells hold the rest state. */
     var KICK = 0.02;
 
+    /* Soft start: the flow begins at rest and the inflow (and with it the
+       outlet layer's target) eases up to u over RAMP_CROSSINGS sound crossings
+       of the tunnel, w / cs steps each. An impulsive start is a hammer blow on
+       the obstacle, and the sound of it rang in the box for minutes. Returns
+       the inflow speed at step k; len = 0 is the impulsive start. The shader
+       needs no code for this, its uU is set to this value every step. */
+    var RAMP_CROSSINGS = 2;
+    function rampLen(w) { return Math.round(RAMP_CROSSINGS * w * Math.sqrt(3)); }
+    function rampU(u, k, len) {
+      if (!(len > 0) || k >= len) return u;
+      return u * 0.5 * (1 - Math.cos(Math.PI * k / len));
+    }
+
     function stir(x, y, h, u, k) {
       var kx = 2 * Math.PI / h, ky = Math.PI / h, a = k * u;
       var X = x + 0.5, Y = y + 0.5;
@@ -424,6 +442,8 @@
     }
 
     function initSim(sim, p, kick) {
+      // p.ramp > 0: start at rest, stir only (its size still follows the full u)
+      var rest = p.ramp > 0;
       var w = sim.w, h = sim.h, n = sim.n, eq = new Float64Array(9);
       var k = kick === undefined ? KICK : kick;
       for (var y = 0; y < h; y++) {
@@ -431,7 +451,7 @@
           var idx = y * w + x;
           var solid = sim.mask[idx];
           var sv = stir(x, y, h, p.u, k);
-          var ux = solid ? 0 : inletU(p, y, h) + sv[0];
+          var ux = solid ? 0 : (rest ? 0 : inletU(p, y, h)) + sv[0];
           var uy = solid ? 0 : sv[1];
           feq(1, ux, uy, eq);
           for (var i = 0; i < 9; i++) sim.f[i * n + idx] = eq[i];
@@ -451,6 +471,7 @@
       var R1 = sim.rho2, X1 = sim.ux2, Y1 = sim.uy2;
       var walls = p.walls === 'noslip' ? 1 : p.walls === 'periodic' ? 2 : 0;
       var csm = p.cs || 0, isReg = p.collision === 'reg', nu = p.nu;
+      if (p.ramp > 0) p = Object.assign({}, p, { u: rampU(p.u, sim.steps, p.ramp) });
       var OFF = new Int32Array(9), PL = new Int32Array(9);
       for (var t = 0; t < 9; t++) { OFF[t] = CY[t] * w + CX[t]; PL[t] = t * n; }
       var L = spongeLen(w), xs = w - L;
@@ -478,7 +499,7 @@
               if (mask[jj] === 0) { F[ii] = f[PL[ii] + jj]; continue; }
               var oo = OPP[ii], ff = f[PL[oo] + idx];
               F[ii] = ff;
-              fx += 2 * CX[oo] * ff; fy += 2 * CY[oo] * ff;
+              fx += 2 * CX[oo] * (ff - WT[oo]); fy += 2 * CY[oo] * (ff - WT[oo]);
             }
           } else for (var i = 1; i < 9; i++) {
             var sx = x - CX[i], sy = y - CY[i];
@@ -494,7 +515,7 @@
             if (mask[j]) {
               var o = OPP[i], fo = f[o * n + idx];
               F[i] = fo;
-              fx += 2 * CX[o] * fo; fy += 2 * CY[o] * fo;
+              fx += 2 * CX[o] * (fo - WT[o]); fy += 2 * CY[o] * (fo - WT[o]);
               continue;
             }
             F[i] = f[i * n + j];
@@ -561,6 +582,29 @@
     function nuForRe(u, d, re) { return re > 0 ? u * d / re : 0; }
     function mach(u) { return u / CS_LAT; }
 
+    /* Settings that tend to blow up, fitted to about thirty runs with a
+       cylinder and a thin plate across the flow on 256 x 144 cells. Returns ''
+       or the reason:
+
+       'tau'    tau close to 1/2 and a cell Reynolds number above a limit that
+                grows with the Smagorinsky constant: without a subgrid model
+                about 10 for TRT and 25 for Regularized, about 200 for both at
+                Cs = 0.1; Cs = 0.05 is not enough even at 40
+       'speed'  the flow itself is too fast, which more Smagorinsky does not
+                cure: beside a tall obstacle, or in the no-slip channel, whose
+                mid-stream runs at 1.5 u and which at u = 0.12 blows up empty
+
+       d is the frontal height, h the height of the tunnel, in cells. */
+    function blowupRisk(p, d, h) {
+      var channel = p.walls === 'noslip', peak = channel ? 1.5 * p.u : p.u;
+      var cell = peak / p.nu, beside = peak / (1 - Math.min(0.8, d / h));
+      if (channel && p.u > 0.115) return 'speed';
+      if (cell > 30 && ((channel && p.u > 0.092) || beside > 0.17)) return 'speed';
+      if (tauFor(p.nu) - 0.5 >= 0.03) return '';
+      var k = (p.cs || 0) / 0.1;
+      return cell > (p.collision === 'reg' ? 25 : 10) + 190 * k * k * k ? 'tau' : '';
+    }
+
     var RANGES = {
       u: [0.02, 0.12],
       nu: [0.0005, 0.2],
@@ -574,6 +618,11 @@
       var r = RANGES[key];
       if (!r || !isFinite(x)) return r ? r[0] : 0;
       return clamp(x, r[0], r[1]);
+    }
+
+    /* Reynolds numbers the viscosity range can reach for this speed and size. */
+    function reRange(u, d) {
+      return [reynolds(u, d, RANGES.nu[1]), reynolds(u, d, RANGES.nu[0])];
     }
 
     /* The viscosity slider runs logarithmically over the range. */
@@ -622,9 +671,10 @@
       var c = String(code || '').replace(/\D/g, '');
       if (c.length !== 4) c = '0012';
       var m = +c[0] / 100, pp = +c[1] / 10, t = (+c.slice(2)) / 100;
-      if (t < 0.04) t = 0.04;
+      var thin = t < 0.04;          // thinner sections fall through the grid
+      if (thin) t = 0.04;
       if (m > 0 && pp === 0) pp = 0.4;
-      return { m: m, p: pp, t: t, code: c };
+      return { m: m, p: pp, t: t, code: c, thin: thin };
     }
     function nacaThick(t, xc) {
       var sx = Math.sqrt(Math.max(xc, 0));
@@ -734,41 +784,181 @@
       return rows;
     }
 
+    /* True when no fluid path leads from the inlet column to the outlet
+       column. Steps go over cell faces only; a diagonal gap between two solid
+       corners lets next to nothing through. */
+    function isBlocked(mask, w, h, walls) {
+      var seen = new Uint8Array(w * h), stack = [], y;
+      function push(j) { if (!mask[j] && !seen[j]) { seen[j] = 1; stack.push(j); } }
+      for (y = h - 1; y >= 0; y--) push(y * w);
+      while (stack.length) {
+        var j = stack.pop(), x = j % w;
+        if (x === w - 1) return false;
+        y = (j - x) / w;
+        if (x > 0) push(j - 1);
+        if (y > 0) push(j - w); else if (walls === 'periodic') push((h - 1) * w + x);
+        if (y < h - 1) push(j + w); else if (walls === 'periodic') push(x);
+        push(j + 1);
+      }
+      return true;
+    }
+
+    /* One force sample from the summed force textures of the last two steps,
+       each (fx, fy, bad cells, unused). The momentum exchange force carries an
+       oscillation that flips sign every step. Sampled every 16 steps it does
+       not average out but shows up as a slowly wandering offset: it moved the
+       mean drag of the airfoil between -0.7 and 2.2. The mean of two
+       neighbouring steps is free of it. */
+    function foldForce(b) {
+      return { fx: 0.5 * (b[0] + b[4]), fy: 0.5 * (b[1] + b[5]), bad: b[2] + b[6] };
+    }
+
     /* Force coefficient: c = 2 F / (rho0 U^2 D), rho0 = 1. */
     function coefficient(force, u, d) {
       return (u > 0 && d > 0) ? 2 * force / (u * u * d) : 0;
     }
 
-    /* ---------- Strouhal number from a lift history ----------
-       t: times in steps, c: lift coefficients, both oldest first. The mean is
-       taken out, upward zero crossings are located by linear interpolation
-       (with a hysteresis of 10 % of the amplitude so noise near zero does not
-       count twice), and the period is the mean spacing of the last crossings.
-       Returns null until there are three crossings. St = D / (U T).       */
-    function sheddingPeriod(t, c) {
-      var n = Math.min(t.length, c.length);
-      if (n < 8) return null;
-      var mean = 0, lo = Infinity, hi = -Infinity;
-      for (var i = 0; i < n; i++) { mean += c[i]; if (c[i] < lo) lo = c[i]; if (c[i] > hi) hi = c[i]; }
-      mean /= n;
-      var amp = 0.5 * (hi - lo);
-      if (!(amp > 1e-6)) return null;
-      var hyst = 0.1 * amp, armed = false, cross = [];
-      for (var k = 1; k < n; k++) {
-        var a = c[k - 1] - mean, b = c[k] - mean;
-        if (b < -hyst) armed = true;
-        if (armed && a < 0 && b >= 0) {
-          cross.push(t[k - 1] + (t[k] - t[k - 1]) * (-a / (b - a)));
-          armed = false;
-        }
-      }
-      if (cross.length < 3) return null;
-      var use = cross.slice(-6);
-      return (use[use.length - 1] - use[0]) / (use.length - 1);
+    /* ---------- vortex shedding from a lift history ----------
+       t: times in steps, c: lift coefficients, cd: drag coefficients, all
+       oldest first. o: { d, u, h, w, from }, with from the time at which the
+       soft start was over. Returns { state, period, st, count }:
+
+         settling   not known yet
+         none       the lift has died down, nothing is shed
+         irregular  the lift keeps swinging, but without a steady period
+         shedding   period is reliable, st = D / (u T)
+
+       A period counts as reliable when either the last three agree within 5 %
+       and the swing has stopped growing or shrinking, or the mean over five or
+       more has a standard error below 5 % (wakes of stalled wings are never
+       as regular as those of a cylinder).
+
+       Sound in the tunnel also swings the lift. No body sheds much faster than
+       St = 0.45 on the speed in the gap beside it, so the lift first goes
+       through a running mean of that length, and faster periods are refused.
+       Slower than St = 0.08 is refused too: a cylinder starts at 0.12, and what
+       swung a thin plate along the flow at 0.05 was the slowest sound wave
+       between top and bottom, period 2 h / cs. */
+    var ST_MAX = 0.45, ST_MIN = 0.08;
+    var STEADY = 0.05;
+
+    function lastThreeSpread(cr, N) {
+      var a = cr[N] - cr[N - 1], b = cr[N - 1] - cr[N - 2], e = cr[N - 2] - cr[N - 3];
+      return (Math.max(a, b, e) - Math.min(a, b, e)) / ((a + b + e) / 3);
     }
-    function strouhal(t, c, d, u) {
-      var T = sheddingPeriod(t, c);
-      return (T && d > 0 && u > 0) ? d / (u * T) : null;
+
+    function shedding(t, c, cd, o) {
+      var settling = { state: 'settling', period: null, st: null, count: 0 };
+      var n = t.length, k0 = 0, i;
+      while (k0 < n && t[k0] < o.from) k0++;
+      var m = n - k0;
+      if (m < 16 || !(o.d > 0) || !(o.u > 0)) return settling;
+      var span = t[n - 1] - t[k0], dt = span / (m - 1);
+      var gap = o.u / (1 - Math.min(0.8, o.d / o.h));
+      var tMin = o.d / (ST_MAX * gap), tMax = o.d / (ST_MIN * o.u), pass = o.w / o.u;
+
+      // running mean over tMin
+      var half = Math.min(Math.floor(tMin / dt / 2), m >> 2);
+      var sum = new Float64Array(m + 1);
+      for (i = 0; i < m; i++) sum[i + 1] = sum[i] + c[k0 + i];
+      var x = [], y = [];
+      for (i = half; i < m - half; i++) {
+        x.push(t[k0 + i]);
+        y.push((sum[i + half + 1] - sum[i - half]) / (2 * half + 1));
+      }
+      var L = y.length;
+      if (L < 16) return settling;
+      function swing(a, b) {
+        var lo = Infinity, hi = -Infinity;
+        for (var j = a; j < b; j++) { if (y[j] < lo) lo = y[j]; if (y[j] > hi) hi = y[j]; }
+        return 0.5 * (hi - lo);
+      }
+      // a swing below half a percent of the drag is no shedding
+      var q = Math.floor(m * 0.75), drag = 0;
+      for (i = q; i < m; i++) drag += Math.abs(cd[k0 + i]);
+      var floor = Math.max(1e-6, 0.005 * drag / (m - q));
+
+      // Look at the whole record first, then at ever later parts of it, so an
+      // old start-up vortex drops out.
+      var parts = [1, 0.7, 0.5, 0.35, 0.25], irregular = false;
+      for (var p = 0; p < parts.length; p++) {
+        var a0 = Math.floor(L * (1 - parts[p]));
+        if (L - a0 < 16) break;
+        var amp = swing(a0, L);
+        if (amp < floor) continue;
+        var mean = 0;
+        for (i = a0; i < L; i++) mean += y[i];
+        mean /= L - a0;
+        // upward crossings of the mean, with some hysteresis, and the swing
+        // between each two of them
+        var hyst = 0.15 * amp, armed = false, cr = [], am = [], lo = Infinity, hi = -Infinity;
+        for (i = a0 + 1; i < L; i++) {
+          var u0 = y[i - 1] - mean, u1 = y[i] - mean;
+          if (u1 < -hyst) armed = true;
+          if (y[i] < lo) lo = y[i];
+          if (y[i] > hi) hi = y[i];
+          if (armed && u0 < 0 && u1 >= 0) {
+            if (cr.length) am.push(0.5 * (hi - lo));
+            cr.push(x[i - 1] + (x[i] - x[i - 1]) * (-u0 / (u1 - u0)));
+            armed = false; lo = Infinity; hi = -Infinity;
+          }
+        }
+        var N = cr.length - 1;
+        if (N < 3) continue;
+        var last = x[L - 1] - cr[N];
+        var T = (cr[N] - cr[N - 3]) / 3, g = am[N - 1] / am[N - 3];
+        if (lastThreeSpread(cr, N) < STEADY && T > tMin && T < tMax && last < 1.6 * T &&
+            am[N - 1] > floor && g > 0.75 && g < 1.35) {
+          return { state: 'shedding', period: T, st: o.d / (o.u * T), count: 3 };
+        }
+        if (N < 5) continue;
+        T = (cr[N] - cr[0]) / N;
+        var sd = 0, early = 0, late = 0, hN = N >> 1;
+        for (i = 0; i < N; i++) sd += (cr[i + 1] - cr[i] - T) * (cr[i + 1] - cr[i] - T);
+        var err = Math.sqrt(sd / (N - 1) / N) / T;
+        for (i = 0; i < hN; i++) { early += am[i]; late += am[N - 1 - i]; }
+        g = late / early;
+        var level = g > 0.7 && g < 1.4;
+        if (level && err < STEADY && T > tMin && T < tMax && last < 1.6 * T) {
+          return { state: 'shedding', period: T, st: o.d / (o.u * T), count: N };
+        }
+        // while the swing still grows, a scattered period means nothing yet
+        if (level && (err >= STEADY || T >= tMax)) irregular = true;
+      }
+      // the other two verdicts need one pass of the flow through the tunnel
+      if (span < pass) return settling;
+      var a3 = Math.floor(L * 0.75), end = swing(a3, L);
+      if (end < floor && end < 1.05 * swing(L >> 1, a3)) return { state: 'none', period: null, st: null, count: 0 };
+      if (irregular) return { state: 'irregular', period: null, st: null, count: 0 };
+      return settling;
+    }
+
+    /* What the page shows for a record hist = { t, cd, cl, clc, from }, or null
+       while there is nothing to show. The means run over whole shedding
+       periods; without a period over the last quarter of the record, or its
+       last half once the wake is known to be irregular. */
+    function summarize(hist, o) {
+      var n = hist.t.length;
+      if (n < 4 || !(o.d > 0)) return null;
+      var s = shedding(hist.t, hist.cl, hist.cd, { d: o.d, u: o.u, w: o.w, h: o.h, from: hist.from });
+      // one calm stretch does not take the verdict back
+      if (s.state === 'irregular') hist.irregular = true;
+      else if (s.state === 'settling' && hist.irregular) s.state = 'irregular';
+      var record = hist.t[n - 1] - hist.t[0];
+      var span = s.period ? s.count * s.period : record * (s.state === 'irregular' ? 0.5 : 0.25);
+      var tMin = hist.t[n - 1] - span, k = n - 1;
+      while (k > 0 && hist.t[k - 1] >= tMin) k--;
+      var cd = 0, cl = 0, clc = 0, lo = Infinity, hi = -Infinity, m = n - k;
+      for (var i = k; i < n; i++) {
+        cd += hist.cd[i]; cl += hist.cl[i]; clc += hist.clc[i];
+        if (hist.cl[i] < lo) lo = hist.cl[i];
+        if (hist.cl[i] > hi) hi = hist.cl[i];
+      }
+      var swings = s.state === 'shedding' || s.state === 'irregular';
+      return {
+        cd: cd / m, cl: cl / m, clc: clc / m, clAmp: swings ? 0.5 * (hi - lo) : null,
+        state: s.state, st: s.st, period: s.period, steps: record
+      };
     }
 
     /* ---------- colour maps ----------
@@ -973,6 +1163,7 @@
 
     return {
       CX: CX, CY: CY, WT: WT, OPP: OPP, MIR: MIR, LAMBDA: LAMBDA, KICK: KICK,
+      RAMP_CROSSINGS: RAMP_CROSSINGS, rampLen: rampLen, rampU: rampU,
       HXX: HXX, HYY: HYY, HXY: HXY, HXXY: HXXY, HXYY: HXYY,
       SPONGE_FRAC: SPONGE_FRAC, SPONGE_MIN: SPONGE_MIN, SPONGE_NU: SPONGE_NU,
       spongeLen: spongeLen, spongeNu: spongeNu,
@@ -980,12 +1171,14 @@
       feq: feq, smagTau: smagTau, collide: collide, collideN: collideN,
       createSim: createSim, initSim: initSim, stepCPU: stepCPU, totalMass: totalMass,
       CS_LAT: CS_LAT, tauFor: tauFor, reynolds: reynolds, nuForRe: nuForRe, mach: mach,
+      reRange: reRange, blowupRisk: blowupRisk,
       RANGES: RANGES, clamp: clamp, clampTo: clampTo, nuToSlider: nuToSlider, sliderToNu: sliderToNu,
       SHAPE_LIMIT: SHAPE_LIMIT, SHAPE_TYPES: SHAPE_TYPES, makeShape: makeShape,
       parseNaca: parseNaca, nacaThick: nacaThick, nacaCamber: nacaCamber,
       insideShape: insideShape, rasterize: rasterize, stampSegment: stampSegment, hitTest: hitTest,
       frontalHeight: frontalHeight, coefficient: coefficient,
-      sheddingPeriod: sheddingPeriod, strouhal: strouhal,
+      isBlocked: isBlocked, foldForce: foldForce, ST_MAX: ST_MAX,
+      shedding: shedding, summarize: summarize,
       oklabToSrgb: oklabToSrgb, lch: lch, ramp: ramp, MAPS: MAPS,
       PRESETS: PRESETS, DEFAULTS: DEFAULTS, STATE_KEYS: STATE_KEYS, RES_STEPS: RES_STEPS,
       COLLISIONS: COLLISIONS, WALLS: WALLS, VIEWS: VIEWS,
@@ -1050,8 +1243,9 @@
           s += '    else { if (edge) q.y ' + (cy === 1 ? '+= H' : '-= H') + ';\n';
           close += '}';
         }
-        s += '    if (solid(q)) { f' + i + ' = s' + o + '; fx += ' + fl(2 * CX[o]) + ' * s' + o +
-             '; fy += ' + fl(2 * CY[o]) + ' * s' + o + '; }\n';
+        var df = '(s' + o + ' - ' + fl(WT[o]) + ')';
+        s += '    if (solid(q)) { f' + i + ' = s' + o + '; fx += ' + fl(2 * CX[o]) + ' * ' + df +
+             '; fy += ' + fl(2 * CY[o]) + ' * ' + df + '; }\n';
         s += '    else { f' + i + ' = ' + pop(i, 'q') + ';';
         if (cx === -1) {
           s += '\n      if (outl) { vec4 mq = texelFetch(uC, q, 0);' +
@@ -1188,13 +1382,14 @@
     ].join('\n').replace('@GATHER@', gatherSource()).replace('@ABSORB@', absorbSource());
 
     /* Start state, initSim in GLSL: equilibrium at the inflow velocity plus
-       the sideways kick, rest state in solid cells. */
+       the stir, rest state in solid cells. uBase is 1 for the impulsive start
+       and 0 for the soft one, which begins with the stir alone. */
     var INIT = [
       HEAD,
       'uniform sampler2D uMask;',
       'uniform ivec2 uSize;',
       'uniform int uProfile;',
-      'uniform float uU, uKick;',
+      'uniform float uU, uKick, uBase;',
       'layout(location=0) out vec4 oA;',
       'layout(location=1) out vec4 oB;',
       'layout(location=2) out vec4 oC;',
@@ -1203,7 +1398,7 @@
       '  ivec2 p = ivec2(gl_FragCoord.xy);',
       '  bool sol = texelFetch(uMask, p, 0).r > 0.5;',
       '  float Hf = float(uSize.y), e = float(p.y) + 0.5;',
-      '  float ux = uProfile == 0 ? uU : 6.0*uU*e*(Hf - e)/(Hf*Hf);',
+      '  float ux = uBase * (uProfile == 0 ? uU : 6.0*uU*e*(Hf - e)/(Hf*Hf));',
       '  float kx = 6.283185307179586/Hf, ky = 3.141592653589793/Hf, a = uKick*uU;',
       '  float X = float(p.x) + 0.5;',
       '  ux += 0.5*a*sin(kx*X)*cos(ky*e);',
@@ -1461,6 +1656,7 @@
       } catch (e) {
         if (window.console) console.error(e);
         container.innerHTML = '';
+        if (gl.isContextLost() && opts.onLost) opts.onLost();
         return null;
       }
       var U = {};
@@ -1485,19 +1681,20 @@
       var DIV = flat(core.MAPS.vort), PRES = flat(core.MAPS.pres), SEQ = flat(core.MAPS.speed);
 
       var GW = 0, GH = 0;
-      var st = [null, null], cur = 0;        // each {A, B, C, fbo}
-      var forceTex = null;
-      var maskTex = null, mask = null, paint = null, maskBytes = null, frontal = 0, atInlet = false;
+      var st = [null, null], cur = 0;        // each {A, B, C, F, fbo}; F holds the step's forces
+      var maskTex = null, mask = null, paint = null, maskBytes = null, frontal = 0, atInlet = false, blocked = false;
       var derT = null, derF = null;
       var dyeT = [null, null], dyeF = [null, null], dcur = 0;
       var partT = [null, null], partF = [null, null], pcur = 0;
       var red = [];                           // reduction chain {tex, fbo, w, h}
-      var pbo = gl.createBuffer(), fence = null, fenceStep = 0, readBuf = new Float32Array(4);
+      var pbo = gl.createBuffer(), fence = null, fenceStep = 0, fenceAge = 0, readBuf = new Float32Array(8);
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
-      gl.bufferData(gl.PIXEL_PACK_BUFFER, 16, gl.STREAM_READ);
+      gl.bufferData(gl.PIXEL_PACK_BUFFER, 32, gl.STREAM_READ);   // two texels of four floats
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
       var disposed = false, ctxLost = false, rafId = 0, totalSteps = 0, seed = 0;
+      var flowSteps = 0;                      // steps since the flow was last reset
       var allocOk = true;
+      function rampSteps() { return headless ? (params.ramp || 0) : core.rampLen(GW); }
 
       function tex(w, h, ifmt, filter) {
         var t = gl.createTexture();
@@ -1540,10 +1737,10 @@
         freeAll();
         GW = w; GH = h;
         allocOk = true;
-        forceTex = T(w, h, gl.RGBA32F, gl.NEAREST);
         for (var i = 0; i < 2; i++) {
           var A = T(w, h, gl.RGBA32F, gl.NEAREST), B = T(w, h, gl.RGBA32F, gl.NEAREST), Cc = T(w, h, gl.RGBA32F, gl.NEAREST);
-          st[i] = { A: A, B: B, C: Cc, fbo: FB([A, B, Cc, forceTex]) };
+          var Ff = T(w, h, gl.RGBA32F, gl.NEAREST);
+          st[i] = { A: A, B: B, C: Cc, F: Ff, fbo: FB([A, B, Cc, Ff]) };
           dyeT[i] = T(w, h, gl.RGBA16F, gl.LINEAR); dyeF[i] = FB([dyeT[i]]);
           partT[i] = T(PSIDE, PSIDE, gl.RGBA32F, gl.NEAREST); partF[i] = FB([partT[i]]);
         }
@@ -1607,6 +1804,7 @@
         frontal = core.frontalHeight(mask, GW, GH);
         atInlet = false;
         for (var y = 0; y < GH && !atInlet; y++) if (mask[y * GW]) atInlet = true;
+        blocked = frontal === GH && core.isBlocked(mask, GW, GH, params.walls);
       }
       function rebuildMask() {
         core.rasterize(shapes, GW, GH, paint, mask);
@@ -1620,8 +1818,10 @@
         gl.uniform1i(U.init.uProfile, profileFlag());
         gl.uniform1f(U.init.uU, params.u);
         gl.uniform1f(U.init.uKick, kick === undefined ? core.KICK : kick);
+        gl.uniform1f(U.init.uBase, rampSteps() > 0 ? 0 : 1);
         draw(st[0].fbo, GW, GH);
         cur = 0;
+        flowSteps = 0;
         if (fence) { gl.deleteSync(fence); fence = null; }
       }
 
@@ -1653,21 +1853,19 @@
         gl.uniform1f(u.uSpongeL, L);
         gl.uniform1f(u.uSpongeNu, core.SPONGE_NU);
         gl.uniform1f(u.uAbsorb, params.absorb === false ? 0 : core.ABSORB);
-        gl.uniform1f(u.uU, params.u);
+        gl.uniform1f(u.uU, core.rampU(params.u, flowSteps, rampSteps()));
         gl.uniform1f(u.uNu, params.nu);
         gl.uniform1f(u.uCs, params.cs);
         gl.uniform1f(u.uLambda, core.LAMBDA);
         draw(d.fbo, GW, GH);
         cur = 1 - cur;
         totalSteps++;
+        flowSteps++;
       }
 
-      /* Reduce the force texture to one texel and read it back without
-         stalling: readPixels into a pixel buffer, a fence, and the result
-         is picked up a frame or two later. */
-      function requestSample() {
-        if (fence) return;
-        var src = forceTex, sw = GW, sh = GH;
+      /* Sum a force texture into the last target of the reduction chain. */
+      function reduceForce(src) {
+        var sw = GW, sh = GH;
         gl.useProgram(P.red);
         for (var i = 0; i < red.length; i++) {
           bindTex(0, src, U.red.uSrc);
@@ -1676,12 +1874,24 @@
           src = red[i].tex; sw = red[i].w; sh = red[i].h;
         }
         gl.bindFramebuffer(gl.FRAMEBUFFER, red[red.length - 1].fbo);
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
-        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, 0);
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      }
+
+      /* Reduce the force textures of the last two steps to one texel each (see
+         foldForce for why two) and read them back without stalling: readPixels
+         into a pixel buffer, a fence, and the result is picked up a frame or
+         two later. */
+      function requestSample() {
+        if (fence) return;
+        for (var k = 0; k < 2; k++) {
+          reduceForce(st[k === 0 ? cur : 1 - cur].F);
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+          gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, 16 * k);
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        }
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
         fenceStep = totalSteps;
+        fenceAge = flowSteps;
         gl.flush();
       }
       function pollSample() {
@@ -1692,16 +1902,16 @@
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
         gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, readBuf);
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-        var fx = readBuf[0], fy = readBuf[1], bad = readBuf[2];
+        var fo = core.foldForce(readBuf), fx = fo.fx, fy = fo.fy, bad = fo.bad;
         if (!isFinite(fx) || !isFinite(fy) || !(bad < 0.5)) {
           // smoke and tracers were advected by the broken velocities too
           resetFlow();
           clearFbo(dyeF[0]); clearFbo(dyeF[1]);
           initParticles();
-          if (opts.onBlowup) opts.onBlowup({ step: fenceStep, cells: isFinite(bad) ? Math.round(bad) : null });
+          if (opts.onBlowup) opts.onBlowup({ step: fenceStep, blocked: blocked });
           return;
         }
-        if (opts.onSample) opts.onSample({ t: fenceStep, fx: fx, fy: fy, d: frontal });
+        if (opts.onSample) opts.onSample({ t: fenceStep, fx: fx, fy: fy, d: frontal, age: fenceAge, ramp: rampSteps() });
       }
 
       function advectDye(n) {
@@ -1769,6 +1979,8 @@
         }
       }
 
+      function gridInfo() { return { w: GW, h: GH, d: frontal, atInlet: atInlet, blocked: blocked }; }
+
       function resize(force) {
         if (headless) return;
         var w = container.clientWidth || window.innerWidth;
@@ -1779,7 +1991,7 @@
         var g = core.gridFor(res, w, h, force ? null : { w: GW, h: GH });
         if (force || g.w !== GW || g.h !== GH) {
           allocate(g.w, g.h);
-          if (opts.onRegrid) opts.onRegrid({ w: GW, h: GH, d: frontal, atInlet: atInlet });
+          if (opts.onRegrid) opts.onRegrid(gridInfo());
         }
       }
 
@@ -1845,7 +2057,11 @@
         canvas.addEventListener('pointerup', onUp);
         canvas.addEventListener('pointercancel', onUp);
       }
-      function onLost(ev) { ev.preventDefault(); ctxLost = true; if (opts.onLost) opts.onLost(); }
+      function onLost(ev) {
+        if (disposed) return;                 // given back on purpose
+        ev.preventDefault(); ctxLost = true;
+        if (opts.onLost) opts.onLost();
+      }
       canvas.addEventListener('webglcontextlost', onLost);
 
       // ---- main loop
@@ -1883,6 +2099,8 @@
           for (var k in p) if (p.hasOwnProperty(k)) params[k] = p[k];
           // switching to or from the channel profile changes the inflow shape
           if (p.walls !== undefined && (p.walls === 'noslip') !== (wallsBefore === 'noslip')) resetFlow();
+          // periodic walls open a way around an obstacle that fills the height
+          if (p.walls !== undefined && p.walls !== wallsBefore) uploadMask();
         },
         setMode: function (m) { mode = m; },
         setShapes: function (list) {
@@ -1914,7 +2132,7 @@
           resize(true);
           if (!running) display();
         },
-        getGrid: function () { return { w: GW, h: GH, d: frontal, atInlet: atInlet }; },
+        getGrid: gridInfo,
         getAspect: function () { return GH > 0 ? GW / GH : 1; },
         frontalFor: function (list) {
           return core.frontalHeight(core.rasterize(list, GW, GH, paint, null), GW, GH);
@@ -1925,17 +2143,10 @@
         stepN: function (n) { for (var i = 0; i < n; i++) simStep(); },
         setParamsRaw: function (p) { for (var k in p) if (p.hasOwnProperty(k)) params[k] = p[k]; },
         readForce: function () {
-          // the same reduction as requestSample, read back synchronously
-          var src = forceTex, sw = GW, sh = GH;
-          gl.useProgram(P.red);
-          for (var i = 0; i < red.length; i++) {
-            bindTex(0, src, U.red.uSrc);
-            gl.uniform2i(U.red.uSrcSize, sw, sh);
-            draw(red[i].fbo, red[i].w, red[i].h);
-            src = red[i].tex; sw = red[i].w; sh = red[i].h;
-          }
+          // the same reduction as requestSample, read back synchronously, for
+          // the last step alone
+          reduceForce(st[cur].F);
           var out = new Float32Array(4);
-          gl.bindFramebuffer(gl.FRAMEBUFFER, red[red.length - 1].fbo);
           gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, out);
           gl.bindFramebuffer(gl.FRAMEBUFFER, null);
           return { fx: out[0], fy: out[1], bad: out[2] };
@@ -1955,19 +2166,20 @@
         },
         startRecord: function (onDone) {
           if (recorder || !canvas.captureStream || typeof MediaRecorder === 'undefined') return false;
-          var stream = canvas.captureStream(60);
-          var mime = MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-            ? 'video/webm;codecs=vp9' : 'video/webm';
-          try { recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 8000000 }); }
+          var mime = ['video/webm;codecs=vp9', 'video/webm', 'video/mp4'].filter(function (t) {
+            return MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t);
+          })[0];
+          if (!mime) return false;
+          try { recorder = new MediaRecorder(canvas.captureStream(60), { mimeType: mime, videoBitsPerSecond: 8000000 }); }
           catch (e) { recorder = null; return false; }
           recChunks = [];
           recorder.ondataavailable = function (ev) { if (ev.data && ev.data.size) recChunks.push(ev.data); };
           recorder.onstop = function () {
-            var blob = new Blob(recChunks, { type: 'video/webm' });
+            var blob = new Blob(recChunks, { type: mime.split(';')[0] });
             recChunks = []; recorder = null;
             if (onDone) onDone(blob);
           };
-          recorder.start();
+          try { recorder.start(); } catch (e) { recorder = null; return false; }
           return true;
         },
         stopRecord: function () { if (recorder && recorder.state !== 'inactive') recorder.stop(); },
@@ -1996,7 +2208,7 @@
       return api;
     }
 
-    return { create: create, SIM_SOURCE: SIM, PSIDE: PSIDE };
+    return { create: create, SIM_SOURCE: SIM, INIT_SOURCE: INIT, PSIDE: PSIDE };
   })();
   </script>
 
@@ -2012,9 +2224,16 @@
 
     /* Measurement history: one sample per frame (every `steps` lattice steps),
        capped, cleared whenever geometry or flow parameters change so a mean
-       never mixes two experiments. */
+       never mixes two experiments. from: the step at which the soft start is
+       over; age: steps since the flow was reset, at the last sample. */
     const HIST_MAX = 3000;
-    function newHist() { return { t: [], cd: [], cl: [], clc: [], start: 0 }; }
+    function newHist() { return { t: [], cd: [], cl: [], clc: [], from: 0, age: 0, irregular: false }; }
+
+    /* Browser storage can be blocked; the page then just forgets the panel. */
+    function loadPref(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
+    function savePref(key, v) { try { localStorage.setItem(key, v); } catch (e) {} }
+
+    const SHED_LABEL = { settling: 'settling', none: 'no shedding', irregular: 'irregular' };
 
     function fmt(v, d) { return v === null || v === undefined || !isFinite(v) ? '-' : v.toFixed(d); }
     function fmtRe(re) {
@@ -2120,28 +2339,6 @@
     const TYPE_NAMES = { circle: 'Cylinder', box: 'Box', naca: 'Airfoil' };
     const RE_CHIPS = [20, 100, 200, 500, 1000, 5000];
 
-    function summarize(hist, d, u) {
-      const n = hist.t.length;
-      if (n < 4) return null;
-      const T = C.sheddingPeriod(hist.t, hist.cl);
-      // average over the last three periods if there is shedding, else over
-      // the last quarter of the record
-      const span = T ? 3 * T : 0.25 * (hist.t[n - 1] - hist.t[0]);
-      const tMin = hist.t[n - 1] - span;
-      let k = n - 1;
-      while (k > 0 && hist.t[k - 1] >= tMin) k--;
-      let cd = 0, cl = 0, clc = 0, m = 0, lo = Infinity, hi = -Infinity;
-      for (let i = k; i < n; i++) {
-        cd += hist.cd[i]; cl += hist.cl[i]; clc += hist.clc[i]; m++;
-        if (hist.cl[i] < lo) lo = hist.cl[i];
-        if (hist.cl[i] > hi) hi = hist.cl[i];
-      }
-      return {
-        cd: cd / m, cl: cl / m, clc: clc / m, clAmp: T ? 0.5 * (hi - lo) : null,
-        st: T && d > 0 ? d / (u * T) : null, period: T, steps: hist.t[n - 1] - hist.start
-      };
-    }
-
     function App() {
       const [st, setSt] = useState(() => {
         const d = C.decodeState(location.hash);
@@ -2152,13 +2349,14 @@
       const [mode, setMode] = useState('move');
       const [selId, setSelId] = useState(null);
       const [running, setRunning] = useState(true);
-      const [open, setOpen] = useState(() => localStorage.getItem('vs.panel') !== '0');
-      const [sec, setSec] = useState(() => localStorage.getItem('vs.sec') || 'flow');
-      const [webgl, setWebgl] = useState(true);
+      const [open, setOpen] = useState(() => loadPref('vs.panel') !== '0');
+      const [sec, setSec] = useState(() => loadPref('vs.sec') || 'flow');
+      const [webgl, setWebgl] = useState('ok');   // 'none': not supported, 'lost': taken away
       const [hud, setHud] = useState(null);
-      const [grid, setGrid] = useState({ w: 0, h: 0, d: 0 });
+      const [grid, setGrid] = useState({ w: 0, h: 0, d: 0, atInlet: false, blocked: false });
       const [alert, setAlert] = useState(null);
-      const [copied, setCopied] = useState(false);
+      const [copied, setCopied] = useState('');   // '', 'ok' or 'fail'
+      const [recFail, setRecFail] = useState(false);
       const [rec, setRec] = useState(false);
       const [tick, setTick] = useState(0);
 
@@ -2177,8 +2375,8 @@
       const set = useCallback((patch) => setSt(s => Object.assign({}, s, patch)), []);
       const clearHist = useCallback(() => { histRef.current = newHist(); setTick(t => t + 1); }, []);
 
-      useEffect(() => { localStorage.setItem('vs.panel', open ? '1' : '0'); }, [open]);
-      useEffect(() => { localStorage.setItem('vs.sec', sec); }, [sec]);
+      useEffect(() => { savePref('vs.panel', open ? '1' : '0'); }, [open]);
+      useEffect(() => { savePref('vs.sec', sec); }, [sec]);
       const toggleSec = useCallback((id) => setSec(s => (s === id ? '' : id)), []);
 
       const onPointer = useCallback((type, u, v) => {
@@ -2207,10 +2405,13 @@
       }, []);
 
       const onSample = useCallback((s) => {
-        const h = histRef.current, p = stRef.current;
-        const d = s.d;
+        const p = stRef.current, d = s.d;
+        // a younger flow than at the last sample: it was reset in between
+        if (s.age < histRef.current.age) histRef.current = newHist();
+        const h = histRef.current;
         if (h.t.length && s.t <= h.t[h.t.length - 1]) return;
-        if (!h.t.length) h.start = s.t;
+        if (!h.t.length) h.from = s.t + Math.max(0, s.ramp - s.age);
+        h.age = s.age;
         h.t.push(s.t);
         h.cd.push(C.coefficient(s.fx, p.u, d));
         h.cl.push(C.coefficient(s.fy, p.u, d));
@@ -2222,7 +2423,7 @@
       }, []);
 
       useEffect(() => {
-        if (!stageRef.current || !window.VSGL) { setWebgl(false); return; }
+        if (!stageRef.current || !window.VSGL) { setWebgl('none'); return; }
         let eng = null;
         try {
           eng = window.VSGL.create(stageRef.current, {
@@ -2235,20 +2436,21 @@
             onTick: s => { setHud(s); setTick(t => t + 1); },
             onSample: onSample,
             onRegrid: g => { setGrid(g); histRef.current = newHist(); },
-            onBlowup: () => {
+            onBlowup: b => {
               histRef.current = newHist();
               // three in a row: stop instead of flickering through restarts
+              // (each of them takes the soft start and some more)
               const now = Date.now();
-              const recent = blowRef.current.filter(t => now - t < 15000).concat([now]);
+              const recent = blowRef.current.filter(t => now - t < 60000).concat([now]);
               blowRef.current = recent;
               const stop = recent.length >= 3;
               if (stop) { blowRef.current = []; setRunning(false); }
-              setAlert({ at: now, stopped: stop });
+              setAlert({ at: now, stopped: stop, blocked: b.blocked });
             },
-            onLost: () => setWebgl(false)
+            onLost: () => setWebgl('lost')
           });
         } catch (e) { eng = null; if (window.console) console.error(e); }
-        if (!eng) { setWebgl(false); return; }
+        if (!eng) { setWebgl(w => (w === 'lost' ? w : 'none')); return; }
         engineRef.current = eng;
         setGrid(eng.getGrid());
         return () => { eng.dispose(); engineRef.current = null; };
@@ -2266,6 +2468,8 @@
         setGrid(e.getGrid());
         clearHist();
       }, [shapes]);
+      // whether the tunnel is blocked depends on the walls, too
+      useEffect(() => { const e = engineRef.current; if (e) setGrid(e.getGrid()); }, [st.walls]);
       // a change of the flow parameters starts a new measurement
       useEffect(() => { clearHist(); }, [st.u, st.nu, st.cs, st.collision, st.walls]);
 
@@ -2337,23 +2541,45 @@
         const e = engineRef.current;
         if (!e) return;
         if (rec) { e.stopRecord(); return; }
-        if (e.startRecord(blob => {
+        const ok = e.startRecord(blob => {
           setRec(false);
           const url = URL.createObjectURL(blob);
-          download(url, 'vortex-street.webm');
+          download(url, blob.type === 'video/mp4' ? 'vortex-street.mp4' : 'vortex-street.webm');
           setTimeout(() => URL.revokeObjectURL(url), 5000);
-        })) setRec(true);
+        });
+        if (ok) setRec(true);
+        setRecFail(!ok);
       };
+      // the address bar carries the state too, so a refused copy still leaves a way
+      const stateToUrl = () => history.replaceState(null, '', location.pathname + '#' + C.encodeState(st, shapes));
       const copyLink = () => {
-        const hash = '#' + C.encodeState(st, shapes);
-        history.replaceState(null, '', location.pathname + hash);
-        const done = () => { setCopied(true); setTimeout(() => setCopied(false), 1400); };
+        stateToUrl();
+        const show = (what, ms) => { setCopied(what); setTimeout(() => setCopied(''), ms); };
+        const ok = () => show('ok', 1400), fail = () => show('fail', 6000);
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(location.href).then(done, done);
-        } else done();
+          navigator.clipboard.writeText(location.href).then(ok, fail);
+        } else fail();
       };
 
-      if (!webgl) {
+      if (webgl === 'lost') {
+        return html`
+          <${React.Fragment}>
+            <h1 className="vs-sr">Vortex Street</h1>
+            <div className="vs-fallback">
+              <div role="alert">
+                <p style=${{ color: COL.text }}>The browser lost its connection to the graphics card.</p>
+                <p style=${{ fontSize: 13, color: COL.note }}>
+                  This can happen after standby, a driver update or when the graphics memory runs out.
+                  Reloading starts the simulation again with the same settings and shapes. Freehand drawings are lost.
+                </p>
+                <button type="button" className="tool-btn"
+                        onClick=${() => { stateToUrl(); location.reload(); }}>${icon('reset')} Reload</button>
+              </div>
+            </div>
+          <//>
+        `;
+      }
+      if (webgl !== 'ok') {
         return html`
           <${React.Fragment}>
             <h1 className="vs-sr">Vortex Street</h1>
@@ -2373,10 +2599,15 @@
       const tau = C.tauFor(st.nu);
       const cellRe = st.u / st.nu;
       const peak = st.walls === 'noslip' ? 1.5 * st.u : st.u;
-      const edgy = tau - 0.5 < 0.03 && cellRe > 8 && st.cs === 0 && st.collision === 'trt';
+      const risk = grid.h > 0 ? C.blowupRisk(st, d, grid.h) : '';
+      const reLimits = d > 0 ? C.reRange(st.u, d) : [0, 0];
+      // half a percent of slack, the chips are round numbers
+      const reachable = (r) => d > 0 && r >= reLimits[0] * 0.995 && r <= reLimits[1] * 1.005;
       // an obstacle in the inlet column has no front face: what it feels is
       // the pressure that drives the whole channel, not a drag
-      const m = grid.atInlet ? null : summarize(histRef.current, d, st.u);
+      const m = grid.atInlet || grid.blocked ? null
+        : C.summarize(histRef.current, { d: d, u: st.u, w: grid.w, h: grid.h });
+      const stText = !m ? '-' : m.st !== null ? fmt(m.st, 3) : SHED_LABEL[m.state];
       const single = shapes.length === 1 ? shapes[0] : null;
       const hint = mode === 'move'
         ? (shapes.length ? 'drag obstacles' : 'add an obstacle or draw one')
@@ -2388,11 +2619,17 @@
           <div className=${'vs-stage' + (mode === 'move' ? ' move' : '')} ref=${stageRef}></div>
           <a className="vs-back" href="/miscellaneous/#playground">← Playground</a>
 
-          ${alert && html`
+          ${grid.blocked ? html`
+            <div className="vs-alert" role="alert">
+              The obstacles block the whole tunnel from top to bottom. The inflow has nowhere to go, so the
+              pressure rises until the simulation breaks off. Leave a gap somewhere.
+              ${alert && alert.stopped ? ' Paused after three restarts in a row.' : ''}
+            </div>
+          ` : alert && !alert.blocked && html`
             <div className="vs-alert" role="alert">
               The flow blew up and was restarted. It was too fast for this grid. To prevent this:
-              raise the viscosity or lower the speed (both under Flow), or turn up the Smagorinsky
-              constant or switch the collision to Regularized (both under Solver).
+              lower the speed or raise the viscosity (both under Flow), and keep the Smagorinsky
+              constant (under Solver) at 0.1 or more.
               ${alert.stopped ? ' Paused after three restarts in a row.' : ''}
             </div>
           `}
@@ -2404,7 +2641,7 @@
               ${m && single && single.type === 'naca'
                 ? html`<span>c<sub>L</sub> ${fmt(m.clc, 2)} per chord</span>`
                 : m && m.clAmp !== null && html`<span>c<sub>L</sub> ±${fmt(m.clAmp, 2)}</span>`}
-              ${m && m.st !== null && html`<span>St ${fmt(m.st, 3)}</span>`}
+              ${m && html`<span>${m.state === 'none' ? stText : 'St ' + stText}</span>`}
               <span>${hud.fps.toFixed(0)} fps · ${Math.round(hud.mlups)} MLUPS</span>
               <span>${hud.w}×${hud.h}</span>
               <span>${hint}</span>
@@ -2456,18 +2693,27 @@
                 <div className="vs-row" style=${{ margin: '2px 0 8px' }}>
                   <span style=${{ fontSize: 11.5, color: COL.label }}>Set Re</span>
                   ${RE_CHIPS.map(r => html`
-                    <button key=${r} type="button" className="vs-chip" disabled=${!(d > 0)}
+                    <button key=${r} type="button" className="vs-chip" disabled=${!reachable(r)}
                             onClick=${() => setRe(r)}>${r}</button>
                   `)}
                 </div>
                 <p className="vs-note">
                   Re = U·D/ν = ${fmtRe(re)}. D is the frontal height of the obstacles: ${d > 0 ? d + ' cells' : 'no obstacle'}.
                   τ = ${tau.toFixed(4)}, cell Reynolds number U/ν = ${cellRe.toFixed(1)}.
+                  ${d > 0 && !RE_CHIPS.every(reachable) ? ` An obstacle ${d} cells high at this speed allows Re ${fmtRe(reLimits[0])} to ${fmtRe(reLimits[1])}.` : ''}
                 </p>
-                ${edgy && html`
+                ${risk === 'speed' && html`
                   <p className="vs-note vs-warn">
-                    The flow is likely to blow up at sharp corners. TRT without a subgrid model is unstable
-                    this close to τ = ½. Turn up the Smagorinsky constant under Solver to prevent it.
+                    The flow is likely to blow up because it is too fast
+                    ${' '}${st.walls === 'noslip' ? 'for a channel with no-slip walls. In the middle it runs at 1.5 U.'
+                      : 'beside the obstacle, where it has to squeeze through the gap.'} Lower the inflow speed.
+                  </p>
+                `}
+                ${risk === 'tau' && html`
+                  <p className="vs-note vs-warn">
+                    The flow is likely to blow up at sharp corners. τ is very close to ½ for this speed.
+                    ${' '}${st.cs < 0.1 ? 'Set the Smagorinsky constant under Solver to 0.1 or more, or raise the viscosity.'
+                      : 'Raise the viscosity, lower the speed or turn the Smagorinsky constant under Solver up further.'}
                   </p>
                 `}
                 ${C.mach(peak) > 0.25 && html`
@@ -2509,6 +2755,9 @@
                         ${icon('remove')} Remove
                       </button>
                     </div>
+                    ${selected.type === 'naca' && C.parseNaca(selected.code).thin && html`
+                      <p className="vs-note">Drawn 4 % thick. Thinner sections are too thin for the grid.</p>
+                    `}
                     ${selected.type === 'circle' && html`
                       <${Slider} label="Diameter" value=${selected.p1} min=${0.01} max=${0.3} step=${0.0025}
                               show=${(selected.p1 * 200).toFixed(1) + '% of height · ' + Math.round(selected.p1 * 2 * grid.h) + ' cells'}
@@ -2541,11 +2790,11 @@
               <//>
 
               <${Section} id="meas" title="Measurements"
-                       summary=${m ? 'cD ' + fmt(m.cd, 2) + (m.st !== null ? ' · St ' + fmt(m.st, 3) : '') : ''}
+                       summary=${m ? 'cD ' + fmt(m.cd, 2) + (m.st !== null ? ' · St ' + stText : '') : ''}
                        open=${sec === 'meas'} onToggle=${toggleSec}>
                 <div className="vs-meas">
                   <span>c<sub>D</sub></span><b>${m ? fmt(m.cd, 3) : '-'}</b>
-                  <span>St</span><b>${m && m.st !== null ? fmt(m.st, 3) : '-'}</b>
+                  <span>St</span><b>${stText}</b>
                   <span>c<sub>L</sub> mean</span><b>${m ? fmt(m.cl, 3) : '-'}</b>
                   <span>c<sub>L</sub> ±</span><b>${m && m.clAmp !== null ? fmt(m.clAmp, 3) : '-'}</b>
                   ${single && single.type === 'naca' && html`
@@ -2561,14 +2810,26 @@
                     flow through the tunnel. Drag and lift coefficients are meaningless in this case and are hidden.
                   </p>
                 `}
+                ${grid.blocked && html`
+                  <p className="vs-note vs-warn">The obstacles block the whole tunnel, so there is nothing to measure.</p>
+                `}
+                ${m && m.st === null && html`
+                  <p className="vs-note">
+                    ${m.state === 'none' ? 'The lift has died down. No vortices are being shed, so there is no Strouhal number.'
+                      : m.state === 'irregular' ? 'The lift swings, but not with a steady shedding period, so no Strouhal number is shown. The wake of a stalled airfoil does this. Sound left in the tunnel after an obstacle was moved does it too; Restart flow gets rid of that.'
+                      : 'The flow is still settling. The Strouhal number appears once the period of the lift is steady. That takes about half a minute for the cylinder and a minute or more for other shapes.'}
+                  </p>
+                `}
                 <${Plot} hist=${histRef.current} tick=${tick} />
                 <p className="vs-note">
                   <span style=${{ color: '#7cc4f0' }}>c<sub>D</sub></span> and
                   <span style=${{ color: '#f59e5b' }}> c<sub>L</sub></span>${' '}over the last
-                  ${' '}${m ? Math.round(m.steps).toLocaleString('en-US') : 0} steps. Ignore the first few thousand steps:
-                  they are the start-up. Any change restarts the record. The coefficients are 2F/(ρU²D), with D the
-                  frontal height. They are averaged over the last three shedding periods (without shedding: over
-                  the last quarter of the record). The Strouhal number is D/(U·T), with T the period of the lift.
+                  ${' '}${m ? Math.round(m.steps).toLocaleString('en-US') : 0} steps. After a restart the inflow
+                  eases up from rest, which takes the first few seconds. Any change restarts the record.
+                  The coefficients are 2F/(ρU²D), with D the frontal height. They are averaged over at least three
+                  shedding periods. Without a steady period the average runs over the last quarter of the record,
+                  or its last half if the wake is irregular.
+                  The Strouhal number is D/(U·T), with T the period of the lift.
                 </p>
               <//>
 
@@ -2642,11 +2903,15 @@
                     ${rec ? 'Stop recording' : 'Record video'}
                   </button>
                   <button type="button" className="tool-btn tool-btn-sm" onClick=${copyLink}>
-                    ${icon(copied ? 'check' : 'link')} ${copied ? 'Copied' : 'Copy link'}
+                    ${icon(copied === 'ok' ? 'check' : 'link')} ${copied === 'ok' ? 'Copied' : 'Copy link'}
                   </button>
                 </div>
+                <p className="vs-note" role="status" style=${{ marginTop: 7 }}>
+                  ${copied === 'fail' ? 'The browser did not allow copying. The link is in the address bar now, copy it from there.' : ''}
+                  ${recFail ? ' This browser cannot record the canvas as a video.' : ''}
+                </p>
                 <p className="vs-note" style=${{ marginTop: 7 }}>
-                  Record video captures the canvas as WebM until you stop it. The link stores the settings
+                  Record video captures the canvas as WebM (or MP4 where the browser has no WebM) until you stop it. The link stores the settings
                   and the shapes. Freehand drawings are not included.
                 </p>
               <//>
@@ -2672,13 +2937,14 @@
                     number is 0.30. This solver gets 0.297 with 16 cells across the cylinder and 0.302
                     with 64. Drag comes out about 3 % high at 64 cells and 7 % at 16. The cause: round
                     obstacles are built from square cells. The Schäfer-Turek preset copies the benchmark's
-                    channel and cylinder. Its length depends on your screen, so its numbers drift a little
-                    further. In the Cylinder preset, the slip walls are close to the obstacle. So that cylinder
+                    channel and cylinder. Its length depends on your screen, so its numbers can differ a little
+                    more. In the Cylinder preset, the slip walls are close to the obstacle. So that cylinder
                     is not fully free: it also feels the blockage.
                   </p>
                   <p>
                     <b>Blow-ups.</b> Low viscosity puts τ close to ½. There the method has almost no numerical
-                    damping, and instabilities start at sharp corners.
+                    damping, and instabilities start at sharp corners. A fast flow in the no-slip channel blows
+                    up as well, even without an obstacle.
                   </p>
                   <p>
                     <b>Worth trying.</b> Plate across at Re 300, with TRT and the Smagorinsky constant off.
