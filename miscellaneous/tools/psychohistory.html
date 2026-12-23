@@ -44,6 +44,8 @@
     .psy-ivrow { display: flex; align-items: baseline; gap: 8px; font-size: 13px;
       color: var(--tool-label); padding: 3px 0; flex-wrap: wrap; }
     .psy-fan { display: block; width: 100%; height: 180px; }
+    .psy-pending { position: absolute; top: 10px; right: 12px; font-size: 11px; color: var(--tool-label);
+      font-variant-numeric: tabular-nums; pointer-events: none; }
   </style>
   <script src="/assets/js/react.production.min.js"></script>
   <script src="/assets/js/react-dom.production.min.js"></script>
@@ -271,22 +273,12 @@
       return K;
     }
 
-    function kernelMean(K) {
-      let s = 0;
-      for (let i = 0; i < K.length; i++) s += K[i];
-      return s / K.length;
-    }
-
-    // Weight of a local intervention in the aggregate ensemble. At most 1, because a
-    // local intervention cannot do more than a global one.
-    function localWeight(K) { return Math.min(1, 6 * kernelMean(K)); }
-
     // Intervention effect constants. Durations are in years, converted per T below.
     const IV_FX = {
       archive:   { biasAdd: 0.10, sigMul: 0.55 },
       reform:    { impulseUp: 0.65 },
       exchange:  { coupAdd: 0.9 },
-      isolation: { coupFac: 0.30, biasDur: -0.04, durYr: 150 },
+      isolation: { coupFac: 0.30, durYr: 150 },
       shock:     { impulseDown: -1.15, sigFac: 1.8, durYr: 100 }
     };
     const HORIZON_YEARS = 1200;
@@ -298,6 +290,25 @@
 
     function durSteps(years, T) {
       return Math.max(2, Math.round(years / HORIZON_YEARS * (T - 1)));
+    }
+
+    // Interventions as the page lists them, bound to the systems and steps of one sim.
+    // Local ones without a place yet are left out. The galaxy on screen and the
+    // background futures both go through here.
+    function bindInterventions(sim, list) {
+      const out = [];
+      for (let a = 0; a < list.length; a++) {
+        const iv = list[a];
+        if (iv.scope === 'local' && !iv.locus) continue;
+        out.push({
+          id: iv.id, type: iv.type, scope: iv.scope, locus: iv.locus, r: iv.r,
+          step: yearToStep(iv.year, sim.T),
+          kernel: iv.scope === 'global' ? new Float32Array(sim.n).fill(1)
+                                        : kernelFor(sim, iv.locus.u, iv.locus.v, iv.r),
+          fired: false
+        });
+      }
+      return out;
     }
 
     // Fires one intervention on the node system at its scheduled step.
@@ -401,7 +412,7 @@
         sum += x;
         // slow positional drift: thriving regions expand, collapsing ones contract,
         // centralization pulls everything inward, plus jitter
-        const rr2 = Math.hypot(sim.pu[i], sim.pv[i]) + 1e-4;
+        const rr2 = Math.sqrt(sim.pu[i] * sim.pu[i] + sim.pv[i] * sim.pv[i]) + 1e-4;
         const rad = expand * x / rr2;
         sim.pu[i] = sim.pu[i] * (1 - pull + rad) + jitter * gauss();
         sim.pv[i] = sim.pv[i] * (1 - pull + rad) + jitter * gauss();
@@ -436,9 +447,6 @@
       return a[lo] + (a[hi] - a[lo]) * (pos - lo);
     }
 
-    // State variable to civilization index, clamped to [0, 1] like the index in stepSim.
-    function toIndex(x) { return Math.max(0, Math.min(1, (x + 1) / 2)); }
-
     // Junctures: the steps where P(collapse | y) shifts fastest.
     function findJunctures(pCasc, minSep, thresh) {
       const T = pCasc.length, w = Math.max(1, Math.round(4 / timeScale(T))), out = []; // about 21 years each way
@@ -457,54 +465,59 @@
       return out;
     }
 
-    // Aggregate surrogate: M replicates of a 1-D double-well SDE with the same
-    // drift family; produces the credible bands and P(collapse | y).
-    function runEnsemble(seed, params, ivGs, T, M) {
-      const rand = mulberry32(hash2(seed, 0xE45E));
-      const gauss = makeGauss(rand);
-      const bias0 = (params.growth - 0.5) * 1.3;
-      const sig0 = (0.06 + 0.50 * params.vol) * 0.55;
-      // per-step effect timelines from the interventions
-      const biasAdd = new Float32Array(T), sigFac = new Float32Array(T).fill(1);
-      const impulses = [];
-      if (ivGs) for (let a = 0; a < ivGs.length; a++) {
-        const iv = ivGs[a], g = iv.g, t0 = iv.step;
-        const fx = IV_FX[iv.type];
-        if (!fx) continue;
-        if (fx.biasAdd) for (let t = t0; t < T; t++) biasAdd[t] += fx.biasAdd * g * 0.8;
-        if (fx.sigMul) for (let t = t0; t < T; t++) sigFac[t] *= (1 - (1 - fx.sigMul) * g);
-        if (fx.coupAdd) for (let t = t0; t < T; t++) sigFac[t] *= (1 - 0.25 * g); // sync reduces aggregate noise
-        if (fx.impulseUp) impulses.push({ t: t0, dx: 0.5 * g });
-        if (fx.impulseDown) impulses.push({ t: t0, dx: 0.9 * fx.impulseDown * g * 0.8 });
-        if (fx.coupFac) { const d = durSteps(fx.durYr, T); for (let t = t0; t < Math.min(T, t0 + d); t++) { sigFac[t] *= (1 + 0.3 * g); biasAdd[t] += (fx.biasDur || 0) * g; } }
-        if (fx.sigFac) { const d = durSteps(fx.durYr, T); for (let t = t0; t < Math.min(T, t0 + d); t++) sigFac[t] *= (1 + (fx.sigFac - 1) * g * 0.6); }
+    // Below this value of the index the civilization counts as collapsed.
+    const COLLAPSE = 0.425;
+
+    // Background futures: the same model on a small galaxy. Size and step count are
+    // fixed, so the forecast does not depend on the render setting. 400 systems hit
+    // P(collapse) of the full galaxy within the sampling spread.
+    const ENS = { runs: 48, n: 400, T: 112 };
+
+    function createEnsemble(seed, runs, n, T) {
+      return { sim: createSim(seed, n, T, 6, 1), runs: runs };
+    }
+
+    // One pass over all background futures, in single steps so that the caller can
+    // spread it over many frames. Every pass resets the small galaxy, so an abandoned
+    // pass needs no cleanup, but only the latest one may be stepped.
+    function startEnsemble(es, params, ivs) {
+      const sim = es.sim, T = sim.T, M = es.runs;
+      const ivRs = bindInterventions(sim, ivs);
+      const traces = new Float32Array(M * T);
+      const job = { runs: 0, total: M, result: null, step: step };
+      function begin() {
+        resetRun(sim, job.runs + 1);
+        for (let a = 0; a < ivRs.length; a++) ivRs[a].fired = false;
       }
-      const X = new Float32Array(M);
-      for (let m = 0; m < M; m++) X[m] = 0.55 + 0.15 * gauss();
+      function step() {
+        if (job.result) return;
+        traces[job.runs * T + sim.t] = stepSim(sim, params, ivRs).C;
+        if (sim.t < T) return;
+        job.runs++;
+        if (job.runs < M) begin(); else job.result = summarize(traces, M, T);
+      }
+      begin();
+      return job;
+    }
+
+    // Credible bands and P(collapse | y) over M traces of T steps.
+    function summarize(traces, M, T) {
       const q05 = new Float32Array(T), q25 = new Float32Array(T), q50 = new Float32Array(T),
             q75 = new Float32Array(T), q95 = new Float32Array(T), pCasc = new Float32Array(T);
       const col = new Float32Array(M);
-      const dt = DT * timeScale(T), sqdt = Math.sqrt(dt);
       for (let t = 0; t < T; t++) {
-        for (let a = 0; a < impulses.length; a++) if (impulses[a].t === t)
-          for (let m = 0; m < M; m++) X[m] += impulses[a].dx;
-        const bias = bias0 + biasAdd[t], sg = sig0 * sigFac[t] * sqdt;
         let nc = 0;
         for (let m = 0; m < M; m++) {
-          let x = X[m];
-          x = x + (x - x * x * x + bias) * dt + sg * gauss();
-          if (x > 1.8) x = 1.8; else if (x < -1.8) x = -1.8;
-          X[m] = x;
-          col[m] = x;
-          if (x < -0.15) nc++;
+          col[m] = traces[m * T + t];
+          if (col[m] < COLLAPSE) nc++;
         }
         pCasc[t] = nc / M;
-        const s = Array.prototype.slice.call(col).sort(function (a, b) { return a - b; });
-        q05[t] = toIndex(quantileSorted(s, 0.05));
-        q25[t] = toIndex(quantileSorted(s, 0.25));
-        q50[t] = toIndex(quantileSorted(s, 0.50));
-        q75[t] = toIndex(quantileSorted(s, 0.75));
-        q95[t] = toIndex(quantileSorted(s, 0.95));
+        col.sort();
+        q05[t] = quantileSorted(col, 0.05);
+        q25[t] = quantileSorted(col, 0.25);
+        q50[t] = quantileSorted(col, 0.50);
+        q75[t] = quantileSorted(col, 0.75);
+        q95[t] = quantileSorted(col, 0.95);
       }
       return { q05: q05, q25: q25, q50: q50, q75: q75, q95: q95, pCasc: pCasc,
                junctures: findJunctures(pCasc, Math.round(T * 0.1), 0.08) };
@@ -514,8 +527,9 @@
       mulberry32: mulberry32, hash2: hash2, makeGauss: makeGauss,
       makeGalaxy: makeGalaxy, buildNeighbors: buildNeighbors,
       createSim: createSim, resetRun: resetRun, stepSim: stepSim,
-      kernelFor: kernelFor, kernelMean: kernelMean, localWeight: localWeight, poke: poke, gridOf: gridOf,
-      quantileSorted: quantileSorted, findJunctures: findJunctures, runEnsemble: runEnsemble,
+      kernelFor: kernelFor, bindInterventions: bindInterventions, poke: poke, gridOf: gridOf,
+      quantileSorted: quantileSorted, findJunctures: findJunctures,
+      ENS: ENS, COLLAPSE: COLLAPSE, createEnsemble: createEnsemble, startEnsemble: startEnsemble,
       yearToStep: yearToStep, HORIZON_YEARS: HORIZON_YEARS, DT: DT, timeScale: timeScale, GRID_LIM: GRID_LIM, IV_FX: IV_FX
     };
   })();
@@ -538,6 +552,7 @@
       HOLD_SECONDS: 2.0,
       FADE_SECONDS: 1.0,
       GRID_N: 48,
+      ENS_SHARE: 0.4,                  // share of each frame spent on the background futures
       BLOOM: 0.75, EXPOSURE: 1.15,
       BG: [0.078, 0.094, 0.122]        // #14181f, the page background
     };
@@ -843,7 +858,6 @@
       var sim = core.createSim(opts.seed, N, T, 6, CFG.GRID_N);
       var params = Object.assign({}, opts.params);
       var ivRs = [];              // runtime interventions
-      var onesKernel = new Float32Array(N).fill(1);
       var speedSec = opts.speedSec || 16;
 
       // --- buffers
@@ -1008,7 +1022,7 @@
       var stepBlockView = null;
       var pendingPlace = null;
       var disposed = false;
-      var ensTimer = null, ens = null;
+      var ens = null;                  // last finished background futures
 
       function writeStep(s, C) {
         var off = s * N * 4;
@@ -1079,19 +1093,25 @@
       silentRun();
       startRun(1);
 
-      // --- ensemble (aggregate credible bands), debounced
-      function computeEnsemble() {
-        var ivGs = ivRs.map(function (r) {
-          return { step: r.step, type: r.type, g: r.scope === 'global' ? 1 : core.localWeight(r.kernel) };
-        });
-        ens = core.runEnsemble(opts.seed, params, ivGs, T, 48);
+      // --- background futures: one job at a time, advanced a slice per frame. New input
+      // replaces the job, so an outdated one can never deliver a result.
+      var ensemble = core.createEnsemble(opts.seed, core.ENS.runs, core.ENS.n, core.ENS.T);
+      var ivList = [], ensJob = null;
+      function restartEnsemble() {
+        ensJob = core.startEnsemble(ensemble, params, ivList);
+        statAccum = 1;                 // report the new state with the next frame
+      }
+      function advanceEnsemble(dt) {
+        if (!ensJob) return;
+        var end = performance.now() + dt * 1000 * CFG.ENS_SHARE;
+        do { ensJob.step(); } while (!ensJob.result && performance.now() < end);
+        if (!ensJob.result) return;
+        ens = ensJob.result;
+        ensJob = null;
+        statAccum = 1;
         if (opts.onEnsemble) opts.onEnsemble(ens);
       }
-      function scheduleEnsemble() {
-        if (ensTimer) clearTimeout(ensTimer);
-        ensTimer = setTimeout(function () { ensTimer = null; if (!disposed) computeEnsemble(); }, 180);
-      }
-      computeEnsemble();
+      restartEnsemble();
 
       // --- input
       function onMove(e) {
@@ -1145,6 +1165,7 @@
           cb(uv);
           return;
         }
+        if (stepsDone >= T) return;    // this future is finished, a shock would change nothing
         core.poke(sim, uv.u, uv.v, 0.16, -0.75);
         shocks.push({ u: uv.u, v: uv.v, age: 0, amp: 0.7, col: 0 });
         if (shocks.length > 4) shocks.shift();
@@ -1159,6 +1180,7 @@
       canvas.addEventListener('webglcontextlost', function (e) {
         if (disposed) return;   // dispose() gives the context back on purpose, and the event arrives late
         e.preventDefault(); ctxLost = true;
+        if (opts.onTick) opts.onTick(null);   // no frame will follow, so nothing is being computed any more
         var fb2 = el('div', 'psy-fallback', container);
         fb2.innerHTML = '<strong style="color:var(--tool-text)">Graphics context lost.</strong>' +
           '<span style="font-size:13px">Reload the page to start the model again.</span>';
@@ -1359,7 +1381,7 @@
         // juncture markers
         if (ens) for (var ji = 0; ji < ens.junctures.length; ji++) {
           flatColor(0.97, 0.44, 0.44, 0.24 + 0.10 * Math.sin(timeSec * 1.8 + ji));
-          ringAt(ens.junctures[ji].t, RAD * 1.04, 0, 0, false);
+          ringAt(ens.junctures[ji].t / (ens.q50.length - 1) * (T - 1), RAD * 1.04, 0, 0, false);
         }
         // impact flashes
         for (var fi2 = 0; fi2 < flashes.length; fi2++) {
@@ -1427,16 +1449,18 @@
           } else axisEls[ax].style.opacity = 0;
         }
 
+        advanceEnsemble(dt);
         statAccum += dt;
         if (statAccum > 0.2) {
           statAccum = 0;
           var tIdx = Math.min(Math.floor(shownSweep), T - 1);
           var year = Math.round(tIdx / (T - 1) * core.HORIZON_YEARS / 10) * 10;
-          var pNow = ens ? ens.pCasc[tIdx] : 0;
-          hud.textContent = 'draw #' + sim.drawIndex + ' · +' + year + ' yr · P(collapse | y) = ' + pNow.toFixed(2);
+          var pNow = ens ? ens.pCasc[Math.round(tIdx / (T - 1) * (ens.pCasc.length - 1))] : null;
+          hud.textContent = 'draw #' + sim.drawIndex + ' · +' + year + ' yr · P(collapse | y) = ' + (pNow === null ? '…' : pNow.toFixed(2));
           if (opts.onTick) opts.onTick({
             draw: sim.drawIndex, year: year, pNow: pNow,
-            sweepFrac: shownSweep / (T - 1), steps: stepsDone, T: T
+            sweepFrac: shownSweep / (T - 1), steps: stepsDone, T: T,
+            pending: ensJob ? { runs: ensJob.runs, total: ensJob.total } : null
           });
         }
       }
@@ -1444,26 +1468,18 @@
 
       // --- public API
       var engine = {
-        setParams: function (p2) { params = Object.assign({}, p2); scheduleEnsemble(); },
+        setParams: function (p2) { params = Object.assign({}, p2); restartEnsemble(); },
         setSpeed: function (sec) { speedSec = sec; },
         setInterventions: function (list) {
           var old = {};
           for (var i = 0; i < ivRs.length; i++) old[ivRs[i].id] = ivRs[i];
-          ivRs = [];
-          for (var j = 0; j < list.length; j++) {
-            var iv = list[j];
-            if (iv.scope === 'local' && !iv.locus) continue;   // awaiting placement
-            var step = core.yearToStep(iv.year, T);
-            var prev = old[iv.id];
-            var kernel = iv.scope === 'global' ? onesKernel
-              : core.kernelFor(sim, iv.locus.u, iv.locus.v, iv.r);
-            ivRs.push({
-              id: iv.id, type: iv.type, scope: iv.scope, locus: iv.locus, r: iv.r,
-              step: step, kernel: kernel,
-              fired: prev && prev.step === step ? prev.fired : (step < sim.t)
-            });
-          }
-          scheduleEnsemble();
+          ivList = list.slice();
+          ivRs = core.bindInterventions(sim, ivList);
+          ivRs.forEach(function (r) {
+            var prev = old[r.id];
+            r.fired = prev && prev.step === r.step ? prev.fired : r.step < sim.t;
+          });
+          restartEnsemble();
         },
         enterPlacement: function (cb) {
           pendingPlace = cb;
@@ -1479,7 +1495,7 @@
         dispose: function () {
           disposed = true;
           cancelAnimationFrame(rafId);
-          if (ensTimer) clearTimeout(ensTimer);
+          ensJob = null;
           window.removeEventListener('resize', onWinResize);
           if (ro) ro.disconnect();
           container.removeEventListener('mousemove', onMove);
@@ -1510,7 +1526,7 @@
     { k: 'growth', g: 'α', label: 'Growth' },
     { k: 'mem',    g: 'λ', label: 'Institutional memory' }
   ];
-  const DEFAULT_PARAMS = { conn: 0.55, vol: 0.76, centr: 0.45, growth: 0.28, mem: 0.49 };
+  const DEFAULT_PARAMS = { conn: 0.55, vol: 0.76, centr: 0.45, growth: 0.32, mem: 0.49 };
 
   const IV_TYPES = [
     { id: 'archive',   label: 'Preserve knowledge', desc: 'Archives and education. The affected systems grow a little faster for good, and their volatility drops to 55%.' },
@@ -1562,7 +1578,7 @@
     ctx.strokeStyle = 'rgba(255,255,255,0.45)'; ctx.lineWidth = 1.2; ctx.stroke();
     // collapse threshold
     ctx.setLineDash([4, 4]);
-    ctx.beginPath(); ctx.moveTo(padL, Y(0.425)); ctx.lineTo(w - padR, Y(0.425));
+    ctx.beginPath(); ctx.moveTo(padL, Y(window.PsyCore.COLLAPSE)); ctx.lineTo(w - padR, Y(window.PsyCore.COLLAPSE));
     ctx.strokeStyle = 'rgba(248,113,113,0.35)'; ctx.lineWidth = 1; ctx.stroke();
     ctx.setLineDash([]);
     // junctures
@@ -1721,7 +1737,12 @@
               Civilization index Cₜ. Median with 50% and 90% credible bands over the 48 background futures.
               Red dashed line: collapse threshold. Bright white line: the current future in the galaxy above.
             </div>
-            <canvas className="psy-fan" ref=${fanRef} />
+            <div style=${{ position: 'relative' }}>
+              <canvas className="psy-fan" ref=${fanRef} />
+              ${stats && stats.pending && html`
+                <span className="psy-pending">computing background futures: ${stats.pending.runs} of ${stats.pending.total}</span>
+              `}
+            </div>
             <div style=${{ fontSize: 12, color: 'var(--tool-label)', marginTop: 8 }}>
               ${!webgl
                 ? html`<span>No background futures have run. The model does not start without WebGL2.</span>`
@@ -1829,7 +1850,9 @@
             (double-well drift, Euler-Maruyama integration). The systems are coupled to their nearest
             neighbors. One sweep of the frontier is one draw from the posterior predictive distribution,
             given priors, seed and scheduled interventions. The bands are 25-75% and 5-95% credible
-            intervals over 48 background futures of a one-number model of the whole civilization.
+            intervals over 48 background futures. They follow the same equations with the same priors and
+            interventions, in a smaller galaxy of 400 systems. A click on the galaxy only affects the
+            current future, so the bands stay where they are.
             Junctures mark the years where P(collapse | y) changes fastest. All computation runs client-side
             in your browser; nothing you do here is sent, stored or tracked.
           </p>
