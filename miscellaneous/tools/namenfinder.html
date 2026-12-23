@@ -6,10 +6,10 @@
   <script>document.documentElement.lang=(new URLSearchParams(location.search).get('lang')||localStorage.getItem('lang')||'de');</script>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Namenfinder: Vornamen mit Bedeutung und Ranking</title>
-  <meta name="description" content="Babynamen filtern nach Herkunft, Klang, Silben und Popularitätstrend. Dazu der aktuelle Rang in Deutschland und der Verlauf seit den 1980ern.">
+  <meta name="description" content="Babynamen filtern nach Herkunft, Klang, Silben und Popularitätstrend. Dazu der aktuelle Rang in Deutschland und, soweit bekannt, der Verlauf seit den 1980ern.">
   <link rel="canonical" href="https://alber.me/miscellaneous/tools/namenfinder.html">
   <meta property="og:title" content="Namenfinder – Babynamen nach Herkunft, Klang &amp; Trend">
-  <meta property="og:description" content="Babynamen filtern nach Herkunft, Klang, Silben und Popularitätstrend. Dazu der aktuelle Rang in Deutschland und der Verlauf seit den 1980ern.">
+  <meta property="og:description" content="Babynamen filtern nach Herkunft, Klang, Silben und Popularitätstrend. Dazu der aktuelle Rang in Deutschland und, soweit bekannt, der Verlauf seit den 1980ern.">
   <meta property="og:url" content="https://alber.me/miscellaneous/tools/namenfinder.html">
   <meta property="og:type" content="website">
   <link rel="stylesheet" href="/assets/css/pico.min.css">
@@ -23,7 +23,7 @@
     "@context": "https://schema.org",
     "@type": "WebApplication",
     "name": "Namenfinder",
-    "description": "Babynamen filtern nach Herkunft, Klang, Silben und Popularitätstrend. Dazu der aktuelle Rang in Deutschland und der Verlauf seit den 1980ern.",
+    "description": "Babynamen filtern nach Herkunft, Klang, Silben und Popularitätstrend. Dazu der aktuelle Rang in Deutschland und, soweit bekannt, der Verlauf seit den 1980ern.",
     "url": "https://alber.me/miscellaneous/tools/namenfinder.html",
     "applicationCategory": "LifestyleApplication",
     "inLanguage": "de",
@@ -143,13 +143,220 @@
         <ul style="color:var(--tool-label);max-width:70ch;font-size:0.95rem">
           <li>Filter: Herkunft (germanisch, hebräisch, nordisch, romanisch und weitere), Silbenzahl, Namenslänge, Endlaut, Trend.</li>
           <li>Zu jedem Namen: Bedeutung, Klang (sanft, hart oder neutral) und, wo es sie gibt, Schreibvarianten.</li>
-          <li>Der aktuelle Rang zeigt die Position in den deutschen Top 500. Die Balken je Jahrzehnt zeigen, welche Namen steigen und welche in den Achtzigern am beliebtesten waren.</li>
+          <li>Der aktuelle Rang zeigt die Position in der deutschen Rangliste 2025. Die Balken zeigen, wie beliebt ein Name in jedem Jahrzehnt seit den Achtzigern war. Bei vielen Namen fehlen die Daten vor 2020.</li>
           <li>Der Stern merkt einen Namen als Favoriten. Favoriten lassen sich als Markdown exportieren und wieder importieren.</li>
         </ul>
       </div>
     </div>
-    <script>(function(){if((localStorage.getItem('lang')||'de')!=='en')return;var r=document.getElementById('root');r.querySelector('h1').textContent='Name Finder – Baby Names by Origin, Sound & Trend';var t=['Filter baby names by origin, sound, rank, syllables and more.','Filters: origin (Germanic, Hebrew, Nordic, Romance and more), syllable count, name length, final sound, trend.','For every name: meaning, sound (soft, hard or neutral) and, where they exist, spelling variants.','The current rank is the position in the German top 500. The bars per decade show which names are rising and which were most popular in the eighties.','The star keeps a name as a favorite. Favorites can be exported as Markdown and imported again.'];r.querySelectorAll('p,li').forEach(function(el,i){if(t[i])el.textContent=t[i];});})()</script>
+    <script>(function(){if((localStorage.getItem('lang')||'de')!=='en')return;var r=document.getElementById('root');r.querySelector('h1').textContent='Name Finder – Baby Names by Origin, Sound & Trend';var t=['Filter baby names by origin, sound, rank, syllables and more.','Filters: origin (Germanic, Hebrew, Nordic, Romance and more), syllable count, name length, final sound, trend.','For every name: meaning, sound (soft, hard or neutral) and, where they exist, spelling variants.','The current rank is the position in the German ranking for 2025. The bars show how popular a name was in each decade since the eighties. Many names have no data before 2020.','The star keeps a name as a favorite. Favorites can be exported as Markdown and imported again.'];r.querySelectorAll('p,li').forEach(function(el,i){if(t[i])el.textContent=t[i];});})()</script>
   </main>
+
+  <script id="nfcore">
+  /* Reine Logik ohne DOM und ohne React: Silben, Rangtexte, Favoritenspeicher,
+     Export und Import. notes/dev/namenfinder.test.mjs liest diesen Block. */
+  window.NfCore = (function () {
+    'use strict';
+    const DECADES       = ['1980s', '1990s', '2000s', '2010s', '2020s'];
+    const DECADE_LABELS = ['80', '90', '00', '10', '20'];
+    const TIER_LABELS   = { top10: 'Top 10', top50: 'Top 50', top100: 'Top 100', top200: 'Top 200' };
+    const FAV_KEY        = 'namenfinder-favs';
+    const FAV_BACKUP_KEY = 'namenfinder-favs-backup';
+
+    const nfc = s => String(s).normalize('NFC');
+    // Kleinbuchstaben ohne Akzente, die Umlaute bleiben: Océane -> oceane.
+    const plainAccents = s => nfc(s).toLowerCase().replace(/[^a-zäöüß]/g, c => c.normalize('NFD').replace(/[\u0300-\u036f]/g, ''));
+    // Ganz ohne Zeichen über den Buchstaben: Jürgen -> jurgen.
+    const fold = s => nfc(s).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+    // ── Silben ─────────────────────────────────────────────────────────────
+    const VOWELS     = new Set(['a','e','i','o','u','ä','ö','ü','y']);
+    const DIPHTHONGS = new Set(['aa','ee','oo','ai','ay','ei','ey','au','äu','eu','ou','ie','oi']);
+    /* Namen, bei denen die Regel danebenliegt: getrennt gesprochene Vokale
+       (Dani-el), stumme Endungen (Nicole) und fremde Schreibungen (Sean). */
+    const SYLLABLE_EXCEPTIONS = {
+      Daniel: 3, Gabriel: 3, Vivien: 3, Isaak: 3, Kaan: 2, Thaddäus: 3, Bartholomäus: 5,
+      Nicole: 2, Celine: 2, Colette: 2, Amandine: 3, Antoine: 2, Pierre: 1, Océane: 3,
+      Luke: 1, Dean: 1, Sean: 1, Maeve: 1, Niamh: 1, Saoirse: 2,
+    };
+    /* Jeder Vokal ist eine Silbe (Mi-a, No-ah, Le-on), nur die Paare in
+       DIPHTHONGS zählen zusammen. Ein y vor einem Vokal ist ein Konsonant (Yara). */
+    function countSyllables(name) {
+      const exc = SYLLABLE_EXCEPTIONS[nfc(name)];
+      if (exc) return exc;
+      const w = plainAccents(name);
+      let n = 0;
+      for (let i = 0; i < w.length; i++) {
+        if (!VOWELS.has(w[i])) continue;
+        const next = w[i + 1];
+        if (w[i] === 'y' && next !== 'y' && VOWELS.has(next)) continue;
+        n++;
+        if (DIPHTHONGS.has(w[i] + next) && !(next === 'y' && VOWELS.has(w[i + 2]))) i++;
+      }
+      return n;
+    }
+
+    function deriveFields(entry) {
+      const lower = plainAccents(entry.name);
+      // Treat trailing silent-h (vowel + h) as vowel ending: Noah, Sarah, Leah…
+      // but not Ruth, Beth (consonant + h).
+      let finalIdx = lower.length - 1;
+      if (lower[finalIdx] === 'h' && finalIdx > 0 && VOWELS.has(lower[finalIdx - 1])) finalIdx--;
+      return { ...entry,
+        ends_vowel: VOWELS.has(lower[finalIdx]),
+        syllables: countSyllables(entry.name),
+        length: entry.name.length,
+        has_double_cons: /([b-df-hj-np-tv-z])\1/i.test(lower),
+        is_palindrome: lower === [...lower].reverse().join('') };
+    }
+
+    // ── Ränge und Jahrzehnte ───────────────────────────────────────────────
+    // '1960s' -> '1960er' (de) / '1960s' (en): a decade must not read like a single year.
+    const decadeLabel = (d, lang) => lang === 'de' ? d.replace(/s$/, 'er') : d;
+    /* null heißt im Datensatz "nicht erhoben" und nicht "selten": Dennis hat vor
+       2020 lauter null und war in den Neunzigern in den Top 10. */
+    const tierText = (tier, t) => tier ? (TIER_LABELS[tier] || tier) : t.noData;
+    /* Ohne ein einziges älteres Jahrzehnt ist der "beste Rang" nur der beste der
+       2020er. Das muss dabeistehen. */
+    const peakOnly2020s = e => e.peak_decade === '2020s'
+      && DECADES.every(d => d === '2020s' || !e.decade_tier[d]);
+    const peakDecadeText = (e, t, lang) => !e.peak_decade ? ''
+      : peakOnly2020s(e) ? t.peakOnly(decadeLabel(e.peak_decade, lang)) : decadeLabel(e.peak_decade, lang);
+
+    // ── Favoritenspeicher ──────────────────────────────────────────────────
+    /* Favoriten liegen als Namensliste im localStorage, nicht als Indizes: die
+       Reihenfolge im Datensatz ändert sich mit jedem Jahrgang, ein Name nicht.
+       Gespeichert wird ein Array, damit die Merkreihenfolge erhalten bleibt.
+
+       Geschrieben wird nur bei einer Änderung durch den Nutzer, und immer auf
+       dem frisch gelesenen Stand: sonst überschreibt ein zweiter Tab die Liste
+       des ersten. Namen, die der Datensatz nicht kennt, bleiben stehen.
+       Unlesbarer Inhalt wird vor dem ersten Schreiben beiseitegelegt. */
+    function parseFavs(raw) {
+      if (raw == null) return { names: [], broken: false };
+      let v;
+      try { v = JSON.parse(raw); } catch (e) { return { names: [], broken: true }; }
+      if (!Array.isArray(v)) return { names: [], broken: true };
+      const names = v.filter(n => typeof n === 'string');
+      return { names: [...new Set(names)], broken: names.length !== v.length };
+    }
+    function createFavStore(getStorage) {
+      let memory = null;   // nur gesetzt, solange der Browser das Schreiben verweigert
+      const readRaw = () => { try { return getStorage().getItem(FAV_KEY); } catch (e) { return null; } };
+      function read() {
+        const disk = parseFavs(readRaw());
+        return { names: memory || disk.names, broken: disk.broken, saved: !memory };
+      }
+      function backup(storage, raw) {
+        let key = FAV_BACKUP_KEY;
+        for (let i = 2; ; i++) {
+          const old = storage.getItem(key);
+          if (old === raw) return;
+          if (old == null) { storage.setItem(key, raw); return; }
+          key = FAV_BACKUP_KEY + '-' + i;
+        }
+      }
+      function update(change) {
+        const next = change(read().names);
+        try {
+          const storage = getStorage();
+          const raw = storage.getItem(FAV_KEY);
+          // Schlägt die Sicherung fehl, wird auch die Liste nicht überschrieben.
+          if (parseFavs(raw).broken) backup(storage, raw);
+          storage.setItem(FAV_KEY, JSON.stringify(next));
+          memory = null;
+        } catch (e) { memory = next; }
+        return read();
+      }
+      return {
+        read,
+        set: (name, on) => update(cur => on
+          ? (cur.includes(name) ? cur : [...cur, name])
+          : cur.filter(n => n !== name)),
+        add: names => update(cur => [...cur, ...names.filter(n => !cur.includes(n))]),
+        clear: () => { const removed = read().names; return { removed, ...update(() => []) }; },
+        restore: removed => update(cur => [...removed, ...cur.filter(n => !removed.includes(n))]),
+      };
+    }
+
+    // ── Export und Import ──────────────────────────────────────────────────
+    /* Export und Import teilen sich ein Format: eine Überschrift je Name, alles
+       darunter Fließtext für Menschen. Der Import liest deshalb ausschließlich
+       Überschriften, und die Datei bleibt frei bearbeitbar, ohne den Rückweg zu
+       zerstören. Ein Favorit ohne Datensatz-Eintrag (e.unknown) wird als bloße
+       Überschrift mitgeschrieben. */
+    function favMarkdown(entries, t, lang, { tagLabel, meaningOf, trendText }) {
+      const soundLbl = { soft: t.soundSoft, hard: t.soundHard, neutral: t.soundNeutral };
+      const date = new Date().toLocaleDateString(lang === 'de' ? 'de-DE' : 'en-GB');
+      const out = ['# ' + t.mdTitle, '', t.mdIntro(entries.length, date), ''];
+      for (const e of entries) {
+        if (e.unknown) { out.push(`## ${e.name}`, ''); continue; }
+        out.push(`## ${e.name} ${e.gender === 'f' ? '♀' : '♂'}`, '');
+        if (e.meaning) out.push(`*${meaningOf(e, lang)}*`, '');
+        out.push(`- **${t.labelOrigin}:** ${e.tags.map(tag => tagLabel(tag, lang)).join(', ')}`);
+        out.push(`- **${t.labelSound}:** ${soundLbl[e.sound] || e.sound}, ${e.syllables} ${e.syllables === 1 ? t.mdSyllable : t.mdSyllables}, `
+               + `${e.length} ${t.mdChars}, ${t.mdEndsIn} ${e.ends_vowel ? t.mdEndVowel : t.mdEndCons}`);
+        out.push(`- **${t.mdRankCur}:** ${e.rank_current ? '#' + e.rank_current : t.mdUnranked}`);
+        out.push(`- **${t.mdRankPeak}:** ${e.peak_rank ? '#' + e.peak_rank : t.noData}`
+               + (e.peak_decade ? ` (${peakDecadeText(e, t, lang)})` : ''));
+        out.push(`- **${t.statTrend}:** ${trendText(e)}`);
+        if (e.variants && e.variants.length) out.push(`- **${t.mdVariants}:** ${e.variants.join(', ')}`);
+        out.push(`- **${t.mdDecades}:** ` + DECADES.map((d, i) =>
+          `${DECADE_LABELS[i]} ${tierText(e.decade_tier[d], t)}`
+        ).join(' · '));
+        out.push('');
+      }
+      out.push('---', '', t.mdFooter, '');
+      return out.join('\n');
+    }
+
+    /* Namen matchen über den Namen selbst oder eine Schreibvariante, damit eine
+       von Hand ergänzte "## Louis"-Zeile auch dann greift, wenn der Datensatz
+       den Eintrag unter "Luis" führt. Hilft das nicht, zählt die Schreibung
+       ohne Akzente (Oceane, Jurgen), sofern sie eindeutig ist. Enthält das
+       Dokument H2 oder tiefer, wird die H1 übersprungen: sonst landet der
+       Dokumenttitel unter "unbekannt". */
+    function parseFavMarkdown(text, names) {
+      const byKey = new Map(), byFold = new Map();
+      const key = s => nfc(s).toLowerCase();
+      for (const e of names) byKey.set(key(e.name), e.name);
+      for (const e of names) for (const v of e.variants || [])
+        if (!byKey.has(key(v))) byKey.set(key(v), e.name);
+      for (const [k, name] of byKey) {
+        const f = fold(k);
+        byFold.set(f, byFold.has(f) && byFold.get(f) !== name ? null : name);
+      }
+      const heads = [];
+      for (const line of nfc(text).split(/\r\n?|\n/)) {
+        const m = /^\uFEFF? {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+        if (!m) continue;
+        const label = m[2].replace(/[*_`♀♂\uFE0E\uFE0F]/g, '').replace(/\([^)]*\)/g, '').trim();
+        if (label) heads.push({ level: m[1].length, label });
+      }
+      const deep  = heads.some(h => h.level >= 2);
+      const found = [], unknown = [];
+      for (const h of heads) {
+        if (deep && h.level < 2) continue;
+        const hit = byKey.get(key(h.label)) || byFold.get(fold(h.label));
+        if (hit) { if (!found.includes(hit)) found.push(hit); }
+        else if (!unknown.includes(h.label)) unknown.push(h.label);
+      }
+      return { found, unknown, headings: heads.length };
+    }
+
+    // Ältere Windows-Editoren speichern in Windows-1252 oder UTF-16.
+    function decodeText(buffer) {
+      const b = new Uint8Array(buffer);
+      if (b[0] === 0xFF && b[1] === 0xFE) return new TextDecoder('utf-16le').decode(b);
+      if (b[0] === 0xFE && b[1] === 0xFF) return new TextDecoder('utf-16be').decode(b);
+      try { return new TextDecoder('utf-8', { fatal: true }).decode(b); }
+      catch (e) { return new TextDecoder('windows-1252').decode(b); }
+    }
+
+    return { DECADES, DECADE_LABELS, FAV_KEY, FAV_BACKUP_KEY, SYLLABLE_EXCEPTIONS,
+      countSyllables, deriveFields, decadeLabel, tierText, peakOnly2020s, peakDecadeText,
+      createFavStore, favMarkdown, parseFavMarkdown, decodeText };
+  })();
+  </script>
 
   <script id="app">
     // Kein JSX, also kein Babel: die Markup-Blöcke unten sind Template-Literale,
@@ -160,11 +367,12 @@
     const { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback, useContext, createContext } = React;
     const html = htm.bind(React.createElement);
 
+    const DATA_YEAR     = 2025;   // welcher Jahrgang als „aktueller Rang" geladen wird (ranks-<JAHR>.json)
     const INITIAL_LANG = localStorage.getItem('lang') || 'de';
     const STRINGS = {
       de: {
         loading:        'Namen werden geladen\u2026',
-        unavailable:    'Die Namensdaten sind nicht verfügbar. Lade die Seite neu, um es noch einmal zu versuchen.',
+        unavailable:    'Die Namensdaten konnten nicht geladen werden.',
         title:          'Namenfinder',
         subtitle:       n => `Babynamen filtern nach Herkunft, Klang, Rang, Silben und mehr. ${n} Namen im Datensatz.`,
         labelGender:    'Geschlecht',
@@ -196,13 +404,15 @@
         resetBtn:       '\u2715 Zur\u00fccksetzen',
         results:        n => `${n} ${n === 1 ? 'Name' : 'Namen'} gefunden`,
         noResults:      'Keine Namen gefunden. Einen Filter lockern oder \u201eZur\u00fccksetzen\u201c dr\u00fccken.',
-        notInTop200:    'nicht in Top 200',
+        noData:         'keine Angabe',
+        peakOnly:       d => `nur ${d}`,
         legendStrong:   'Dekaden-Balken.',
-        legend:         'Die Farbst\u00e4rke zeigt den Rang im jeweiligen Jahrzehnt: dunkel\u00a0=\u00a0Top\u00a010, mittel\u00a0=\u00a0Top\u00a050\u00a0/\u00a0100, hell\u00a0=\u00a0Top\u00a0200, leer\u00a0=\u00a0nicht vertreten. Trend \u201eIntl.\u201c: Der Name steht in keiner deutschen Rangliste, es gibt f\u00fcr ihn keine Rangdaten. Silben werden \u00fcber Vokalgruppen gez\u00e4hlt. Ein stummes h am Ende nach einem Vokal z\u00e4hlt als Vokal (Noah, Sarah\u00a0\u2026). „Bester Rang“ auf der Karte ist der beste bekannte Rang mit Jahrzehnt. Meist ist das der bessere der Jahresränge 2024 und 2025. Er kann dem Balken widersprechen. Quelle: Dekaden-Tiers nach Gesellschaft f\u00fcr deutsche Sprache (GfdS), 1980\u20132020er; aktueller Jahresrang nach Knud Bielefeld (beliebte-vornamen.de), 2025.',
+        legend:         'Die Farbstärke zeigt den Rang im jeweiligen Jahrzehnt: dunkel\u00a0=\u00a0Top\u00a010, mittel\u00a0=\u00a0Top\u00a050\u00a0/\u00a0100, hell\u00a0=\u00a0Top\u00a0200, leer\u00a0=\u00a0keine Angabe. Bei mehr als der Hälfte der Namen fehlen die Daten vor 2020. Auch ein früher sehr häufiger Name kann dort leere Balken haben. „Bester Rang“ ist der beste bekannte Rang mit Jahrzehnt. „Nur 2020er“ heißt: Ältere Ränge fehlen, der Name kann früher weiter oben gestanden haben. Der beste Rang kann dem Balken widersprechen. Der Trend beschreibt die langfristige Richtung über die Jahrzehnte. Fehlen die Daten vor 2020, beruht er nur auf dem Vergleich der Jahrgänge 2024 und 2025. „Veraltet“: Der Höchststand des Namens liegt Jahrzehnte zurück. „Intl.“: Der Name steht 2024 und 2025 nicht in der Rangliste, und ältere Rangdaten fehlen. Silben werden nach einer Ausspracheregel gezählt, mit Ausnahmen für einzelne Namen. Andere Aussprachen sind möglich. Beim Endlaut zählt ein stummes h nach einem Vokal als Vokal (Noah, Sarah\u00a0…). Quelle: Dekaden-Tiers nach Gesellschaft für deutsche Sprache (GfdS), 1980–2020er. Fehlen die Daten vor 2020, stammt der Balken der 2020er meist aus den Jahresrängen. Jahresränge 2024 und 2025 nach Knud Bielefeld (beliebte-vornamen.de).',
         notice:         'Diese Tools sind private Hobbyprojekte - nicht kommerziell, nicht ausgiebig getestet und ohne Gew\u00e4hr. Nutzung gerne, auf eigene Verantwortung.',
         statCurrent:    'Aktuell',
         statPeak:       'Bester Rang',
         statPeakHint:   'Bester bekannter Rang des Namens, mit Jahrzehnt. Meist der bessere der Jahresr\u00e4nge 2024 und 2025, bei \u00e4lteren Namen ein Rang aus fr\u00fcheren Jahrzehnten.',
+        statPeakOnlyHint: 'Bester Rang der 2020er. Für frühere Jahrzehnte fehlen die Daten, der Name kann damals weiter oben gestanden haben.',
         statTrend:      'Trend',
         labelDoubleCons: 'Doppelkonsonant',
         labelPalindrome: 'Palindrom',
@@ -225,9 +435,22 @@
         favImportApply:  'Übernehmen',
         favImportClose:  'Schließen',
         favImportPh:     '## Mia\n## Jonas\n…',
-        favImportOk:     (n, add) => `${n} bekannte Namen gelesen, ${add} neu in die Favoriten.`,
+        favImportOk:     (n, add) => `${n} ${n === 1 ? 'bekannter Name' : 'bekannte Namen'} gelesen, ${add} neu in den Favoriten.`,
         favImportNone:   'Keine bekannten Namen gefunden.',
-        favImportUnknown: list => `Nicht im Datensatz: ${list}`,
+        favImportUnknown: (list, more) => `Nicht im Datensatz: ${list}${more ? ` und ${more} weitere` : ''}`,
+        favImportNoHead: 'Keine Überschriften gefunden. Jeder Name braucht eine eigene Zeile mit ## davor, zum Beispiel „## Mia“.',
+        favImportFail:   'Die Datei lässt sich nicht lesen.',
+        favImportFile:   'Markdown-Datei wählen',
+        favImportText:   'Namen als Text',
+        favUnknown:      'nicht im Datensatz',
+        favCleared:      n => `${n} ${n === 1 ? 'Favorit' : 'Favoriten'} entfernt.`,
+        favUndo:         'Rückgängig',
+        favBroken:       'Die gespeicherte Favoritenliste ist beschädigt und lässt sich nicht vollständig lesen. Der alte Inhalt bleibt im Browser erhalten. Wenn du etwas änderst, wird er vorher unter „namenfinder-favs-backup“ gesichert.',
+        favNotSaved:     'Der Browser konnte die Favoriten nicht speichern. Sie gehen beim Schließen der Seite verloren. Der Export sichert sie.',
+        favsSafe:        'Deine Favoriten sind weiterhin gespeichert.',
+        retry:           'Noch einmal versuchen',
+        rangeFrom:       'von',
+        rangeTo:         'bis',
         favExportDone:   'Datei gespeichert.',
         mdTitle:         'Namensfavoriten',
         mdIntro:         (n, date) => `${n} gemerkte Namen aus dem Namenfinder, Stand ${date}. Ränge für Deutschland, Jahrgang ${DATA_YEAR}.`,
@@ -239,16 +462,15 @@
         mdSyllables:     'Silben',
         mdEndVowel:      'Vokal',
         mdEndCons:       'Konsonant',
-        mdUnranked:      'nicht in den Top 500',
+        mdUnranked:      `nicht in der Rangliste ${DATA_YEAR}`,
         mdDecades:       'Jahrzehnte',
         mdVariants:      'Varianten',
-        mdNone:          '–',
         mdFooter:        'Erzeugt mit dem Namenfinder auf alber.me. Der Import liest nur die Überschriften. Alles darunter darf frei bearbeitet werden.',
         mdFile:          'namensfavoriten.md',
       },
       en: {
         loading:        'Loading names\u2026',
-        unavailable:    'Name data is unavailable. Reload the page to try again.',
+        unavailable:    'The name data could not be loaded.',
         title:          'Name Finder',
         subtitle:       n => `Filter baby names by origin, sound, rank, syllables and more. ${n} names in the dataset.`,
         labelGender:    'Gender',
@@ -280,13 +502,15 @@
         resetBtn:       '\u2715 Reset',
         results:        n => `${n} ${n === 1 ? 'name' : 'names'} found`,
         noResults:      'No names found. Loosen a filter or press "Reset".',
-        notInTop200:    'not in Top 200',
+        noData:         'no data',
+        peakOnly:       d => `${d} only`,
         legendStrong:   'Decade bars.',
-        legend:         'The color strength shows the rank in that decade: dark\u00a0=\u00a0Top\u00a010, medium\u00a0=\u00a0Top\u00a050\u00a0/\u00a0100, light\u00a0=\u00a0Top\u00a0200, empty\u00a0=\u00a0not ranked. Trend \u201cIntl.\u201d: the name is in no German ranking, so it has no rank data. Syllables are counted by vowel groups. A silent final h after a vowel counts as a vowel (Noah, Sarah\u2026). “Best rank” on the card is the best known rank, with its decade. Mostly this is the better of the 2024 and 2025 annual ranks. It can contradict the bar. Source: Decade tiers from Gesellschaft f\u00fcr deutsche Sprache (GfdS), 1980\u20132020s; current annual rank from Knud Bielefeld (beliebte-vornamen.de), 2025.',
+        legend:         'The color strength shows the rank in that decade: dark\u00a0=\u00a0Top\u00a010, medium\u00a0=\u00a0Top\u00a050\u00a0/\u00a0100, light\u00a0=\u00a0Top\u00a0200, empty\u00a0=\u00a0no data. More than half of the names have no data before 2020. Even a name that used to be very common can have empty bars there. “Best rank” is the best known rank, with its decade. “2020s only” means that older ranks are missing and the name may have ranked higher in the past. The best rank can contradict the bar. The trend describes the long-term direction over the decades. Where the data before 2020 is missing, it rests only on the comparison of the 2024 and 2025 editions. “Old”: the name peaked decades ago. “Intl.”: the name is not in the 2024 or 2025 ranking, and older rank data is missing. Syllables are counted by a pronunciation rule, with exceptions for single names. Other pronunciations are possible. For the ending, a silent final h after a vowel counts as a vowel (Noah, Sarah…). Source: decade tiers from Gesellschaft für deutsche Sprache (GfdS), 1980–2020s. Where the data before 2020 is missing, the 2020s bar mostly comes from the annual ranks. Annual ranks for 2024 and 2025 from Knud Bielefeld (beliebte-vornamen.de).',
         notice:         'These are personal hobby projects - non-commercial, not extensively tested, and provided without any warranty. Feel free to use them, at your own risk.',
         statCurrent:    'Current',
         statPeak:       'Best rank',
         statPeakHint:   'Best known rank of the name, with its decade. Mostly the better of the 2024 and 2025 annual ranks, for older names a rank from an earlier decade.',
+        statPeakOnlyHint: 'Best rank in the 2020s. Data for earlier decades is missing, and the name may have ranked higher then.',
         statTrend:      'Trend',
         labelDoubleCons: 'Double Cons.',
         labelPalindrome: 'Palindrome',
@@ -309,9 +533,22 @@
         favImportApply:  'Apply',
         favImportClose:  'Close',
         favImportPh:     '## Mia\n## Jonas\n…',
-        favImportOk:     (n, add) => `${n} known names read, ${add} added to the favorites.`,
+        favImportOk:     (n, add) => `${n} known ${n === 1 ? 'name' : 'names'} read, ${add} added to the favorites.`,
         favImportNone:   'No known names found.',
-        favImportUnknown: list => `Not in the dataset: ${list}`,
+        favImportUnknown: (list, more) => `Not in the dataset: ${list}${more ? ` and ${more} more` : ''}`,
+        favImportNoHead: 'No headings found. Each name needs its own line starting with ##, for example "## Mia".',
+        favImportFail:   'The file could not be read.',
+        favImportFile:   'Pick a Markdown file',
+        favImportText:   'Names as text',
+        favUnknown:      'not in the dataset',
+        favCleared:      n => `${n} ${n === 1 ? 'favorite' : 'favorites'} removed.`,
+        favUndo:         'Undo',
+        favBroken:       'The saved list of favorites is damaged and cannot be read completely. The old content stays in the browser. If you change something, it is first backed up as "namenfinder-favs-backup".',
+        favNotSaved:     'The browser could not save the favorites. They are lost when you close the page. The export keeps them.',
+        favsSafe:        'Your favorites are still saved.',
+        retry:           'Try again',
+        rangeFrom:       'from',
+        rangeTo:         'to',
         favExportDone:   'File saved.',
         mdTitle:         'Name favorites',
         mdIntro:         (n, date) => `${n} names kept from the Name Finder, as of ${date}. Ranks for Germany, ${DATA_YEAR} edition.`,
@@ -323,10 +560,9 @@
         mdSyllables:     'syllables',
         mdEndVowel:      'a vowel',
         mdEndCons:       'a consonant',
-        mdUnranked:      'not in the top 500',
+        mdUnranked:      `not in the ${DATA_YEAR} ranking`,
         mdDecades:       'Decades',
         mdVariants:      'Variants',
-        mdNone:          '–',
         mdFooter:        'Generated with the Name Finder on alber.me. The import reads only the headings. Everything below them is free to edit.',
         mdFile:          'name-favourites.md',
       }
@@ -335,86 +571,12 @@
     const LangCtx = createContext(INITIAL_LANG);
     const useT = () => STRINGS[useContext(LangCtx)] || STRINGS.de;
 
-    const DECADES       = ['1980s', '1990s', '2000s', '2010s', '2020s'];
-    const DECADE_LABELS = ['80', '90', '00', '10', '20'];
-    const VOWELS        = new Set(['a','e','i','o','u','ä','ö','ü','y']);
+    const { DECADES, DECADE_LABELS, FAV_KEY, deriveFields, decadeLabel, tierText,
+            peakOnly2020s, peakDecadeText, createFavStore, favMarkdown, parseFavMarkdown,
+            decodeText } = window.NfCore;
     const RANK_MAX      = 100;
-    const DATA_YEAR     = 2025;   // welcher Jahrgang als „aktueller Rang" geladen wird (ranks-<JAHR>.json)
 
-    /* Favoriten liegen als Namensliste im localStorage, nicht als Indizes: die
-       Reihenfolge im Datensatz ändert sich mit jedem Jahrgang, ein Name nicht.
-       Gespeichert wird ein Array, damit die Merkreihenfolge erhalten bleibt. */
-    const FAV_KEY = 'namenfinder-favs';
-    function loadFavs() {
-      try {
-        const raw = JSON.parse(localStorage.getItem(FAV_KEY));
-        return Array.isArray(raw) ? raw.filter(n => typeof n === 'string') : [];
-      } catch (e) { return []; }
-    }
-
-    /* Export und Import teilen sich ein Format: eine Überschrift je Name, alles
-       darunter Fließtext für Menschen. Der Import liest deshalb ausschließlich
-       Überschriften, und die Datei bleibt frei bearbeitbar, ohne den Rückweg zu
-       zerstören. */
-    // '1960s' -> '1960er' (de) / '1960s' (en): a decade must not read like a single year.
-    const decadeLabel = (d, lang) => lang === 'de' ? d.replace(/s$/, 'er') : d;
-    const TIER_LABELS = { top10: 'Top 10', top50: 'Top 50', top100: 'Top 100', top200: 'Top 200' };
-
-    function favMarkdown(entries, t, lang) {
-      const soundLbl = { soft: t.soundSoft, hard: t.soundHard, neutral: t.soundNeutral };
-      const decade = d => lang === 'de' ? d.replace(/s$/, 'er') : d;
-      const date = new Date().toLocaleDateString(lang === 'de' ? 'de-DE' : 'en-GB');
-      const out = ['# ' + t.mdTitle, '', t.mdIntro(entries.length, date), ''];
-      for (const e of entries) {
-        out.push(`## ${e.name} ${e.gender === 'f' ? '♀' : '♂'}`, '');
-        if (e.meaning) out.push(`*${meaningOf(e, lang)}*`, '');
-        out.push(`- **${t.labelOrigin}:** ${e.tags.map(tag => tagLabel(tag, lang)).join(', ')}`);
-        out.push(`- **${t.labelSound}:** ${soundLbl[e.sound] || e.sound}, ${e.syllables} ${e.syllables === 1 ? t.mdSyllable : t.mdSyllables}, `
-               + `${e.length} ${t.mdChars}, ${t.mdEndsIn} ${e.ends_vowel ? t.mdEndVowel : t.mdEndCons}`);
-        out.push(`- **${t.mdRankCur}:** ${e.rank_current ? '#' + e.rank_current : t.mdUnranked}`);
-        out.push(`- **${t.mdRankPeak}:** ${e.peak_rank ? '#' + e.peak_rank : t.mdNone}`
-               + (e.peak_decade ? ` (${decade(e.peak_decade)})` : ''));
-        out.push(`- **${t.statTrend}:** ${TREND_CFG[e.trend].icon} ${t[TREND_CFG[e.trend].labelKey]}`);
-        if (e.variants && e.variants.length) out.push(`- **${t.mdVariants}:** ${e.variants.join(', ')}`);
-        out.push(`- **${t.mdDecades}:** ` + DECADES.map((d, i) =>
-          `${DECADE_LABELS[i]} ${e.decade_tier[d] ? (TIER_LABELS[e.decade_tier[d]] || e.decade_tier[d]) : t.mdNone}`
-        ).join(' · '));
-        out.push('');
-      }
-      out.push('---', '', t.mdFooter, '');
-      return out.join('\n');
-    }
-
-    /* Namen matchen über den Namen selbst oder eine Schreibvariante, damit eine
-       von Hand ergänzte "## Louis"-Zeile auch dann greift, wenn der Datensatz
-       den Eintrag unter "Luis" führt. Enthält das Dokument H2 oder tiefer, wird
-       die H1 übersprungen: sonst landet der Dokumenttitel unter "unbekannt". */
-    function parseFavMarkdown(text, names) {
-      const byKey = new Map();
-      for (const e of names) {
-        byKey.set(e.name.toLowerCase(), e.name);
-        if (e.variants) for (const v of e.variants) {
-          const k = v.toLowerCase();
-          if (!byKey.has(k)) byKey.set(k, e.name);
-        }
-      }
-      const heads = [];
-      for (const line of String(text).split(/\r?\n/)) {
-        const m = /^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
-        if (!m) continue;
-        const label = m[2].replace(/[*_`♀♂]/g, '').replace(/\([^)]*\)/g, '').trim();
-        if (label) heads.push({ level: m[1].length, label });
-      }
-      const deep  = heads.some(h => h.level >= 2);
-      const found = [], unknown = [];
-      for (const h of heads) {
-        if (deep && h.level < 2) continue;
-        const hit = byKey.get(h.label.toLowerCase());
-        if (hit) { if (!found.includes(hit)) found.push(hit); }
-        else if (!unknown.includes(h.label)) unknown.push(h.label);
-      }
-      return { found, unknown };
-    }
+    const favStore = createFavStore(() => window.localStorage);
 
     const ALL_TAGS = [
       'germanisch','lateinisch','griechisch','hebräisch','nordisch',
@@ -465,39 +627,13 @@
 
     const TIER_OPACITY = { top10: 1.0, top50: 0.68, top100: 0.40, top200: 0.20 };
 
-    // ── Derive phonetic / length fields ──────────────────────────────────────
-    function deriveFields(entry) {
-      const lower = entry.name.toLowerCase();
-
-      // Treat trailing silent-h (vowel + h) as vowel ending: Noah, Sarah, Leah…
-      // but not Ruth, Beth (consonant + h).
-      let finalIdx = lower.length - 1;
-      if (lower[finalIdx] === 'h' && finalIdx > 0 && VOWELS.has(lower[finalIdx - 1])) {
-        finalIdx--;
-      }
-      const endsVowel = VOWELS.has(lower[finalIdx]);
-
-      // Syllable count = number of maximal vowel clusters
-      let syllables = 0, inVowel = false;
-      for (const ch of lower) {
-        if (VOWELS.has(ch)) { if (!inVowel) { syllables++; inVowel = true; } }
-        else { inVowel = false; }
-      }
-
-      const hasDoubleCons = /([b-df-hj-np-tv-z])\1/i.test(lower);
-      const isPalindrome  = lower === [...lower].reverse().join('');
-
-      return { ...entry, ends_vowel: endsVowel, syllables, length: entry.name.length,
-               has_double_cons: hasDoubleCons, is_palindrome: isPalindrome };
-    }
-
     // ── DecadeStrip ──────────────────────────────────────────────────────────
     function DecadeStrip({ tier, gender }) {
       const lang = useContext(LangCtx);
       const t = useT();
       const color = genderColorFor(gender);
       return html`
-        <div>
+        <div role="img" aria-label=${DECADES.map(d => `${decadeLabel(d, lang)}: ${tierText(tier[d], t)}`).join(', ')}>
           <div style=${{ display: 'flex', gap: 3, marginBottom: 2 }}>
             ${DECADE_LABELS.map(l => html`
               <div key=${l} style=${{ width: 24, textAlign: 'center', fontSize: '0.58rem', color: 'var(--tool-faint)' }}>${l}</div>
@@ -508,7 +644,7 @@
               const tierVal = tier[d];
               const opacity = tierVal ? (TIER_OPACITY[tierVal] ?? 0.12) : 0.07;
               return html`
-                <div key=${d} title=${`${decadeLabel(d, lang)}: ${tierVal ? (TIER_LABELS[tierVal] || tierVal) : t.notInTop200}`}
+                <div key=${d} title=${`${decadeLabel(d, lang)}: ${tierText(tierVal, t)}`}
                   style=${{ width: 24, height: 14, borderRadius: 3, backgroundColor: color, opacity,
                     border: tierVal ? 'none' : '1px solid var(--tool-border)' }} />
               `;
@@ -534,7 +670,7 @@
           <div style=${{ display: 'flex', alignItems: 'baseline', gap: 5, marginBottom: 3 }}>
             <span style=${{ fontSize: '1.45rem', fontWeight: 700, color: 'var(--tool-emph)', lineHeight: 1.1 }}>${entry.name}</span>
             <span style=${{ color: genderColor, fontSize: '0.82rem', fontWeight: 600 }}>${genderIcon}</span>
-            <button onClick=${() => onToggleFav(entry.name)}
+            <button onClick=${() => onToggleFav(entry.name, !isFav)}
               title=${isFav ? t.favRemove : t.favAdd}
               aria-label=${isFav ? t.favRemove : t.favAdd}
               aria-pressed=${isFav}
@@ -571,12 +707,12 @@
               </div>
             </div>
             <div style=${{ flex: '0 0 76px' }}>
-              <div style=${statLbl} title=${t.statPeakHint}>${t.statPeak}</div>
+              <div style=${statLbl} title=${peakOnly2020s(entry) ? t.statPeakOnlyHint : t.statPeakHint}>${t.statPeak}</div>
               <div style=${statVal}>
                 ${entry.peak_rank ? `#${entry.peak_rank}` : '—'}
                 ${entry.peak_decade && html`
                   <span style=${{ fontSize: '0.65rem', color: 'var(--tool-faint)', fontWeight: 400, marginLeft: 3 }}>
-                    ${decadeLabel(entry.peak_decade, lang)}
+                    ${peakDecadeText(entry, t, lang)}
                   </span>
                 `}
               </div>
@@ -606,12 +742,12 @@
        im dunklen Theme und hell im hellen. */
     const PILL_NEUTRAL = 'var(--tool-text)';
 
-    function FilterPill({ label, active, color, onClick }) {
+    function FilterPill({ label, active, color, onClick, action }) {
       const uniform = isGrey() || readSkin() === 'deco';
       const fill = uniform ? 'var(--nf-accent)' : color;
       const onLadder = uniform || fill === PILL_NEUTRAL;
       return html`
-        <button className="filter-pill" onClick=${onClick} style=${{
+        <button className="filter-pill" onClick=${onClick} aria-pressed=${action ? undefined : active} style=${{
           borderColor: active ? fill : 'var(--tool-border)',
           background:  active ? fill : 'transparent',
           color:       active ? (onLadder ? 'var(--tool-ink)' : '#ffffff') : 'var(--tool-note)',
@@ -628,6 +764,9 @@
       const pLo  = ((lo - min) / (max - min)) * 100;
       const pHi  = ((hi - min) / (max - min)) * 100;
       const active = lo > min || hi < max;
+      /* Liegen die Griffe aufeinander, muss der vorne sein, der noch Platz hat:
+         rechts der Mitte der untere, links der Mitte der obere. */
+      const loFront = lo >= hi - 4 && lo + hi > min + max;
 
       return html`
         <div style=${{ flex: '1 1 180px', minWidth: 160 }}>
@@ -645,15 +784,15 @@
               <div className=${'dual-fill' + (active ? '' : ' dual-fill-off')}
                 style=${{ left: `${pLo}%`, right: `${100 - pHi}%` }} />
             </div>
-            <!-- Lo thumb — comes to front only when it's near the high end -->
-            <input type="range" className="dual-thumb"
+            <!-- Lo thumb: comes to front only when it's near the high end -->
+            <input type="range" className="dual-thumb" aria-label=${`${label}, ${t.rangeFrom}`}
               min=${min} max=${max} value=${lo}
               onChange=${e => onChange(Math.min(+e.target.value, hi - 1), hi)}
-              style=${{ zIndex: lo >= hi - 4 ? 5 : 3 }}
+              style=${{ zIndex: loFront ? 5 : 3 }}
             />
-            <div className="dual-dot" style=${{ left: `${pLo}%`, zIndex: lo >= hi - 4 ? 5 : 3 }} />
+            <div className="dual-dot" style=${{ left: `${pLo}%`, zIndex: loFront ? 5 : 3 }} />
             <!-- Hi thumb -->
-            <input type="range" className="dual-thumb"
+            <input type="range" className="dual-thumb" aria-label=${`${label}, ${t.rangeTo}`}
               min=${min} max=${max} value=${hi}
               onChange=${e => onChange(lo, Math.max(+e.target.value, lo + 1))}
               style=${{ zIndex: 4 }}
@@ -701,15 +840,23 @@
       const [sortBy,          setSortBy]          = useState('rank');
       const [doubleConsFilter, setDoubleConsFilter] = useState('all');
       const [palindromeFilter, setPalindromeFilter] = useState('all');
-      const [favs,       setFavs]       = useState(loadFavs);
+      const [favs,       setFavs]       = useState(() => favStore.read().names);
       const [view,       setView]       = useState('list');
       const [favNote,    setFavNote]    = useState(null);
       const [importOpen, setImportOpen] = useState(false);
       const [importText, setImportText] = useState('');
+      const [loadError,  setLoadError]  = useState(false);
+      const [favUndo,    setFavUndo]    = useState(null);   // zuletzt mit "Alle entfernen" gelöschte Namen
+      const [favBroken]                 = useState(() => favStore.read().broken);
+      const [favSaved,   setFavSaved]   = useState(true);
 
+      // Jede Änderung läuft über den Speicher; angezeigt wird, was danach dort steht.
+      const showFavs = useCallback(res => { setFavs(res.names); setFavSaved(res.saved); }, []);
       useEffect(() => {
-        try { localStorage.setItem(FAV_KEY, JSON.stringify(favs)); } catch (e) {}
-      }, [favs]);
+        const onStorage = e => { if (e.key === FAV_KEY || e.key === null) showFavs(favStore.read()); };
+        window.addEventListener('storage', onStorage);
+        return () => window.removeEventListener('storage', onStorage);
+      }, []);
 
       /* Der Reiterwechsel darf die Trefferliste nicht verlieren: wer nach 300
          Karten auf die Favoriten schaut, will danach dort weitermachen, wo er
@@ -726,16 +873,24 @@
       }, [view]);
 
       const favSet    = useMemo(() => new Set(favs), [favs]);
-      const toggleFav = useCallback(name => {
-        setFavs(prev => prev.includes(name) ? prev.filter(n => n !== name) : [...prev, name]);
-      }, []);
+      const toggleFav = useCallback((name, on) => showFavs(favStore.set(name, on)), []);
+      const clearFavs = () => {
+        const res = favStore.clear();
+        showFavs(res); setFavUndo(res.removed); setFavNote(null);
+      };
+      const undoClear = () => { showFavs(favStore.restore(favUndo)); setFavUndo(null); };
 
-      useEffect(() => {
+      const loadNames = useCallback(() => {
+        setLoading(true); setLoadError(false);
+        const getJson = url => fetch(url).then(r => {
+          if (!r.ok) throw new Error(`${url}: ${r.status}`);
+          return r.json();
+        });
         // Stammdaten + Jahrgang getrennt: jeder Jahrgang bleibt als eigene ranks-<JAHR>.json
         // erhalten und rekonstruierbar; rank_current wird beim Laden zusammengeführt.
         Promise.all([
-          fetch('/assets/files/names-base.json').then(r => r.json()),
-          fetch(`/assets/files/ranks-${DATA_YEAR}.json`).then(r => r.json()),
+          getJson('/assets/files/names-base.json'),
+          getJson(`/assets/files/ranks-${DATA_YEAR}.json`),
         ])
           .then(([base, ranks]) => {
             // ranks ist geschlechtsgetrennt: { f: {Name:Rang}, m: {Name:Rang} }.
@@ -750,8 +905,9 @@
             setNames(merged.map(deriveFields));
             setLoading(false);
           })
-          .catch(() => setLoading(false));
+          .catch(() => { setLoadError(true); setLoading(false); });
       }, []);
+      useEffect(loadNames, []);
 
       const toggleSet = useCallback((setter, val) => {
         setter(prev => {
@@ -790,7 +946,7 @@
         if (rankCurActive) {
           const [lo, hi] = rankCurRange;
           // Rechter Anschlag heißt "und darüber": der Regler endet bei 100, die
-          // Daten reichen bis Rang 500 (aktuell) bzw. 285 (Peak).
+          // Daten reichen darüber hinaus.
           r = r.filter(n => n.rank_current && n.rank_current >= lo && (hi >= RANK_MAX || n.rank_current <= hi));
         }
         if (rankPeakActive) {
@@ -838,37 +994,43 @@
 
       // Die Zusammenfassung zeigt alle Favoriten, auch die, die gerade
       // weggefiltert sind: sonst verschwinden gemerkte Namen beim Filtern.
-      const favEntries = useMemo(
-        () => favs.map(n => names.find(e => e.name === n)).filter(Boolean),
-        [favs, names]);
+      // Ein gemerkter Name ohne Eintrag im Datensatz bleibt als bloßer Name sichtbar.
+      const favItems = useMemo(() => {
+        const byName = new Map(names.map(e => [e.name, e]));
+        return favs.map(n => byName.get(n) || { name: n, unknown: true });
+      }, [favs, names]);
+      const favEntries = useMemo(() => favItems.filter(e => !e.unknown), [favItems]);
 
       const exportFavs = () => {
-        const blob = new Blob([favMarkdown(favEntries, t, lang)], { type: 'text/markdown;charset=utf-8' });
+        const blob = new Blob([favMarkdown(favItems, t, lang, { tagLabel, meaningOf,
+          trendText: e => `${TREND_CFG[e.trend].icon} ${t[TREND_CFG[e.trend].labelKey]}` })], { type: 'text/markdown;charset=utf-8' });
         const url  = URL.createObjectURL(blob);
         const a    = document.createElement('a');
         a.href = url; a.download = t.mdFile;
         document.body.appendChild(a); a.click(); a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
-        setFavNote({ text: t.favExportDone });
-        setTimeout(() => setFavNote(null), 2500);
+        const note = { text: t.favExportDone };
+        setFavNote(note);
+        setTimeout(() => setFavNote(cur => cur === note ? null : cur), 2500);
       };
 
-      /* Der Zuwachs wird gegen den aktuellen Stand gerechnet und nicht im
-         Updater gezählt: der läuft erst beim nächsten Rendern, die Meldung
-         daneben würde sonst immer 0 melden. */
       const applyImport = (text) => {
-        const { found, unknown } = parseFavMarkdown(text, names);
-        const fresh = found.filter(n => !favs.includes(n));
-        if (fresh.length) setFavs(prev => [...prev, ...fresh.filter(n => !prev.includes(n))]);
+        const { found, unknown, headings } = parseFavMarkdown(text, names);
+        const before = favStore.read().names;
+        const fresh  = found.filter(n => !before.includes(n));
+        if (fresh.length) showFavs(favStore.add(fresh));
         setFavNote({
-          text: found.length ? t.favImportOk(found.length, fresh.length) : t.favImportNone,
-          detail: unknown.length ? t.favImportUnknown(unknown.slice(0, 12).join(', ')) : null,
+          text: found.length ? t.favImportOk(found.length, fresh.length)
+              : headings ? t.favImportNone : t.favImportNoHead,
+          detail: unknown.length
+            ? t.favImportUnknown(unknown.slice(0, 12).join(', '), Math.max(0, unknown.length - 12)) : null,
         });
         if (found.length) { setImportOpen(false); setImportText(''); }
       };
 
       const importFile = (file) => {
-        if (file) file.text().then(applyImport, () => setFavNote({ text: t.favImportNone }));
+        if (file) file.arrayBuffer().then(b => applyImport(decodeText(b)))
+          .catch(() => setFavNote({ text: t.favImportFail }));
       };
 
       const row = { display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' };
@@ -889,9 +1051,19 @@
           <div style=${{ paddingTop: 28, marginBottom: 20 }}>
             <h1 style=${{ margin: 0, fontSize: '1.9rem', fontWeight: 700, color: 'var(--tool-emph)' }}>${t.title}</h1>
             <p style=${{ margin: '5px 0 0', color: 'var(--tool-note)', fontSize: '0.88rem' }}>
-              ${t.subtitle(names.length)}
+              ${names.length > 0 && t.subtitle(names.length)}
             </p>
           </div>
+
+          ${loadError && html`
+            <div role="alert" style=${{ margin: '0 0 16px', padding: '12px 16px', borderRadius: 10,
+              border: '1px solid var(--tool-border)', color: 'var(--tool-text)', fontSize: '0.88rem' }}>
+              ${t.unavailable} ${favs.length > 0 && t.favsSafe}
+              <div style=${{ marginTop: 10 }}>
+                <button type="button" className="tool-btn tool-btn-sm" onClick=${loadNames}>${t.retry}</button>
+              </div>
+            </div>
+          `}
 
           <!-- Reiterleiste. Klebt oben, damit man aus jeder Scrollhöhe der
                Trefferliste in die Favoriten kommt und zurück. -->
@@ -915,7 +1087,7 @@
             border: '1px solid var(--tool-hairline)', display: 'flex', flexDirection: 'column', gap: 11 }}>
 
             <!-- Gender -->
-            <div style=${row}>
+            <div style=${row} role="group" aria-label=${t.labelGender}>
               <span style=${lbl}>${t.labelGender}</span>
               ${[['all', t.all],['f', t.girls],['m', t.boys]].map(([v, l]) => html`
                 <${FilterPill} key=${v} label=${l} active=${genderFilter === v}
@@ -925,7 +1097,7 @@
             </div>
 
             <!-- Trend -->
-            <div style=${row}>
+            <div style=${row} role="group" aria-label=${t.labelTrend}>
               <span style=${lbl}>${t.labelTrend}</span>
               <${FilterPill} label=${t.all} active=${trendFilter === 'all'} color=${PILL_NEUTRAL} onClick=${() => setTrendFilter('all')} />
               ${Object.entries(TREND_CFG).map(([k, v]) => html`
@@ -935,7 +1107,7 @@
             </div>
 
             <!-- Sound -->
-            <div style=${row}>
+            <div style=${row} role="group" aria-label=${t.labelSound}>
               <span style=${lbl}>${t.labelSound}</span>
               ${[['all', t.all],['soft', t.soundSoft],['hard', t.soundHard],['neutral', t.soundNeutral]].map(([v, l]) => html`
                 <${FilterPill} key=${v} label=${l} active=${soundFilter === v} color=${PILL_NEUTRAL} onClick=${() => setSoundFilter(v)} />
@@ -943,7 +1115,7 @@
             </div>
 
             <!-- Tags (multi-select) -->
-            <div style=${row}>
+            <div style=${row} role="group" aria-label=${t.labelOrigin}>
               <span style=${lbl}>${t.labelOrigin}</span>
               ${ALL_TAGS.map(tag => html`
                 <${FilterPill} key=${tag} label=${tagLabel(tag, lang)} active=${activeTags.has(tag)}
@@ -964,7 +1136,7 @@
             </div>
 
             <!-- Ending -->
-            <div style=${row}>
+            <div style=${row} role="group" aria-label=${t.labelEnding}>
               <span style=${lbl}>${t.labelEnding}</span>
               ${[['all', t.all],['vowel', t.endVowel],['consonant', t.endCons]].map(([v, l]) => html`
                 <${FilterPill} key=${v} label=${l} active=${endsVowelFilter === v} color=${PILL_NEUTRAL}
@@ -973,7 +1145,7 @@
             </div>
 
             <!-- Syllables (multi-select) -->
-            <div style=${row}>
+            <div style=${row} role="group" aria-label=${t.labelSyllables}>
               <span style=${lbl}>${t.labelSyllables}</span>
               ${[['1','1'],['2','2'],['3','3'],['4+','≥4']].map(([v, l]) => html`
                 <${FilterPill} key=${v} label=${l} active=${syllablesFilter.has(v)} color=${PILL_NEUTRAL}
@@ -982,7 +1154,7 @@
             </div>
 
             <!-- Length (multi-select) -->
-            <div style=${row}>
+            <div style=${row} role="group" aria-label=${t.labelLength}>
               <span style=${lbl}>${t.labelLength}</span>
               ${[['short','≤4'],['medium','5–6'],['long','7–8'],['xlong','≥9']].map(([v, l]) => html`
                 <${FilterPill} key=${v} label=${l} active=${lengthFilter.has(v)} color=${PILL_NEUTRAL}
@@ -991,7 +1163,7 @@
             </div>
 
             <!-- Double consonants -->
-            <div style=${row}>
+            <div style=${row} role="group" aria-label=${t.labelDoubleCons}>
               <span style=${lbl}>${t.labelDoubleCons}</span>
               ${[['all', t.egal],['yes', t.yes],['no', t.no]].map(([v, l]) => html`
                 <${FilterPill} key=${v} label=${l} active=${doubleConsFilter === v} color=${PILL_NEUTRAL}
@@ -1000,7 +1172,7 @@
             </div>
 
             <!-- Palindrome -->
-            <div style=${row}>
+            <div style=${row} role="group" aria-label=${t.labelPalindrome}>
               <span style=${lbl}>${t.labelPalindrome}</span>
               ${[['all', t.egal],['yes', t.yes],['no', t.no]].map(([v, l]) => html`
                 <${FilterPill} key=${v} label=${l} active=${palindromeFilter === v} color=${PILL_NEUTRAL}
@@ -1010,7 +1182,7 @@
 
             <!-- Sort + reset -->
             <div style=${{ ...row, borderTop: '1px solid var(--tool-subtle)', paddingTop: 10, justifyContent: 'space-between' }}>
-              <div style=${row}>
+              <div style=${row} role="group" aria-label=${t.labelSort}>
                 <span style=${lbl}>${t.labelSort}</span>
                 ${[['rank', t.sortRank],['alpha', t.sortAlpha]].map(([v, l]) => html`
                   <${FilterPill} key=${v} label=${l} active=${sortBy === v} color=${PILL_NEUTRAL} onClick=${() => setSortBy(v)} />
@@ -1027,13 +1199,13 @@
             </div>
           </div>
 
-          <p style=${{ margin: '0 0 12px', fontSize: '0.82rem', color: 'var(--tool-faint)' }}>
+          <p role="status" style=${{ margin: '0 0 12px', fontSize: '0.82rem', color: 'var(--tool-faint)' }}>
             ${t.results(filtered.length)}
           </p>
 
-          ${filtered.length === 0 && html`
+          ${filtered.length === 0 && !loadError && html`
             <div style=${{ textAlign: 'center', padding: '48px 0', color: 'var(--tool-faint)' }}>
-              ${names.length ? t.noResults : t.unavailable}
+              ${t.noResults}
             </div>
           `}
 
@@ -1050,61 +1222,75 @@
           <p style=${{ color: 'var(--tool-note)', fontSize: '0.88rem', maxWidth: '70ch' }}>${t.shortlistNote}</p>
           <div style=${{ background: 'var(--tool-surface)', borderRadius: 12,
             padding: '14px 16px', border: '1px solid var(--tool-hairline)' }}>
-            <div style=${{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: favEntries.length ? 10 : 6 }}>
-              <span style=${{ ...lbl, color: 'var(--tool-note)' }}>${t.favTitle(favEntries.length)}</span>
+            <div style=${{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: favItems.length ? 10 : 6 }}>
+              <span style=${{ ...lbl, color: 'var(--tool-note)' }}>${t.favTitle(favItems.length)}</span>
               <div style=${{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
-                ${favEntries.length > 0 && html`
+                ${favItems.length > 0 && html`
                   <button onClick=${exportFavs} style=${favBtn}>${t.favExport}</button>
                 `}
-                <button onClick=${() => { setImportOpen(o => !o); setFavNote(null); }} style=${favBtn}>${t.favImport}</button>
-                ${favEntries.length > 0 && html`
-                  <button onClick=${() => { setFavs([]); setFavNote(null); }} style=${favBtn}>${t.favClear}</button>
+                ${!loadError && html`
+                  <button onClick=${() => { setImportOpen(o => !o); setFavNote(null); }} aria-expanded=${importOpen}
+                    style=${favBtn}>${t.favImport}</button>
+                `}
+                ${favItems.length > 0 && html`
+                  <button onClick=${clearFavs} style=${favBtn}>${t.favClear}</button>
                 `}
               </div>
             </div>
 
-            ${importOpen && html`
+            ${importOpen && !loadError && html`
               <div style=${{ border: '1px solid var(--tool-hairline)', borderRadius: 10, padding: 12, marginBottom: 12,
                 display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <div style=${{ fontSize: '0.76rem', color: 'var(--tool-faint)' }}>${t.favImportHint}</div>
-                <input type="file" accept=".md,.markdown,.txt,text/markdown,text/plain"
+                <input type="file" aria-label=${t.favImportFile} accept=".md,.markdown,.txt,text/markdown,text/plain"
                   onChange=${e => { importFile(e.target.files && e.target.files[0]); e.target.value = ''; }}
                   style=${{ fontSize: '0.78rem', marginBottom: 0 }} />
-                <textarea value=${importText} onChange=${e => setImportText(e.target.value)}
+                <textarea aria-label=${t.favImportText} value=${importText} onChange=${e => setImportText(e.target.value)}
                   placeholder=${t.favImportPh} rows=${5}
                   style=${{ fontSize: '0.8rem', fontFamily: 'ui-monospace, monospace', marginBottom: 0 }} />
                 <div style=${{ display: 'flex', gap: 6 }}>
-                  <${FilterPill} label=${t.favImportApply} active=${importText.trim().length > 0}
+                  <${FilterPill} action=${true} label=${t.favImportApply} active=${importText.trim().length > 0}
                     color="var(--nf-accent)" onClick=${() => importText.trim() && applyImport(importText)} />
-                  <${FilterPill} label=${t.favImportClose} active=${false}
+                  <${FilterPill} action=${true} label=${t.favImportClose} active=${false}
                     color=${PILL_NEUTRAL} onClick=${() => setImportOpen(false)} />
                 </div>
               </div>
             `}
 
+            ${(favBroken || !favSaved) && html`
+              <div role="alert" style=${{ fontSize: '0.78rem', color: 'var(--tool-text)', marginBottom: 10, maxWidth: '70ch' }}>
+                ${favSaved ? t.favBroken : t.favNotSaved}
+              </div>
+            `}
+            ${favUndo && html`
+              <div role="status" style=${{ fontSize: '0.78rem', color: 'var(--tool-note)', marginBottom: 10 }}>
+                ${t.favCleared(favUndo.length)} <button type="button" className="tool-linkbtn"
+                  onClick=${undoClear}>${t.favUndo}</button>
+              </div>
+            `}
             ${favNote && html`
-              <div style=${{ fontSize: '0.78rem', color: 'var(--tool-note)', marginBottom: 10 }}>
+              <div role="status" style=${{ fontSize: '0.78rem', color: 'var(--tool-note)', marginBottom: 10 }}>
                 ${favNote.text}
                 ${favNote.detail && html`
                   <div style=${{ color: 'var(--tool-faint)', fontSize: '0.74rem', marginTop: 2 }}>${favNote.detail}</div>
                 `}
               </div>
             `}
-            ${favEntries.length === 0 && html`
+            ${favItems.length === 0 && html`
               <div style=${{ fontSize: '0.78rem', color: 'var(--tool-faint)' }}>${t.favEmpty}</div>
             `}
-            ${favEntries.length > 0 && html`
+            ${favItems.length > 0 && html`
               <div style=${{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                ${favEntries.map(e => html`
+                ${favItems.map(e => html`
                   <span key=${e.name} style=${{ display: 'inline-flex', alignItems: 'baseline', gap: 5,
                     border: '1.5px solid var(--tool-hairline)', borderRadius: 20, padding: '4px 6px 4px 11px',
                     fontSize: '0.82rem', color: 'var(--tool-text)' }}>
                     <span style=${{ fontWeight: 600 }}>${e.name}</span>
-                    <span style=${{ color: genderColorFor(e.gender), fontSize: '0.72rem' }}>${e.gender === 'f' ? '♀' : '♂'}</span>
+                    ${!e.unknown && html`<span style=${{ color: genderColorFor(e.gender), fontSize: '0.72rem' }}>${e.gender === 'f' ? '♀' : '♂'}</span>`}
                     <span style=${{ color: 'var(--tool-faint)', fontSize: '0.7rem' }}>
-                      ${e.rank_current ? `#${e.rank_current}` : '—'}
+                      ${e.unknown ? (loadError ? '' : t.favUnknown) : e.rank_current ? `#${e.rank_current}` : '—'}
                     </span>
-                    <button onClick=${() => toggleFav(e.name)} title=${t.favRemove} aria-label=${`${t.favRemove}: ${e.name}`}
+                    <button onClick=${() => toggleFav(e.name, false)} title=${t.favRemove} aria-label=${`${t.favRemove}: ${e.name}`}
                       style=${{ background: 'none', border: 'none', cursor: 'pointer', padding: '0 4px',
                         color: 'var(--tool-faint)', fontSize: '0.82rem', lineHeight: 1 }}>✕</button>
                   </span>
