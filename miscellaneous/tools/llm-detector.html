@@ -286,19 +286,54 @@
     // Zeile; die <w:t>-Runs eines Absatzes werden zusammenhängend konkateniert
     // (KEINE Umbrüche innerhalb eines Absatzes, damit die Engine Sätze nicht
     // zerstückelt). <w:tab/> wird zu Tab, <w:br/>/<w:cr/> zu Newline.
+    // Es zählt nur, was der Leser in Word sieht: Text steht ausschließlich in
+    // <w:t> (und <m:t> für Formeln). Gelöschter Text, Feldbefehle und die
+    // Zahlen in Zeichnungen liegen in anderen Elementen und fallen damit weg.
+    // SKIP nimmt ganze Teilbäume aus: <mc:Fallback> wiederholt ein Textfeld für
+    // alte Word-Versionen, <w:moveFrom> ist die alte Stelle von Verschobenem.
+    // Absätze können verschachtelt sein (Textfeld im Absatz), deshalb ein Stapel.
+    // Der äußere Absatz bleibt ganz, der Inhalt des Textfelds folgt dahinter.
+    var SKIP = { 'mc:Fallback': 1, 'w:del': 1, 'w:moveFrom': 1, 'w:pPr': 1, 'w:rPr': 1 };
     function docxXmlToText(xml) {
       var bm = xml.match(/<w:body[\s\S]*<\/w:body>/);
       var body = bm ? bm[0] : xml;
-      var paras = [], re = /<w:p(?:\s[^>]*)?>([\s\S]*?)<\/w:p>/g, m;
+      var paras = [], stack = [], inText = false, skipName = null, skipDepth = 0;
+      var add = s => { if (stack.length) paras[stack[stack.length - 1]] += s; };
+      var re = /<(\/?)([\w:.-]+)[^>]*?(\/?)>|([^<]+)/g, m;
       while ((m = re.exec(body)) !== null) {
-        var seg = m[1]
-          .replace(/<w:tab\b[^>]*\/?>/g, '\t')
-          .replace(/<w:(?:br|cr)\b[^>]*\/?>/g, '\n')
-          .replace(/<[^>]+>/g, '');           // übrige Tags weg, Run-Text bleibt
-        paras.push(decodeEntities(seg));
+        var name = m[2], close = !!m[1], empty = !!m[3];
+        if (skipName) {
+          if (name === skipName && !empty) skipDepth += close ? -1 : 1;
+          if (skipDepth === 0) skipName = null;
+          continue;
+        }
+        if (m[4] !== undefined) { if (inText) add(decodeEntities(m[4])); continue; }
+        if (SKIP.hasOwnProperty(name)) {
+          if (!close && !empty) { skipName = name; skipDepth = 1; }
+        } else if (name === 'w:p') {
+          if (close) stack.pop();
+          else { paras.push(''); if (!empty) stack.push(paras.length - 1); }
+        } else if (name === 'w:t' || name === 'm:t') inText = !close && !empty;
+        else if (name === 'w:tab' && !close) add('\t');
+        else if ((name === 'w:br' || name === 'w:cr') && !close) add('\n');
+        else if (name === 'w:noBreakHyphen' && !close) add('-');
       }
       return paras.join('\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
     }
+
+    // .txt in den Kodierungen, die Windows-Programme schreiben. Erst die
+    // Byte-Marke am Anfang, dann strenges UTF-8, sonst Windows-1252.
+    function decodeTxt(bytes) {
+      if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes);
+      if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes);
+      try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+      catch (e) { return new TextDecoder('windows-1252').decode(bytes); }
+    }
+
+    // Weiche Trennzeichen und andere unsichtbare Zeichen zerlegen für die Engine
+    // Wörter. Sie werden beim Einfügen entfernt und nicht erst vor der
+    // Auswertung, damit Textfeld und Markierung denselben Text zeigen.
+    function stripInvisible(s) { return s.replace(/[\u00ad\u2060\ufeff]/g, ''); }
 
     function readDocx(bytes) {
       var entry;
@@ -311,7 +346,34 @@
       return xmlP.then(xb => docxXmlToText(new TextDecoder('utf-8').decode(xb)));
     }
 
-    return { zipEntry: zipEntry, readDocx: readDocx, docxXmlToText: docxXmlToText, decodeEntities: decodeEntities };
+    return { zipEntry: zipEntry, readDocx: readDocx, docxXmlToText: docxXmlToText, decodeEntities: decodeEntities, decodeTxt: decodeTxt, stripInvisible: stripInvisible };
+  })();
+
+  /* Anzeige der Zahl und Urteil in Worten. Das Urteil hängt am Bayesfaktor und
+     nicht an der Prozentzahl: Die Prozentzahl enthält den LLM-Anteil im
+     Trainingsmix, der je Sprache ein anderer ist (EN 54 %, DE 40 %). */
+  var ldcore = (function () {
+    'use strict';
+
+    // -2 deutlich Mensch, -1 Tendenz Mensch, 0 unklar, 1 Tendenz LLM, 2 deutlich LLM.
+    // Dieselben Grenzen nennt der Text zum Bayesfaktor. Bei niedriger Konfidenz
+    // (kurzer Text) ist höchstens eine Tendenz erlaubt.
+    function verdictLevel(result) {
+      var p = result.probability;
+      var bf = typeof result.bayes_factor === 'number' ? result.bayes_factor : p / (1 - p);
+      var level = bf >= 10 ? 2 : bf >= 3 ? 1 : bf > 1 / 3 ? 0 : bf > 1 / 10 ? -1 : -2;
+      return result.confidence === 'low' ? Math.max(-1, Math.min(1, level)) : level;
+    }
+
+    // Nie "100" oder "0": Gewissheit gibt das Modell nicht her.
+    // Rückgabe { bound, value }, bound ist 'over', 'under' oder null.
+    function shownPercent(p) {
+      if (p >= 0.995) return { bound: 'over', value: 99 };
+      if (p < 0.005) return { bound: 'under', value: 1 };
+      return { bound: null, value: Math.round(p * 100) };
+    }
+
+    return { verdictLevel: verdictLevel, shownPercent: shownPercent };
   })();
   </script>
 
@@ -334,7 +396,7 @@
       de: {
         title: "LLM-Detektor",
         subtitle: "Englischen oder deutschen Text einfügen. Der Detektor schätzt, wie wahrscheinlich ein Sprachmodell ihn geschrieben hat. Formulierungen, die für KI-Assistenten wie ChatGPT oder Claude typisch sind, markiert er direkt im Text. Das Ergebnis ist eine kalibrierte Wahrscheinlichkeit mit Bayesfaktor. Die Methodik steht weiter unten auf der Seite.",
-        prehint: "Das Modell liest Englisch und Deutsch und erkennt die Sprache selbst. Für andere Sprachen gibt das Modell keine Schätzung ab.",
+        prehint: "Das Modell liest Englisch und Deutsch und erkennt die Sprache selbst. Für andere Sprachen gibt es in der Regel keine Schätzung ab. Es ist für Fließtext gedacht. Bei Listen, Tabellen oder Quellcode sagt die Zahl nichts aus.",
         placeholder: "Text hier einfügen …",
         clear: "🗑️ Leeren",
         sampleAi: "🤖 Beispiel: KI",
@@ -356,28 +418,31 @@
         analyzing: "Analysiere …",
         longTextNote: "Langer Text: Die Schätzung ist ein Durchschnitt über das ganze Dokument. Einzelne Abschnitte bewertet sie nicht.",
         probLabel: "geschätzte Wahrscheinlichkeit, dass der Text von einem LLM stammt",
+        over: n => `über ${n} %`,
+        under: n => `unter ${n} %`,
+        baseNote: r => `Die Zahl geht von etwa halb KI, halb Mensch aus (genau: ${r} % LLM-Texte). Sind LLM-Texte in deinem Umfeld seltener, ist sie zu hoch. Sind sie häufiger, ist sie zu niedrig.`,
         detected: "Erkannt",
         langName: { en: "Englisch", de: "Deutsch" },
         bandLabel: c => `Darstellungsband bei Konfidenz „${c}“. Die Schätzung ist nicht auf den Prozentpunkt genau.`,
         confLow: "niedrig", confMedium: "mittel", confHigh: "hoch",
         endHuman: "eher Mensch", endLlm: "eher LLM",
-        verdictStrongLlm: "Deutliche Hinweise auf einen LLM-generierten Text.",
-        verdictLeanLlm: "Tendenz Richtung LLM. Das Bild ist nicht eindeutig.",
+        verdictStrongLlm: "Deutliche Hinweise auf einen LLM-generierten Text. Ein Beweis ist das nicht: Auch einzelne Menschentexte landen hier.",
+        verdictLeanLlm: "Tendenz Richtung LLM. Das Signal ist nur mäßig stark.",
         verdictUnclear: "Kein klares Signal in die eine oder andere Richtung.",
-        verdictLeanHuman: "Tendenz Richtung menschlich geschrieben.",
+        verdictLeanHuman: "Tendenz Richtung menschlich geschrieben. Das Signal ist nur mäßig stark.",
         verdictStrongHuman: "Deutliche Hinweise auf einen menschlich geschriebenen Text.",
         lowConfHint: "Die Schätzung ist unsicher, weil der Text kurz ist oder der Wert nahe der Mitte liegt.",
         abstainShortH: "Zu wenig Signal für eine Aussage",
         abstainShortD: n => `Der Text hat ${n} ${n === 1 ? "Wort" : "Wörter"}. Unter 25 Wörtern sind die statistischen Merkmale zu verrauscht für eine Schätzung. Das Tool zeigt deshalb keine Zahl.`,
         abstainLangH: "Nur Englisch und Deutsch",
-        abstainLangD: "Der Text wurde weder als Englisch noch als Deutsch erkannt. Das Modell kann nur diese beiden Sprachen. Für alle anderen gibt es keine Schätzung.",
+        abstainLangD: "Der Text wurde weder als Englisch noch als Deutsch erkannt. Das Modell kann nur diese beiden Sprachen. Deshalb gibt es hier keine Schätzung.",
         abstainLangCode: (parts, max) => `Kodierungskosten unter den beiden Sprachmodellen: ${parts}. Ein kleinerer Wert heißt: Der Text passt besser zu dieser Sprache. Beide Werte liegen über der Grenze von ${max}.`,
         methodSummary: "Methodik, Grenzen und Details",
         limitsH: "Grenzen",
         limits: [
-          "Sprachen: nur Englisch und Deutsch. Andere Sprachen bekommen keine Schätzung.",
+          "Sprachen: nur Englisch und Deutsch. Andere Sprachen bekommen in der Regel keine Schätzung. Nah verwandte Sprachen wie Scots oder Luxemburgisch rutschen manchmal durch. Ihre Zahl ist dann wertlos.",
           "Länge: Unter 25 Wörtern gibt es keine Schätzung. Zwischen 25 und 50 Wörtern antwortet das Tool, aber immer mit Konfidenz „niedrig“.",
-          "Textart: Lange, zusammenhängende Absätze funktionieren am besten. Kurze, faktische Frage-Antwort-Texte sind der schwächste Fall. Dort trennt das Tool deutlich schlechter.",
+          "Textart: Lange, zusammenhängende Absätze funktionieren am besten. Kurze, faktische Frage-Antwort-Texte sind der schwächste Fall. Dort trennt das Tool deutlich schlechter. Listen, Tabellen und Quellcode bekommen zwar eine Zahl, sie hat aber keine Aussage.",
           "Nicht-Muttersprachler: Auf Lerner-Essays (Niveau A2 bis B2) gab es keine erhöhte Fehlalarmrate. Geprüft wurden nur Lerner-Essays.",
           "Behördenprosa: Berichte, Aktionspläne und Lageberichte der Bundesregierung sind die gemessene Schwachstelle. In 28 % ihrer Abschnitte kreuzt die Zahl die 50-%-Grenze. In 4,3 % geschieht das mit mindestens zehnfachem Evidenzgewicht. Reiner Gesetzestext ist milder (8 %, kein einziger deutlicher Fehlalarm auf 200 Absätzen). Politische Reden (1,3 %), Lyrik und klassische Prosa sind unauffällig. Für Amts-, Verwaltungs- und Institutionentexte das Ergebnis nicht verwenden. Solche Texte sind formelhaft, phrasenrepetitiv, nominal und gleichmäßig gebaut. Genau diese Eigenschaften liest das Tool als LLM. Das Problem betrifft Auszüge von einigen hundert Wörtern. Ganze Dokumente von mehreren tausend Wörtern sind kaum betroffen.",
           "Englische Sachprosa: Lehrbuchabschnitte und Berichte (etwa des wissenschaftlichen Dienstes des US-Kongresses) sind eine ähnliche Schwachstelle. Knapp die Hälfte ihrer Abschnitte landet über 50 %, 2,5 bis 6 % mit mindestens zehnfachem Evidenzgewicht. Für solche Texte das Ergebnis nicht verwenden.",
@@ -388,19 +453,19 @@
           "Stilvorgaben: Der Detektor erkennt Texte etwas seltener, wenn das Sprachmodell locker, wie ein Schulaufsatz oder „menschlich“ schreiben sollte. Auf Deutsch ist der Effekt am stärksten: im Mittel 88 % statt 92 %, im ungünstigsten gemessenen Fall 71 %. Englisch ist robuster, etwa einen Punkt weniger. Ein niedriger Wert schließt KI nicht aus.",
         ],
         howH: "Wie es funktioniert",
-        howP: "Das Tool misst sechzehn Merkmale des Textes: Satzlängen und ihre Schwankung, Wortschatzvielfalt, Interpunktion, Verbindungswörter, typische KI-Phrasen, die Überraschung eines kleinen Zeichenmodells und wie gleichmäßig der Text gebaut ist. Ein Gradient-Boosting-Modell verrechnet die Merkmale zu einer Wahrscheinlichkeit. Diese Wahrscheinlichkeit ist kalibriert: Von den Texten, bei denen 80 % steht, stammen tatsächlich etwa 80 % von einem LLM. Kurze Texte bekommen vorsichtigere Zahlen, weil sie weniger Signal tragen. Ein gekürzter Text rückt deshalb näher an die Mitte.",
+        howP: "Das Tool misst sechzehn Merkmale des Textes: Satzlängen und ihre Schwankung, Wortschatzvielfalt, Interpunktion, Verbindungswörter, typische KI-Phrasen, die Überraschung eines kleinen Zeichenmodells und wie gleichmäßig der Text gebaut ist. Ein Gradient-Boosting-Modell verrechnet die Merkmale zu einer Wahrscheinlichkeit. Diese Wahrscheinlichkeit ist für die Mischung aus dem Training kalibriert, also für etwa halb LLM, halb Mensch. Dort stammen von den Texten, bei denen 80 % steht, tatsächlich etwa 80 % von einem LLM. Ist nur jeder 20. Text von einem LLM, sind es bei angezeigten 80 % nur noch etwa 15 % (Englisch) oder 24 % (Deutsch). Kurze Texte tragen weniger Signal. Auf Englisch rückt ihre Zahl deshalb näher an die Mitte. Auf Deutsch rutscht sie eher Richtung Mensch. Eine niedrige Zahl bei einem kurzen deutschen Text sagt daher wenig.",
         compareH: "Wie gut ist das im Vergleich?",
         compareP: [
           "Die AUROC misst die Trennung: 0,5 heißt Münzwurf, 1,0 heißt fehlerfrei. Auf Texten aktueller Modelle erreicht dieser Detektor 0,97 (Englisch) und 0,98 (Deutsch), auf einem Themenfeld, das im Training fehlte, 0,92. Auf Modellen, die er im Training nie gesehen hat (Meta Muse Spark, Kimi, Tencent Hunyuan, Ling), liegt er zwischen 0,95 und 0,98. Die Werte je Sprache stehen unter „Güte“.",
           "Ein neuronales Textmodell auf einem Server ist genauer. In unserem eigenen Test trennte so ein Modell praktisch fehlerfrei, auch auf einem weggelassenen Modell. Dieses Servermodell war unser eigenes, trainiert auf denselben Daten wie dieses Tool. Dieses Tool gibt diese Genauigkeit auf. Dafür läuft es vollständig in deinem Browser, und jede Zahl bleibt erklärbar. Kommerzielle Detektoren wie Pangram laufen ebenfalls auf einem Server. Selbst getestet haben wir sie nicht.",
-          "Am wichtigsten sind Fehlalarme. Etwa jeder 200. Menschentext bekommt einen deutlichen Fehlalarm: über 50 % und mindestens zehnfaches Evidenzgewicht. Die 50-%-Marke überschreitet auf Englisch etwa jeder fünfte Menschentext, auf Deutsch etwa jeder 20. Pangram gibt weit niedrigere Fehlalarmraten an (Herstellerangabe, von uns nicht nachgemessen). Das Ergebnis ist ein Hinweis. Ein Beweis ist es nicht.",
+          "Am wichtigsten sind Fehlalarme. Einen deutlichen Fehlalarm, also mindestens zehnfaches Evidenzgewicht, bekommt auf Englisch etwa jeder 130. Menschentext, auf Deutsch etwa jeder 200. Mindestens eine Tendenz Richtung LLM zeigt das Tool auf Englisch bei etwa jedem 25. Menschentext, auf Deutsch bei etwa jedem 40. Die 50-%-Marke überschreitet auf Englisch etwa jeder fünfte Menschentext, auf Deutsch etwa jeder 20. Pangram gibt weit niedrigere Fehlalarmraten an (Herstellerangabe, von uns nicht nachgemessen). Das Ergebnis ist ein Hinweis. Ein Beweis ist es nicht.",
         ],
         qualityH: "Güte",
         qualityP: "Englisch: AUROC 0,89 auf gemischtem Testsatz, 0,97 auf ausschließlich modernen Modellen, 0,92 auf einem ungesehenen Themen-Holdout, Kalibrierungsfehler (ECE) 0,009. Deutsch: AUROC 0,96 gemischt, 0,98 auf modernen Modellen, ECE 0,006.",
         featH: "Was den Ausschlag gegeben hat",
         featP: "Jeder Balken zeigt, wie stark ein Merkmal das Ergebnis verschoben hat, auf der Log-Odds-Skala, das stärkste zuerst. Gelbe Balken nach rechts schieben Richtung LLM, grüne nach links Richtung Mensch. Die Balken nur untereinander vergleichen. Sie sind keine Prozentpunkte der Wahrscheinlichkeit oben.",
         bfH: "Bayesfaktor",
-        bfP: r => `Die Prozentzahl oben nimmt an, dass etwa ${r} % der Texte von einem LLM stammen, wie im Trainingsmix. In deinem Umfeld ist dieser Anteil ein anderer. Der Bayesfaktor hängt nicht von diesem Anteil ab. Er sagt, wie viel Mal wahrscheinlicher dieser Text unter „LLM“ ist als unter „Mensch“. Faustregel: um 1 kein Signal, 3 bis 10 moderat, über 10 stark. Werte unter 1/3 zeigen entsprechend Richtung Mensch.`,
+        bfP: r => `Die Prozentzahl oben nimmt an, dass etwa ${r} % der Texte von einem LLM stammen, wie im Trainingsmix. In deinem Umfeld kann dieser Anteil ein anderer sein. Der Bayesfaktor hängt nicht von diesem Anteil ab. Er sagt, wie viel Mal wahrscheinlicher dieser Text unter „LLM“ ist als unter „Mensch“. Faustregel: zwischen 1/3 und 3 kein klares Signal, 3 bis 10 moderat, ab 10 stark. Werte unter 1/3 zeigen entsprechend Richtung Mensch, ab 1/10 und darunter stark. Das Urteil in Worten oben folgt dieser Regel. Bei niedriger Konfidenz nennt es höchstens eine Tendenz.`,
         bfK: "Bayesfaktor",
         bfLog: "log₁₀",
         rawK: "Score vor Kalibrierung",
@@ -416,7 +481,7 @@
       en: {
         title: "LLM Detector",
         subtitle: "Paste English or German text. The detector estimates how likely a language model wrote it. It highlights phrases typical of AI assistants such as ChatGPT or Claude directly in your text. The result is a calibrated probability with a Bayes factor. The methodology is documented further down the page.",
-        prehint: "The model reads English and German and detects the language itself. For any other language it gives no estimate.",
+        prehint: "The model reads English and German and detects the language itself. For other languages it usually gives no estimate. It is made for running text. On lists, tables or source code the number means nothing.",
         placeholder: "Paste text here …",
         clear: "🗑️ Clear",
         sampleAi: "🤖 Sample: AI",
@@ -438,28 +503,31 @@
         analyzing: "Analyzing …",
         longTextNote: "Long text: the estimate is one average over the whole document. It does not rate individual sections.",
         probLabel: "estimated probability that this text came from an LLM",
+        over: n => `over ${n} %`,
+        under: n => `under ${n} %`,
+        baseNote: r => `The number assumes a mix of about half AI, half human (exactly: ${r} % LLM texts). If LLM texts are rarer around you, it is too high. If they are more common, it is too low.`,
         detected: "Detected",
         langName: { en: "English", de: "German" },
         bandLabel: c => `Display band at “${c}” confidence. The estimate is not accurate to the percentage point.`,
         confLow: "low", confMedium: "medium", confHigh: "high",
         endHuman: "leans human", endLlm: "leans LLM",
-        verdictStrongLlm: "Strong indications of LLM-generated text.",
-        verdictLeanLlm: "Leans toward LLM. The picture is not clear.",
+        verdictStrongLlm: "Strong indications of LLM-generated text. This is not proof: some human texts land here too.",
+        verdictLeanLlm: "Leans toward LLM. The signal is only moderate.",
         verdictUnclear: "No clear signal either way.",
-        verdictLeanHuman: "Leans toward human-written.",
+        verdictLeanHuman: "Leans toward human-written. The signal is only moderate.",
         verdictStrongHuman: "Strong indications of human-written text.",
         lowConfHint: "The estimate is uncertain because the text is short or the score is near the midpoint.",
         abstainShortH: "Too little signal for a statement",
         abstainShortD: n => `The text has ${n} ${n === 1 ? "word" : "words"}. Below 25 words the statistical features are too noisy for an estimate. The tool therefore shows no number.`,
         abstainLangH: "This tool only handles English and German",
-        abstainLangD: "The text was recognized as neither English nor German. The model only handles these two languages. For anything else it gives no estimate.",
+        abstainLangD: "The text was recognized as neither English nor German. The model only handles these two languages. There is therefore no estimate here.",
         abstainLangCode: (parts, max) => `Encoding cost under the two language models: ${parts}. A smaller value means the text fits that language better. Both values are above the cut-off of ${max}.`,
         methodSummary: "Methodology, limits and details",
         limitsH: "Limits",
         limits: [
-          "Languages: English and German only. Other languages get no estimate.",
+          "Languages: English and German only. Other languages usually get no estimate. Close relatives such as Scots or Luxembourgish sometimes slip through. Their number is then worthless.",
           "Length: below 25 words there is no estimate. Between 25 and 50 words the tool answers, but always at “low” confidence.",
-          "Text type: long, connected paragraphs work best. Short, factual question-and-answer text is the weakest case. The tool separates markedly worse there.",
+          "Text type: long, connected paragraphs work best. Short, factual question-and-answer text is the weakest case. The tool separates markedly worse there. Lists, tables and source code do get a number, but it means nothing.",
           "Non-native speakers: learner essays (levels A2 to B2) showed no raised false-alarm rate. Only learner essays were tested.",
           "Official prose: reports, action plans and situation reports of the German federal government are the measured weak spot. In 28 % of their sections the number crosses 50 %. In 4.3 % it does so with at least tenfold evidence weight. Plain statutory text is milder (8 %, not a single clear false alarm across 200 paragraphs). Political speeches (1.3 %), poetry and classic prose are unremarkable. Do not use the result on official, administrative or institutional text. Such text is formulaic, phrase-repetitive, nominal and uniformly built. The tool reads exactly these traits as LLM. The problem affects excerpts of a few hundred words. Whole documents of several thousand words are hardly affected.",
           "English expository prose: textbook sections and reports (such as those of the US Congressional Research Service) are a similar weak spot. Almost half of their sections land above 50 %, 2.5 to 6 % with at least tenfold evidence weight. Do not use the result on such text.",
@@ -470,19 +538,19 @@
           "Style instructions: the detector recognizes text somewhat less often when the language model was told to write casually, like a school essay or “like a human”. The effect is strongest in German: 88 % on average instead of 92 %, 71 % in the worst case measured. English is more robust, about one point lower. A low value does not rule out AI.",
         ],
         howH: "How it works",
-        howP: "The tool measures sixteen features of the text: sentence lengths and their variation, vocabulary diversity, punctuation, connector words, typical AI phrases, the surprisal of a small character model, and how uniformly the text is built. A gradient boosting model combines the features into a probability. This probability is calibrated: of the texts shown at 80 %, about 80 % really are from an LLM. Short texts get more cautious numbers, because they carry less signal. A shortened text therefore moves closer to the middle.",
+        howP: "The tool measures sixteen features of the text: sentence lengths and their variation, vocabulary diversity, punctuation, connector words, typical AI phrases, the surprisal of a small character model, and how uniformly the text is built. A gradient boosting model combines the features into a probability. This probability is calibrated for the mix used in training, about half LLM and half human. There, of the texts shown at 80 %, about 80 % really are from an LLM. If only one text in 20 is from an LLM, a displayed 80 % means only about 15 % (English) or 24 % (German). Short texts carry less signal. In English their number therefore moves closer to the middle. In German it tends to slide toward human. A low number on a short German text therefore says little.",
         compareH: "How good is it by comparison?",
         compareP: [
           "AUROC measures separation: 0.5 is a coin toss, 1.0 is perfect. On text from current models this detector reaches 0.97 (English) and 0.98 (German), and 0.92 on a subject area left out of training. On models it never saw in training (Meta Muse Spark, Kimi, Tencent Hunyuan, Ling) it lands between 0.95 and 0.98. The figures per language are under “Quality”.",
           "A neural text model on a server is more accurate. In our own test, such a model separated practically without error, even on a left-out model. That server model was our own, trained on the same data as this tool. This tool gives up that accuracy. In return it runs entirely in your browser, and every number stays explainable. Commercial detectors such as Pangram also run on a server. We did not test them ourselves.",
-          "False alarms matter most. About one human text in 200 gets a clear false alarm: above 50 % with at least tenfold evidence weight. The 50 % mark alone is crossed by about one human text in five in English, and one in 20 in German. Pangram reports far lower false-alarm rates (vendor figure, not measured by us). The result is an indication. It is not proof.",
+          "False alarms matter most. A clear false alarm, meaning at least tenfold evidence weight, hits about one human text in 130 in English and one in 200 in German. The tool shows at least a lean toward LLM for about one human text in 25 in English and one in 40 in German. The 50 % mark alone is crossed by about one human text in five in English, and one in 20 in German. Pangram reports far lower false-alarm rates (vendor figure, not measured by us). The result is an indication. It is not proof.",
         ],
         qualityH: "Quality",
         qualityP: "English: AUROC 0.89 on a mixed test set, 0.97 on modern models only, 0.92 on an unseen topic holdout, calibration error (ECE) 0.009. German: AUROC 0.96 mixed, 0.98 on modern models, ECE 0.006.",
         featH: "What drove the result",
         featP: "Each bar shows how much one feature moved the result, on the log-odds scale, strongest first. Amber bars to the right push toward LLM, green bars to the left push toward human. Compare the bars with each other only. They are not percentage points of the probability above.",
         bfH: "Bayes factor",
-        bfP: r => `The percentage above assumes that about ${r} % of texts come from an LLM, as in the training mix. Your own surroundings will have a different share. The Bayes factor does not depend on that share. It says how many times more likely this text is under “LLM” than under “human”. Rule of thumb: around 1 no signal, 3 to 10 moderate, above 10 strong. Values below 1/3 point toward human in the same way.`,
+        bfP: r => `The percentage above assumes that about ${r} % of texts come from an LLM, as in the training mix. Your own surroundings may have a different share. The Bayes factor does not depend on that share. It says how many times more likely this text is under “LLM” than under “human”. Rule of thumb: between 1/3 and 3 no clear signal, 3 to 10 moderate, 10 and above strong. Values below 1/3 point toward human in the same way, strongly at 1/10 and below. The verdict in words above follows this rule. At low confidence it never says more than “leans”.`,
         bfK: "Bayes factor",
         bfLog: "log₁₀",
         rawK: "Score before calibration",
@@ -501,7 +569,6 @@
     const localeFor = lang => lang === 'de' ? 'de-DE' : 'en-GB';
 
     const clamp01 = x => Math.max(0, Math.min(1, x));
-    const pct = x => Math.round(x * 100);
     const logit = x => Math.log(x / (1 - x));
     const sigmoid = z => 1 / (1 + Math.exp(-z));
     const fmtNum = (x, d, lang) =>
@@ -526,18 +593,24 @@
       return s.replace(/\r\n/g, "\n").normalize("NFC");
     }
 
-    function verdictFor(p, t) {
-      if (p >= 0.85) return t.verdictStrongLlm;
-      if (p >= 0.6) return t.verdictLeanLlm;
-      if (p > 0.4) return t.verdictUnclear;
-      if (p > 0.15) return t.verdictLeanHuman;
-      return t.verdictStrongHuman;
+    function verdictFor(level, t) {
+      return [t.verdictStrongHuman, t.verdictLeanHuman, t.verdictUnclear, t.verdictLeanLlm, t.verdictStrongLlm][level + 2];
     }
 
-    function probColor(p) {
-      if (p >= 0.7) return '#fbbf24';
-      if (p <= 0.3) return '#34d399';
-      return 'var(--tool-text)';
+    function verdictColor(level) {
+      return level > 0 ? '#fbbf24' : level < 0 ? '#34d399' : 'var(--tool-text)';
+    }
+
+    function percentText(p, t) {
+      const s = ldcore.shownPercent(p);
+      return s.bound ? t[s.bound](s.value) : `${s.value} %`;
+    }
+
+    // Außerhalb von 1/100 bis 100 täuscht ein genauer Wert Wissen vor.
+    function bfText(bf, lang) {
+      if (bf > 100) return '> 100';
+      if (bf < 0.01) return '< ' + fmtNum(0.01, 2, lang);
+      return fmtNum(bf, bf >= 10 ? 0 : 2, lang);
     }
 
     // Spans in nicht überlappende Segmente auflösen; KI-Phrasen gewinnen
@@ -621,6 +694,7 @@
       const taRef = useRef(null);
       const backdropRef = useRef(null);
       const fileRef = useRef(null);
+      const fileSeq = useRef(0);
 
       const t = stringsFor(lang);
 
@@ -683,28 +757,44 @@
 
       // Datei einlesen und den extrahierten Text ins Textfeld schreiben, damit
       // der Mensch ihn gegenlesen kann. Kein async/await (preset-env), nur .then().
+      // fileSeq: Eine langsam gelesene Datei darf nichts überschreiben, was
+      // danach getippt, eingefügt oder geöffnet wurde.
+      const enterText = txt => {
+        fileSeq.current++;
+        setFileMsg(null);
+        setText(docxcore.stripInvisible(txt));
+      };
       const onFile = file => {
         if (!file) return;
         setFileMsg(null);
+        const seq = ++fileSeq.current;
         const name = (file.name || '').toLowerCase();
-        const done = txt => { if (txt && txt.trim()) setText(txt); else setFileMsg('fileEmpty'); };
+        const fail = msg => { if (seq === fileSeq.current) setFileMsg(msg); };
+        const done = txt => {
+          if (seq !== fileSeq.current) return;
+          if (txt && txt.trim()) enterText(txt); else setFileMsg('fileEmpty');
+        };
         if (name.endsWith('.txt') || file.type === 'text/plain') {
-          file.text().then(done).catch(() => setFileMsg('fileError'));
+          file.arrayBuffer()
+            .then(b => done(docxcore.decodeTxt(new Uint8Array(b))))
+            .catch(() => fail('fileError'));
         } else if (name.endsWith('.docx')) {
           file.arrayBuffer()
             .then(b => docxcore.readDocx(new Uint8Array(b)))
             .then(done)
-            .catch(() => setFileMsg('fileError'));
+            .catch(() => fail('fileError'));
         } else {
           setFileMsg('fileUnsupported');
         }
       };
+      // Gezogener Text gehört dem Textfeld selbst, nur Dateien abfangen.
+      const hasFiles = ev => Array.from(ev.dataTransfer.types || []).indexOf('Files') !== -1;
 
-      // Die Base-Rate hängt am Sprachkopf des Modells (EN ~53 %, DE ~38 %).
+      // Die Base-Rate hängt am Sprachkopf des Modells (EN ~54 %, DE ~40 %).
       const baseRatePct = (result && !result.abstain && model && result.language &&
         model.languages && model.languages[result.language])
         ? Math.round(model.languages[result.language].calibration_base_rate * 100)
-        : 53;
+        : 54;
 
       return html`
         <div className="container ld-wrap">
@@ -725,9 +815,9 @@
 
           <div
             className=${'ld-editor' + (dragOver ? ' ld-drag' : '')}
-            onDragOver=${e => { e.preventDefault(); setDragOver(true); }}
-            onDragLeave=${e => { e.preventDefault(); if (!e.currentTarget.contains(e.relatedTarget)) setDragOver(false); }}
-            onDrop=${e => { e.preventDefault(); setDragOver(false); onFile(e.dataTransfer.files && e.dataTransfer.files[0]); }}
+            onDragOver=${e => { if (!hasFiles(e)) return; e.preventDefault(); setDragOver(true); }}
+            onDragLeave=${e => { if (!e.currentTarget.contains(e.relatedTarget)) setDragOver(false); }}
+            onDrop=${e => { if (!hasFiles(e)) return; e.preventDefault(); setDragOver(false); onFile(e.dataTransfer.files && e.dataTransfer.files[0]); }}
           >
             ${dragOver && html`<div className="ld-drop">${t.dropHint}</div>`}
             <div className="ld-backdrop" ref=${backdropRef} aria-hidden="true">
@@ -744,7 +834,7 @@
               ref=${taRef}
               className="ld-input"
               value=${text}
-              onChange=${e => setText(e.target.value)}
+              onChange=${e => enterText(e.target.value)}
               onScroll=${syncScroll}
               placeholder=${t.placeholder}
               spellCheck=${false}
@@ -753,9 +843,9 @@
           </div>
 
           <div className="ld-toolbar">
-            <button className="ld-btn" onClick=${() => setText('')}>${t.clear}</button>
-            <button className="ld-btn" onClick=${() => setText(t.sampleAiText)}>${t.sampleAi}</button>
-            <button className="ld-btn" onClick=${() => setText(t.sampleHumanText)}>${t.sampleHuman}</button>
+            <button className="ld-btn" onClick=${() => enterText('')}>${t.clear}</button>
+            <button className="ld-btn" onClick=${() => enterText(t.sampleAiText)}>${t.sampleAi}</button>
+            <button className="ld-btn" onClick=${() => enterText(t.sampleHumanText)}>${t.sampleHuman}</button>
             <button className="ld-btn" onClick=${() => fileRef.current && fileRef.current.click()}>${t.uploadBtn}</button>
             <input
               ref=${fileRef}
@@ -810,16 +900,19 @@
           ${result && !result.error && !result.abstain && html`
             <${React.Fragment}>
               <div className="ld-result">
-                <div className="ld-num" style=${{ color: probColor(result.probability) }}>
-                  ${pct(result.probability)} %
+                <div className="ld-num" style=${{ color: verdictColor(ldcore.verdictLevel(result)) }}>
+                  ${percentText(result.probability, t)}
                 </div>
                 <div style=${{ fontSize: '.78rem', color: 'var(--tool-note)', marginTop: 4, maxWidth: '54ch' }}>
                   ${t.probLabel}
                 </div>
+                <div style=${{ fontSize: '.78rem', color: 'var(--tool-label)', marginTop: 4, maxWidth: '54ch' }}>
+                  ${t.baseNote(baseRatePct)}
+                </div>
                 <div style=${{ fontSize: '.72rem', color: 'var(--tool-label)', marginTop: 6 }}>
                   ${t.detected}: ${t.langName[result.language] || result.language}
                 </div>
-                <div className="ld-verdict">${verdictFor(result.probability, t)}</div>
+                <div className="ld-verdict">${verdictFor(ldcore.verdictLevel(result), t)}</div>
 
                 <${Scale} p=${result.probability} band=${BAND[result.confidence] || BAND.medium} t=${t} />
                 <div className="ld-band-label">${t.bandLabel(confWord(result.confidence))}</div>
@@ -838,7 +931,7 @@
                     <div><div className="k">${t.confK}</div><div className="v">${confWord(result.confidence)}</div></div>
                     <div><div className="k">${t.wcK}</div><div className="v">${result.word_count.toLocaleString(localeFor(lang))}</div></div>
                     ${typeof result.bayes_factor === 'number' && html`
-                      <div><div className="k">${t.bfK}</div><div className="v">${fmtNum(result.bayes_factor, result.bayes_factor >= 10 ? 0 : 2, lang)}</div></div>
+                      <div><div className="k">${t.bfK}</div><div className="v">${bfText(result.bayes_factor, lang)}</div></div>
                     `}
                     <div><div className="k">${t.rawK}</div><div className="v">${fmtNum(result.probability_raw, 3, lang)}</div></div>
                   </div>
