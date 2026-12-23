@@ -229,22 +229,77 @@
     }
   }
 
-  var CLEF_CHOICES = ["G2", "G2v8", "F4", "C3", "C4"];
-  var CLEF_LABELS = { G2: "Treble (G)", G2v8: "Treble, octave down (G8)", F4: "Bass (F)", C3: "Alto (C3)", C4: "Tenor (C4)" };
+  /* Only the octave of a treble clef can be corrected afterwards. The recognizer
+   * delivers pitches, so another clef would not change any note name. */
+  var CLEF_CHOICES = ["G2", "G2v8"];
+  var CLEF_LABELS = { G2: "Treble (G)", G2v8: "Treble, octave down (G8)", F4: "Bass (F)" };
+  var TIME_DENS = [1, 2, 4, 8, 16, 32];
 
-  /* Playback events per part: seconds from divisions at the given bpm
-   * (48 divisions per quarter, one quarter per beat). */
-  function playbackParts(ir, bpm) {
-    var secPerDiv = 60 / (bpm * 48);
-    var total = 0;
-    var parts = ir.parts.map(function (p) {
-      var fl = ScoreCore.flattenPart(p);
-      if (fl.totalDiv * secPerDiv > total) total = fl.totalDiv * secPerDiv;
-      return fl.notes.map(function (n) {
-        return { t: n.startDiv * secPerDiv, d: n.durDiv * secPerDiv, midi: n.midi };
+  function validTime(num, den) {
+    num = Number(num); den = Number(den);
+    return num >= 1 && num <= 48 && num === Math.floor(num) && TIME_DENS.indexOf(den) >= 0
+      ? { num: num, den: den } : null;
+  }
+
+  /* An imported Score JSON, checked and brought onto the common bar grid.
+   * Throws a readable error instead of letting the page render nothing. */
+  function importScore(parsed) {
+    var fail = function () { throw new Error("not a Score JSON from this tool"); };
+    if (!parsed || !parsed.irVersion || !Array.isArray(parsed.parts) || !parsed.parts.length) fail();
+    parsed.parts.forEach(function (p) {
+      if (!p || !Array.isArray(p.measures)) fail();
+      p.measures.forEach(function (m) {
+        if (!m || !Array.isArray(m.events)) fail();
+        m.events.forEach(function (e) {
+          if (!e || !e.duration || !(e.duration.divisions > 0) || (e.kind === "note" && !e.pitch)) fail();
+        });
       });
     });
-    return { parts: parts, totalSec: total };
+    var ir = ScoreCore.alignIr(parsed);
+    if (!ir.structure || !ir.structure.recognized) {
+      ir = Object.assign({}, ir, { structure: {
+        recognized: ScoreCore.currentStructure(ir), confirmed: null } });
+    }
+    return ir;
+  }
+
+  /* Playback events per part: seconds from divisions at the given bpm
+   * (48 divisions per quarter, one quarter per beat). Same bar grid as the MIDI
+   * and MusicXML export. */
+  function playbackParts(ir, bpm) {
+    var secPerDiv = 60 / (bpm * 48);
+    var grid = ScoreCore.barGrid(ir);
+    return {
+      totalSec: grid.totalDiv * secPerDiv,
+      parts: grid.flats.map(function (fl) {
+        return fl.notes.map(function (n) {
+          return { t: n.startDiv * secPerDiv, d: n.durDiv * secPerDiv, midi: n.midi };
+        });
+      }),
+    };
+  }
+
+  /* Loudness of one voice in decibels for the chosen voice mode. */
+  function voiceDb(mode, voice, part) {
+    if (mode === "solo") return part === voice ? -2 : -Infinity;
+    if (mode === "highlight") return part === voice ? 0 : -16;
+    return -2;
+  }
+
+  /* Guards an asynchronous start: next() makes every earlier run stale, cancel()
+   * makes all of them stale. Loading finishes later than the click that asked for it. */
+  function runToken() {
+    var current = 0;
+    return {
+      next: function () { return ++current; },
+      cancel: function () { ++current; },
+      live: function (t) { return t === current; },
+    };
+  }
+
+  function pdfOptions(data) {
+    /* JPEG 2000 and JBIG2 images decode in WebAssembly; without the path they stay blank */
+    return { data: data, wasmUrl: "/assets/js/pdfjs/wasm/" };
   }
 
   /* Union bbox per part and measure from the element source strips; null where
@@ -331,13 +386,13 @@
     if (eff.clef) attrs.clef = eff.clef;
     if (typeof eff.keyFifths === "number") attrs.keyFifths = eff.keyFifths;
     if (eff.time) attrs.time = eff.time;
-    return { parts: [{ index: 0, label: null, measures: [
+    return { aligned: true, parts: [{ index: 0, label: null, measures: [
       { index: 0, events: events, attributes: attrs, barline: { type: "regular" } },
     ] }] };
   }
 
   function downloadName(base, ext, mode, voice, labels) {
-    var stem = base.replace(/\.pdf$/i, "").replace(/[^\w.-]+/g, "_") || "score";
+    var stem = base.replace(/\.(pdf|score\.json|json)$/i, "").replace(/[^\w.-]+/g, "_") || "score";
     if (mode === "solo") stem += "." + labels[voice].toLowerCase();
     if (mode === "highlight") stem += "." + labels[voice].toLowerCase() + "-loud";
     return stem + "." + ext;
@@ -357,6 +412,9 @@
         pdfjsPromise = import("/assets/js/pdfjs/pdf.min.mjs").then(function (m) {
           m.GlobalWorkerOptions.workerSrc = "/assets/js/pdfjs/pdf.worker.min.mjs";
           return m;
+        }).catch(function (e) {
+          pdfjsPromise = null;      /* the next attempt loads again */
+          throw e;
         });
       }
       return pdfjsPromise;
@@ -368,7 +426,11 @@
           var s = document.createElement("script");
           s.src = src;
           s.onload = resolve;
-          s.onerror = function () { reject(new Error("failed to load " + src)); };
+          s.onerror = function () {
+            delete scriptPromises[src];      /* the next attempt loads again */
+            s.remove();
+            reject(new Error("failed to load " + src));
+          };
           document.head.appendChild(s);
         });
       }
@@ -454,7 +516,7 @@
   /* Top-level like PdfPages: defined inside App it would remount on every
    * state change. The parent keys this component with part:measure:nonce, so
    * a fresh draft is built whenever the target or the underlying IR changes. */
-  function MeasureEditor({ ir, part, measure, labels, pagesRef, hasPages, canReset,
+  function MeasureEditor({ ir, part, measure, labels, pagesRef, hasPages, canReset, draftRef,
                            onApply, onReset, onPreview, onClose, onTarget }) {
     const m = ir.parts[part].measures[measure];
     const [draft, setDraft] = useState(() => m.events.map((e) => ({
@@ -513,8 +575,7 @@
       return () => { cancelled = true; };
     }, [draft]);
 
-    const flat = useMemo(() => ScoreCore.flattenPart(ir.parts[part]), [ir, part]);
-    const expected = ScoreCore.expectedMeasureDiv(flat.measures[measure] && flat.measures[measure].time);
+    const expected = ScoreCore.expectedMeasureDiv(ScoreCore.effectiveAttributes(ir.parts[part], measure).time);
     const sum = draft.reduce((s, d) => {
       const dur = ScoreCore.durationFrom(d.spec.base, d.spec.dots);
       return s + (dur ? dur.divisions : 0);
@@ -543,13 +604,20 @@
        offered inside system 0 of page 1. The measure knows its page through
        the first located event; warnings without `page` (older scores, Score
        JSON from v1.1) fall back to the system-only match. */
-    const mPage = (m.events.find((e) => e.src) || { src: null }).src;
+    const mPage = (m.events.find((e) => e.src) || { src: null }).src ||
+      (m.barline && m.barline.src) || (typeof m.page === "number" ? m : null);
     const suggestions = (ir.warnings || []).filter((w) =>
       w.code === "unparseable-tokens" && Array.isArray(w.tokens) && w.staff === part &&
       m.system !== undefined && w.system === m.system &&
       (w.page === undefined || w.page === null || !mPage || w.page === mPage.page));
 
     const changed = draft.length !== m.events.length || draft.some((d) => d.dirty);
+
+    /* App takes an open draft over when the target changes or the editor closes. */
+    useEffect(() => {
+      draftRef.current = changed ? { part, measure, events: draftEvents() } : null;
+    });
+    useEffect(() => () => { draftRef.current = null; }, []);
 
     function patch(i, upd) {
       setDraft(draft.map((d, k) => k === i
@@ -662,7 +730,7 @@
             <label>
               <span className="s2m-lbl">Dots</span>${" "}
               <select value=${d.spec.dots} onChange=${(e) => patch(sel, { dots: Number(e.target.value) })}>
-                ${[0, 1, 2].map((n) => html`<option key=${n} value=${n}>${n}</option>`)}
+                ${[0, 1, 2, 3].map((n) => html`<option key=${n} value=${n}>${n}</option>`)}
               </select>
             </label>
             ${d.spec.kind === "note" && html`
@@ -740,6 +808,7 @@
             title="Discard all edits in this measure and restore what was recognized">
             Reset to recognition
           </button>
+          ${changed && html`<span className="s2m-note">Closing the editor or going to another measure applies your changes.</span>`}
         </div>
       </div>
     `;
@@ -772,22 +841,31 @@
     const osmdDivRef = useRef(null);
     const osmdRef = useRef(null);
     const toneRef = useRef(null);
+    const modeRef = useRef(null);       // current voice mode for a start that is still loading
+    modeRef.current = { mode, voice };
     const playPosRef = useRef(0);       /* paused position in divisions */
     const fileInputRef = useRef(null);
+    const draftRef = useRef(null);      // unapplied edits of the open measure, or null
+    const loadRun = useRef(null);       // file loading, stale after Start over or Cancel
+    const playRun = useRef(null);       // player and measure preview share one token
+    if (!loadRun.current) { loadRun.current = runToken(); playRun.current = runToken(); }
 
     const findings = useMemo(() => (ir && !ir.rejected ? ScoreCore.ruleCheck(ir) : []), [ir]);
     const markers = useMemo(() => (ir && !ir.rejected ? findingMarkers(ir, findings) : []), [ir, findings]);
     const labels = useMemo(() => (ir ? ScoreCore.voiceLabels(ir) : []), [ir]);
 
     function reset() {
+      loadRun.current.cancel();
       stopPlayback();
       stopPreview();
+      draftRef.current = null;
       if (workerRef.current) { workerRef.current.terminate(); workerRef.current = null; }
       pagesRef.current = [];
       originalIrRef.current = null;
       setFileName(null); setStatus("idle"); setError(null); setProgress(null);
       setIr(null); setConfirmed(false); setStructEdit(null); setPageCount(0);
       setEditTarget(null);
+      setVoice(0);                      /* the next score may have fewer voices */
       osmdRef.current = null;
     }
 
@@ -796,29 +874,34 @@
     function handleFile(file) {
       if (!file) return;
       if (/\.json$/i.test(file.name)) {
+        const run = loadRun.current.next();
         file.text().then((txt) => {
+          if (!loadRun.current.live(run)) return;
           try {
-            const parsed = JSON.parse(txt);
-            if (!parsed.irVersion || !parsed.parts) throw new Error("not a Score JSON from this tool");
+            const parsed = importScore(JSON.parse(txt));
             reset();
             setFileName(file.name);
             /* per-measure reset baseline; for an imported JSON that is the
                imported state (edits it carries become the new baseline) */
-            originalIrRef.current = JSON.parse(txt);
+            originalIrRef.current = JSON.parse(JSON.stringify(parsed));
             setIr(parsed);
             setStatus("done");
           } catch (e) { setError("Could not read this JSON: " + e.message); }
-        });
+        }).catch((e) => setError("Could not read this JSON: " + e.message));
         return;
       }
       if (!/\.pdf$/i.test(file.name)) { setError("This tool reads PDF files, and Score JSON files exported from this tool."); return; }
       reset();
       setFileName(file.name);
       setStatus("rendering");
+      const run = loadRun.current.next();
+      const live = () => loadRun.current.live(run);
       file.arrayBuffer().then((buf) =>
-        loadPdfjs().then((pdfjs) => pdfjs.getDocument({ data: buf }).promise)
+        loadPdfjs().then((pdfjs) => (live() ? pdfjs.getDocument(pdfOptions(buf)).promise : null))
       ).then((doc) => {
+        if (!doc) return null;
         const renderPage = (i) => {
+          if (!live()) return doc.loadingTask.destroy();
           if (i > doc.numPages) { setStatus("ready"); return null; }
           return doc.getPage(i).then((page) => {
             const v1 = page.getViewport({ scale: 1 });
@@ -829,6 +912,7 @@
             canvas.height = Math.round(vp.height);
             const ctx = canvas.getContext("2d", { willReadFrequently: true });
             return page.render({ canvasContext: ctx, viewport: vp, canvas }).promise.then(() => {
+              if (!live()) return renderPage(i);
               pagesRef.current.push({ canvas, width: canvas.width, height: canvas.height, dpi: dpiFromScale(scale) });
               setPageCount(pagesRef.current.length);
               setProgress({ stage: "render", page: i, pages: doc.numPages });
@@ -837,7 +921,11 @@
           });
         };
         return renderPage(1);
-      }).catch((e) => { setError("Could not render this PDF: " + e.message); setStatus("idle"); });
+      }).catch((e) => {
+        if (!live()) return;
+        setError("Could not render this PDF: " + e.message);
+        setStatus("idle");
+      });
     }
 
     /* ---------- recognition ---------- */
@@ -847,18 +935,25 @@
       setError(null);
       const worker = new Worker(WORKER_URL, { type: "module" });
       workerRef.current = worker;
+      const failed = (message) => {
+        worker.terminate();
+        if (workerRef.current !== worker) return;
+        workerRef.current = null;
+        setStatus("ready");
+        setError("Recognition failed: " + message);
+      };
+      /* the worker script or one of its imports did not load, or it crashed */
+      worker.onerror = (e) => { failed((e && e.message) || "the recognizer could not be loaded. Try again."); };
+      worker.onmessageerror = () => { failed("the result could not be read"); };
       worker.onmessage = (ev) => {
         const m = ev.data;
         if (m.type === "progress") setProgress(m);
         else if (m.type === "result") {
           worker.terminate(); workerRef.current = null;
-          originalIrRef.current = JSON.parse(JSON.stringify(m.ir));
-          setIr(m.ir); setStatus("done");
-        } else if (m.type === "error") {
-          worker.terminate(); workerRef.current = null;
-          setStatus("ready");
-          setError("Recognition failed: " + m.message);
-        }
+          const aligned = ScoreCore.alignIr(m.ir);
+          originalIrRef.current = JSON.parse(JSON.stringify(aligned));
+          setIr(aligned); setStatus("done");
+        } else if (m.type === "error") failed(m.message);
       };
       const payload = pagesRef.current.map((p) => {
         const ctx = p.canvas.getContext("2d");
@@ -873,23 +968,25 @@
     const struct = ir && !ir.rejected ? (ir.structure && ir.structure.recognized) : null;
     useEffect(() => {
       if (struct && !structEdit) {
+        /* read from the score itself: an imported one may already be corrected */
+        const now = ScoreCore.currentStructure(ir);
         setStructEdit({
           staves: struct.stavesPerSystem,
-          clefs: (struct.clefs || []).map((c) => c || "G2"),
-          num: struct.time ? struct.time.num : 4,
-          den: struct.time ? struct.time.den : 4,
+          clefs: now.clefs,
+          num: now.time ? now.time.num : 4,
+          den: now.time ? now.time.den : 4,
         });
       }
     }, [ir]);
 
+    const structTime = structEdit && validTime(structEdit.num, structEdit.den);
+
     function confirmStructure() {
-      const next = JSON.parse(JSON.stringify(ir));
-      next.structure.confirmed = {
-        stavesPerSystem: Number(structEdit.staves),
-        clefs: structEdit.clefs,
-        time: { num: Number(structEdit.num), den: Number(structEdit.den) },
-      };
-      setIr(next);
+      if (!structTime) return;
+      const want = { clefs: structEdit.clefs, time: structTime };
+      setIr(ScoreCore.applyStructure(ir, want));
+      /* the baseline moves along, or a measure reset would undo the octave */
+      if (originalIrRef.current) originalIrRef.current = ScoreCore.applyStructure(originalIrRef.current, want);
       setConfirmed(true);
     }
 
@@ -910,8 +1007,13 @@
           });
         }
         const osmd = osmdRef.current;
-        osmd.load(xml).then(() => { if (!cancelled) osmd.render(); })
-          .catch((e) => setError("Notation rendering failed: " + e.message));
+        /* Redrawing empties the pane for a moment. Hold its height meanwhile,
+         * otherwise both panes jump to the top after every Apply. */
+        const div = osmdDivRef.current;
+        div.style.minHeight = div.offsetHeight + "px";
+        const release = () => { if (!cancelled) div.style.minHeight = ""; };
+        osmd.load(xml).then(() => { if (!cancelled) osmd.render(); release(); })
+          .catch((e) => { release(); setError("Notation rendering failed: " + e.message); });
       }).catch((e) => setError(e.message));
       return () => { cancelled = true; };
     }, [ir, confirmed]);
@@ -970,6 +1072,7 @@
     }
 
     function stopPlayback() {
+      playRun.current.cancel();         /* also a start that is still loading */
       const t = toneRef.current;
       if (t) teardownVoices(t);
       playPosRef.current = 0;
@@ -986,9 +1089,12 @@
     }
 
     function startPlayback() {
+      stopPreview();
       const prev = toneRef.current;
       if (prev) teardownVoices(prev);
+      const run = playRun.current.next();
       loadScript("/assets/js/Tone.js").then(() => Tone.start()).then(() => {
+        if (!playRun.current.live(run)) return;
         const pb = playbackParts(ir, bpm);
         const secPerDiv = 60 / (bpm * 48);
         const offsetSec = playPosRef.current * secPerDiv;
@@ -996,9 +1102,8 @@
         const fromSec = playPosRef.current * secPerDiv;
         const voices = [];
         pb.parts.forEach((notes, pi) => {
-          if (mode === "solo" && pi !== voice) return;
-          const db = mode === "highlight" ? (pi === voice ? 0 : -16) : -2;
-          const vol = new Tone.Volume(db).toDestination();
+          /* every voice runs, the mode only sets its volume: it can change while playing */
+          const vol = new Tone.Volume(voiceDb(modeRef.current.mode, modeRef.current.voice, pi)).toDestination();
           const synth = new Tone.PolySynth(Tone.Synth, {
             oscillator: { type: "triangle" },
             envelope: { attack: 0.02, decay: 0.1, sustain: 0.6, release: 0.15 },
@@ -1028,10 +1133,15 @@
                             spanSec: pb.totalSec - fromSec };
         tick();
         setPlayState("playing");
-      }).catch((e) => setError("Playback failed: " + e.message));
+      }).catch((e) => { if (playRun.current.live(run)) setError("Playback failed: " + e.message); });
     }
 
-    useEffect(() => () => { stopPlayback(); stopPreview(); }, []);
+    useEffect(() => {
+      if (!toneRef.current) return;
+      toneRef.current.voices.forEach((v, pi) => { v.vol.volume.value = voiceDb(mode, voice, pi); });
+    }, [mode, voice]);
+
+    useEffect(() => () => { loadRun.current.cancel(); stopPlayback(); stopPreview(); }, []);
 
     /* ---------- measure editor ---------- */
 
@@ -1046,7 +1156,9 @@
     function previewEvents(events) {
       stopPlayback();
       stopPreview();
+      const run = playRun.current.next();
       loadScript("/assets/js/Tone.js").then(() => Tone.start()).then(() => {
+        if (!playRun.current.live(run)) return;
         const secPerDiv = 60 / (bpm * 48);
         const fl = ScoreCore.flattenPart({ measures: [{ index: 0, events }] });
         const vol = new Tone.Volume(-2).toDestination();
@@ -1076,7 +1188,7 @@
         };
         const timer = setTimeout(teardown, Math.max(0, (lastEnd - Tone.now()) * 1000) + 300);
         previewRef.current = () => { clearTimeout(timer); teardown(); };
-      }).catch((e) => setError("Playback failed: " + e.message));
+      }).catch((e) => { if (playRun.current.live(run)) setError("Playback failed: " + e.message); });
     }
 
     /* partOverride: a cross-part finding paints one marker per voice; the
@@ -1086,7 +1198,17 @@
       if (f.measure === null || f.measure === undefined) return;
       const p = partOverride !== null && partOverride !== undefined ? partOverride
               : f.part === null || f.part === undefined ? 0 : f.part;
-      setEditTarget({ part: p, measure: Math.min(f.measure, ir.parts[p].measures.length - 1) });
+      changeTarget({ part: p, measure: Math.min(f.measure, ir.parts[p].measures.length - 1) });
+    }
+
+    /* Every way out of a measure goes through here, so an open draft is applied
+     * and not lost. The same measure again keeps the draft open. */
+    function changeTarget(next) {
+      if (next && editTarget && next.part === editTarget.part && next.measure === editTarget.measure) return;
+      const d = draftRef.current;
+      draftRef.current = null;
+      if (d) setIr(ScoreCore.setMeasureEvents(ir, d.part, d.measure, d.events));
+      setEditTarget(next);
     }
 
     function applyMeasure(events) {
@@ -1175,7 +1297,11 @@
               Drop a PDF here, or click to choose one
               <small>Also accepts a Score JSON exported from this tool.</small>
               <input ref=${fileInputRef} type="file" accept=".pdf,.json" style=${{ display: "none" }}
-                onChange=${(e) => handleFile(e.target.files[0])} />
+                onChange=${(e) => {
+                  const file = e.target.files[0];
+                  e.target.value = "";          /* the same file again must fire a change, too */
+                  handleFile(file);
+                }} />
             </div>
           `}
 
@@ -1183,7 +1309,10 @@
 
           ${status === "rendering" && html`
             <div className="s2m-card">
-              <h2>Rendering pages</h2>
+              <div className="s2m-row" style=${{ justifyContent: "space-between" }}>
+                <h2 style=${{ margin: 0 }}>Rendering pages</h2>
+                <button className="tool-btn" onClick=${reset}>Cancel</button>
+              </div>
               ${progress && progress.stage === "render" && html`
                 <div className="s2m-progress"><div style=${{ width: (progress.page / progress.pages * 100) + "%" }}></div></div>
               `}
@@ -1258,17 +1387,19 @@
               <h2>Does this look right?</h2>
               <p className="s2m-note">Recognized: ${structEdit.staves} voice${structEdit.staves === 1 ? "" : "s"} per system,
                 key ${keyName(struct.keyFifths)}, time ${timeName(struct.time)}.
-                Check the clefs first. A missed small 8 on a treble clef shifts a whole voice by an octave.</p>
+                Check the treble clefs first. A missed small 8 below the clef shifts a whole voice by an octave.</p>
               <div className="s2m-struct">
                 ${structEdit.clefs.map((c, i) => html`
                   <label key=${i}>
                     <span className="s2m-lbl">${labels[i] || "Voice " + (i + 1)}</span><br />
-                    <select value=${c} onChange=${(e) => {
-                      const next = structEdit.clefs.slice(); next[i] = e.target.value;
-                      setStructEdit(Object.assign({}, structEdit, { clefs: next }));
-                    }}>
-                      ${CLEF_CHOICES.map((cc) => html`<option key=${cc} value=${cc}>${CLEF_LABELS[cc]}</option>`)}
-                    </select>
+                    ${CLEF_CHOICES.includes(c) ? html`
+                      <select value=${c} onChange=${(e) => {
+                        const next = structEdit.clefs.slice(); next[i] = e.target.value;
+                        setStructEdit(Object.assign({}, structEdit, { clefs: next }));
+                      }}>
+                        ${CLEF_CHOICES.map((cc) => html`<option key=${cc} value=${cc}>${CLEF_LABELS[cc]}</option>`)}
+                      </select>
+                    ` : html`<span>${CLEF_LABELS[c] || c || "No clef read"}</span>`}
                   </label>
                 `)}
                 <label>
@@ -1276,13 +1407,16 @@
                   <input type="number" min="1" max="48" value=${structEdit.num} style=${{ width: 58 }}
                     onChange=${(e) => setStructEdit(Object.assign({}, structEdit, { num: e.target.value }))} />
                   ${" / "}
-                  <input type="number" min="1" max="16" value=${structEdit.den} style=${{ width: 58 }}
-                    onChange=${(e) => setStructEdit(Object.assign({}, structEdit, { den: e.target.value }))} />
+                  <select value=${structEdit.den} style=${{ width: "auto" }}
+                    onChange=${(e) => setStructEdit(Object.assign({}, structEdit, { den: Number(e.target.value) }))}>
+                    ${TIME_DENS.map((n) => html`<option key=${n} value=${n}>${n}</option>`)}
+                  </select>
                 </label>
-                <button className="tool-btn tool-btn-primary" onClick=${confirmStructure}>Looks right</button>
+                <button className="tool-btn tool-btn-primary" onClick=${confirmStructure} disabled=${!structTime}>Looks right</button>
               </div>
-              <p className="s2m-note" style=${{ marginTop: 8 }}>Your answer is saved with the score and used by the consistency
-                checks. It does not re-run the recognition.</p>
+              <p className="s2m-note" style=${{ marginTop: 8 }}>Switching a treble clef moves the notes of that voice by an octave.
+                The time signature applies from the start to the next printed change. It is used by the checks,
+                the notation and the exports.</p>
             </div>
           `}
 
@@ -1292,8 +1426,8 @@
                 <h2>Check these spots</h2>
                 ${findings.length === 0 && html`<div className="s2m-okbox">The rule check found no problems. A wrong pitch with the right length passes this check, so still read through the score.</div>`}
                 ${warns.length > 0 && html`
-                  <p className="s2m-note">${warns.length} red finding${warns.length === 1 ? "" : "s"}: the note lengths in the measure do not match the time signature.
-                    At least one note or rest there is wrong. ${infos.length > 0 ? infos.length + " yellow hint" + (infos.length === 1 ? "." : "s.") : ""}${" "}
+                  <p className="s2m-note">${warns.length} red finding${warns.length === 1 ? "" : "s"}: the note lengths do not add up, the voices disagree, or a measure is missing.
+                    Something was misread there. ${infos.length > 0 ? infos.length + " yellow hint" + (infos.length === 1 ? "." : "s.") : ""}${" "}
                     Click a finding or its marker on the page to edit the measure below.</p>
                 `}
                 ${warns.length === 0 && infos.length > 0 && html`
@@ -1322,8 +1456,9 @@
                   labels=${labels} pagesRef=${pagesRef} hasPages=${pageCount > 0}
                   canReset=${!!originalIrRef.current}
                   onApply=${applyMeasure} onReset=${resetMeasureEdit} onPreview=${previewEvents}
-                  onClose=${() => setEditTarget(null)}
-                  onTarget=${(p, mi) => setEditTarget({
+                  draftRef=${draftRef}
+                  onClose=${() => changeTarget(null)}
+                  onTarget=${(p, mi) => changeTarget({
                     part: p,
                     measure: Math.max(0, Math.min(ir.parts[p].measures.length - 1, mi)),
                   })} />
@@ -1345,6 +1480,8 @@
                     Stop
                   </button>
                 </div>
+                <p className="s2m-note" style=${{ marginTop: 8 }}>Repeats are not played out. Playback and MIDI go through the score once.
+                  If the voices disagree on the length of a measure, the longest one counts and the others wait at the barline.</p>
               </div>
 
               <div className="s2m-split">

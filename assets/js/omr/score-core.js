@@ -2,6 +2,9 @@
  *
  * Consumes the Score-IR v1 emitted by omr-decode.js (see the IR design note in
  * the model repo's handoffs) and provides everything downstream of it:
+ *   - alignIr(ir)                one bar grid for all voices: bar k is measures[k] everywhere
+ *   - barGrid(ir)                start and length of every bar, plus the notes placed on it
+ *   - currentStructure / applyStructure   clefs, key and time; the user's correction of them
  *   - flattenPart(part)          timeline per part (ties merged, positions in divisions)
  *   - buildMidi(ir, opts)        Standard MIDI File as Uint8Array (format 1)
  *   - buildMusicXml(ir)          MusicXML score-partwise 4.0 string
@@ -57,23 +60,252 @@
     return ir.parts.map(function (p, i) { return p.label || ("Voice " + (i + 1)); });
   }
 
+  /* ---------------- one bar grid for all voices ----------------
+   *
+   * The recognizer reads every staff line on its own, so the raw measure lists
+   * of two voices need not correspond:
+   *   - clef and key at a line start followed by a printed barline give an empty
+   *     measure, in some voices and not in others;
+   *   - a missed barline fuses two measures, an invented one splits one;
+   *   - a staff that was not found is missing for a whole system.
+   * alignIr matches the voices system by system and returns an IR in which
+   * parts[p].measures[k] is bar k for every p. Line starts are dropped (their
+   * attributes move to the next bar), bars a voice lacks are inserted empty with
+   * `missing: true`. The result carries `aligned: true` and is returned as is
+   * when passed in again, so a measure the user empties later stays a bar.
+   */
+
+  function isStartRepeat(type) { return type === "repeat-start" || type === "repeat-both"; }
+
+  /* Reading position of a measure: where its notes are, else its barline. */
+  function measureSrc(m) {
+    for (var i = 0; i < m.events.length; i++) if (m.events[i].src) return m.events[i].src;
+    return (m.barline && m.barline.src) || null;
+  }
+
+  function sameSystem(a, b) { return a.page === b.page && a.system === b.system; }
+
+  /* x of the barline that closes a measure; the end of its last note when the
+   * barline is missing or belongs to the next line; null when unknown. */
+  function closingX(m) {
+    var home = measureSrc(m);
+    if (!home) return null;
+    var b = m.barline && m.barline.src;
+    if (b && b.bbox && sameSystem(b, home)) return b.bbox[0] + b.bbox[2] / 2;
+    for (var i = m.events.length - 1; i >= 0; i--) {
+      var src = m.events[i].src;
+      if (src && src.bbox && sameSystem(src, home)) return src.bbox[0] + src.bbox[2];
+    }
+    return null;
+  }
+
+  /* Order-preserving assignment of the shorter list of x positions to the
+   * longer one with the least total distance. Returns an index into `long`
+   * for every entry of `short`. */
+  function matchPositions(short, long) {
+    var n = short.length, N = long.length, i, j;
+    var cost = [new Array(N + 1).fill(0)];
+    for (i = 1; i <= n; i++) {
+      cost.push(new Array(N + 1).fill(Infinity));
+      for (j = i; j <= N; j++) {
+        cost[i][j] = Math.min(cost[i][j - 1],
+                              cost[i - 1][j - 1] + Math.abs(short[i - 1] - long[j - 1]));
+      }
+    }
+    var out = new Array(n);
+    for (i = n, j = N; i > 0; j--) {
+      if (j > i && cost[i][j] === cost[i][j - 1]) continue;
+      out[--i] = j - 1;
+    }
+    return out;
+  }
+
+  /* Measures of one part grouped by system: { key: [measure, ...] }. */
+  function groupBySystem(part) {
+    var groups = {}, last = 0;
+    part.measures.forEach(function (m) {
+      var src = measureSrc(m), key = last;
+      if (src && typeof src.page === "number") key = src.page * 10000 + (src.system || 0);
+      else if (typeof m.system === "number") key = Math.floor(last / 10000) * 10000 + m.system;
+      if (key < last) key = last;
+      last = key;
+      (groups[key] = groups[key] || []).push(m);
+    });
+    return groups;
+  }
+
+  /* Bars of one system. lists: per part the raw measures in it (maybe none).
+   * Returns { n, slots, ref }: the number of bars, per part the bar index of
+   * every raw measure (-1 = no bar of its own, a line start), and per bar a
+   * measure whose barline stands in for a missing one. */
+  function alignSystem(lists) {
+    var sounding = lists.map(function (l) {
+      return l.filter(function (m) { return m.events.length > 0; });
+    });
+    var xs = sounding.map(function (l) { return l.map(closingX); });
+    var known = xs.map(function (l) { return l.every(function (x) { return x !== null; }); });
+    var present = lists.map(function (l, p) { return p; })
+      .filter(function (p) { return lists[p].length > 0; });
+    var counts = present.map(function (p) { return sounding[p].length; });
+    var n = Math.max.apply(null, counts);
+    var withCount = function (c) {
+      return present.filter(function (p) { return sounding[p].length === c; });
+    };
+    /* An extra measure in one voice is an invented barline only when most
+     * voices agree on a smaller count and the positions say which one it is. */
+    counts.forEach(function (c) {
+      if (c > 0 && c < n && withCount(c).length * 2 > present.length &&
+          withCount(c).some(function (p) { return known[p]; }) &&
+          present.every(function (p) { return sounding[p].length <= c || known[p]; })) n = c;
+    });
+    if (!n) return { n: 0, slots: lists.map(function (l) { return l.map(function () { return -1; }); }), ref: [] };
+    var full = withCount(n);
+    var refPart = full.filter(function (p) { return known[p]; })[0];
+    var refX = refPart === undefined ? null : xs[refPart];
+    var ref = sounding[refPart === undefined ? full[0] : refPart];
+    var tolerance = refX && n > 1 ? (refX[n - 1] - refX[0]) / (n - 1) / 2 : 150;
+
+    var slots = lists.map(function (list, p) {
+      var own = sounding[p].slice();
+      /* a voice that is short may keep an empty measure as an unread bar,
+       * provided it does not sit where a line start sits */
+      list.forEach(function (m) {
+        if (m.events.length || own.length >= n) return;
+        var x = closingX(m);
+        if (refX && x !== null &&
+            !refX.some(function (r) { return Math.abs(r - x) < tolerance; })) return;
+        own.push(m);
+      });
+      own = list.filter(function (m) { return own.indexOf(m) >= 0; });
+      var x = own.map(closingX);
+      var usable = refX && x.every(function (v) { return v !== null; });
+      var bar;
+      if (own.length <= n) {
+        bar = own.length < n && usable ? matchPositions(x, refX) : own.map(function (m, i) { return i; });
+      } else {
+        /* the measures without a counterpart join the bar they are part of */
+        var hit = matchPositions(refX, x);
+        bar = own.map(function (m, i) {
+          for (var j = 0; j < n; j++) if (hit[j] >= i) return j;
+          return n - 1;
+        });
+      }
+      return list.map(function (m) {
+        var i = own.indexOf(m);
+        return i < 0 ? -1 : bar[i];
+      });
+    });
+    return { n: n, slots: slots, ref: ref };
+  }
+
+  function alignIr(ir) {
+    if (ir.aligned) return ir;
+    var groups = ir.parts.map(groupBySystem);
+    var keys = {};
+    groups.forEach(function (g) { Object.keys(g).forEach(function (k) { keys[k] = true; }); });
+    var out = ir.parts.map(function () { return []; });
+    var pending = ir.parts.map(function () { return { attributes: null, repeat: false }; });
+
+    Object.keys(keys).map(Number).sort(function (a, b) { return a - b; }).forEach(function (key) {
+      var lists = groups.map(function (g) { return g[key] || []; });
+      var sys = alignSystem(lists);
+      lists.forEach(function (list, p) {
+        var cells = [];
+        for (var k = 0; k < sys.n; k++) cells.push(null);
+        var pend = pending[p];
+        var place = function (k, m) {
+          var c = cells[k];
+          if (!c) {
+            c = cells[k] = Object.assign({}, m, { events: [] });
+            delete c.attributes;
+            delete c.barline;
+          }
+          var attributes = Object.assign({}, c.attributes, pend.attributes, m && m.attributes);
+          if (Object.keys(attributes).length) c.attributes = attributes;
+          if (pend.repeat) c.repeatStart = true;
+          pend.attributes = null;
+          pend.repeat = false;
+          c.events = c.events.concat(m.events);
+          if (m.barline) c.barline = m.barline;
+        };
+        var missing = function (k) {
+          var bar = sys.ref[k].barline;
+          var m = { system: key % 10000, page: Math.floor(key / 10000), events: [], missing: true };
+          if (bar) m.barline = { type: bar.type };
+          return m;
+        };
+        list.forEach(function (m, i) {
+          var k = sys.slots[p][i];
+          if (k >= 0) {
+            /* a line start belongs to the first bar, even if that one is missing */
+            if (k > 0 && !cells[0] && (pend.attributes || pend.repeat)) place(0, missing(0));
+            place(k, m);
+            return;
+          }
+          pend.attributes = Object.assign({}, pend.attributes, m.attributes);
+          if (m.barline && isStartRepeat(m.barline.type)) pend.repeat = true;
+        });
+        for (k = 0; k < sys.n; k++) if (!cells[k]) place(k, missing(k));
+        cells.forEach(function (c) { c.index = out[p].length; out[p].push(c); });
+      });
+    });
+    return Object.assign({}, ir, {
+      aligned: true,
+      parts: ir.parts.map(function (p, i) { return Object.assign({}, p, { measures: out[i] }); }),
+    });
+  }
+
+  /* The bar grid every output uses. A bar is as long as its longest voice, so a
+   * wrong duration stays inside its bar: shorter voices wait at the barline and
+   * all of them start the next bar together. A bar without any note keeps the
+   * length of the time signature.
+   * Returns { ir (aligned), bars: [{ startDiv, lenDiv, time }], flats, totalDiv }. */
+  function barGrid(raw) {
+    var ir = alignIr(raw);
+    var count = ir.parts.length ? ir.parts[0].measures.length : 0;
+    var bars = [], pos = 0, time = null;
+    for (var k = 0; k < count; k++) {
+      var len = 0, printed = null;
+      for (var p = 0; p < ir.parts.length; p++) {
+        var m = ir.parts[p].measures[k];
+        var sum = m.events.reduce(function (s, e) { return s + e.duration.divisions; }, 0);
+        if (sum > len) len = sum;
+        if (!printed && m.attributes && m.attributes.time) printed = m.attributes.time;
+      }
+      if (printed) time = printed;
+      if (!len) len = expectedMeasureDiv(time) || DIV_WHOLE;
+      bars.push({ startDiv: pos, lenDiv: len, time: time });
+      pos += len;
+    }
+    return { ir: ir, bars: bars, totalDiv: pos,
+             flats: ir.parts.map(function (part) { return flattenPart(part, bars); }) };
+  }
+
   /* Flatten one part to an absolute timeline. Ties (start/continue/stop) are
    * merged into single sounding notes when the continuation is pitch-identical
    * and seamless; a broken tie chain degrades to separate notes rather than
-   * guessing. Returns:
+   * guessing. With `bars` (from barGrid) every measure starts at its bar; without
+   * them the part stands alone, measures follow each other directly, and the empty
+   * measures of line starts are left out. Returns:
    *   { notes:    [{ startDiv, durDiv, midi, measure, confidence, srcs }],
-   *     measures: [{ index, startDiv, sumDiv, time, barline }],
+   *     measures: [{ index, startDiv, sumDiv, time, barline, repeatStart }],
    *     totalDiv }
    */
-  function flattenPart(part) {
+  function flattenPart(part, bars) {
     var notes = [];
     var measures = [];
-    var open = {};            /* midi -> note object with an unresolved tie */
+    var open = {};            /* midi -> { note, end } with an unresolved tie */
     var pos = 0;
+    var heard = 0;            /* position without the waiting time at bar ends */
     var time = null;
     for (var mi = 0; mi < part.measures.length; mi++) {
       var m = part.measures[mi];
       if (m.attributes && m.attributes.time) time = m.attributes.time;
+      if (!bars && !m.events.length && m.attributes) continue;
+      if (bars) {
+        pos = bars[mi].startDiv;
+        if (!m.events.length) open = {};      /* no tie holds through a silent bar */
+      }
       var start = pos;
       for (var ei = 0; ei < m.events.length; ei++) {
         var e = m.events[ei];
@@ -81,27 +313,104 @@
         if (e.kind === "note") {
           var midi = noteToMidi(e.pitch);
           var prev = open[midi];
-          var joins = prev && (e.tie === "stop" || e.tie === "continue") &&
-                      (prev.startDiv + prev.durDiv === pos);
+          var joins = prev && (e.tie === "stop" || e.tie === "continue") && prev.end === heard;
           if (joins) {
-            prev.durDiv += d;
-            prev.srcs.push(e.src);
-            if (e.confidence < prev.confidence) prev.confidence = e.confidence;
+            prev.note.durDiv = pos + d - prev.note.startDiv;
+            prev.note.srcs.push(e.src);
+            if (e.confidence < prev.note.confidence) prev.note.confidence = e.confidence;
+            prev.end = heard + d;
             if (e.tie === "stop") delete open[midi];
           } else {
-            var note = { startDiv: pos, durDiv: d, midi: midi, measure: m.index,
+            var note = { startDiv: pos, durDiv: d, midi: midi, measure: measures.length,
                          confidence: e.confidence, srcs: [e.src] };
             notes.push(note);
-            if (e.tie === "start" || e.tie === "continue") open[midi] = note;
+            if (e.tie === "start" || e.tie === "continue") open[midi] = { note: note, end: heard + d };
             else delete open[midi];
           }
         }
         pos += d;
+        heard += d;
       }
-      measures.push({ index: m.index, startDiv: start, sumDiv: pos - start,
-                      time: time, barline: m.barline ? m.barline.type : null });
+      measures.push({ index: measures.length, startDiv: start, sumDiv: pos - start,
+                      time: time, barline: m.barline ? m.barline.type : null,
+                      repeatStart: !!m.repeatStart });
     }
     return { notes: notes, measures: measures, totalDiv: pos };
+  }
+
+  /* ---------------- clefs, key and time ---------------- */
+
+  function clefCode(c) {
+    return c ? c.sign + String(c.line) + (c.octaveChange < 0 ? "v8" : "") : null;
+  }
+
+  /* What the score currently says at its start, read from the measures. */
+  function currentStructure(ir) {
+    var out = { stavesPerSystem: ir.parts.length, clefs: [], keyFifths: null, time: null };
+    ir.parts.forEach(function (p, pi) {
+      out.clefs.push(null);
+      p.measures.forEach(function (m) {
+        var a = m.attributes;
+        if (!a) return;
+        if (a.clef && out.clefs[pi] === null) out.clefs[pi] = clefCode(a.clef);
+        if (typeof a.keyFifths === "number" && out.keyFifths === null) out.keyFifths = a.keyFifths;
+        if (a.time && out.time === null) out.time = a.time;
+      });
+    });
+    return out;
+  }
+
+  /* The user's answer to "Does this look right?". want: { clefs, time }.
+   *   - Treble clef with or without the small 8: the notes under the misread
+   *     clef move by an octave. Lines read with the right clef stay.
+   *   - Time signature: replaces the one at the start, up to the first printed
+   *     change to a different one.
+   * Other clefs are never exchanged: the recognizer emits pitches, so the note
+   * names do not follow from the clef afterwards. */
+  function applyStructure(raw, want) {
+    var ir = alignIr(raw);
+    var now = currentStructure(ir);
+    var sameTime = function (a, b) { return !!a && !!b && a.num === b.num && a.den === b.den; };
+    var octave = { G2: 0, G2v8: -1 };
+    var parts = ir.parts.map(function (part, pi) {
+      var from = now.clefs[pi];
+      var to = want.clefs ? want.clefs[pi] : from;
+      var swap = from !== to && from in octave && to in octave;
+      var clef = null;
+      var first = part.measures.length && part.measures[0].attributes &&
+                  part.measures[0].attributes.time || now.time;
+      var replacing = !!want.time;
+      var measures = part.measures.map(function (m, mi) {
+        var a = Object.assign({}, m.attributes);
+        var events = m.events;
+        if (a.clef) clef = clefCode(a.clef);
+        if (swap && clef === from) {
+          if (a.clef) a.clef = Object.assign({}, a.clef, { octaveChange: octave[to] });
+          events = events.map(function (e) {
+            if (e.kind !== "note") return e;
+            var oct = e.pitch.octave + octave[to] - octave[from];
+            return Object.assign({}, e, {
+              pitch: Object.assign({}, e.pitch, { octave: oct }),
+              tokens: (e.tokens || []).map(function (t) {
+                return /^([a-gA-G])\1*$/.test(t) ? pitchToken(e.pitch.step, oct) : t;
+              }),
+            });
+          });
+        }
+        if (replacing && a.time && !sameTime(a.time, first)) replacing = false;
+        if (replacing && (a.time || mi === 0)) a.time = { num: want.time.num, den: want.time.den };
+        var next = Object.assign({}, m, { events: events });
+        if (Object.keys(a).length) next.attributes = a;
+        return next;
+      });
+      return Object.assign({}, part, { measures: measures });
+    });
+    var next = Object.assign({}, ir, { parts: parts });
+    var state = currentStructure(next);
+    next.structure = Object.assign({}, ir.structure, {
+      confirmed: { stavesPerSystem: state.stavesPerSystem, clefs: state.clefs, time: state.time },
+    });
+    return next;
   }
 
   /* ---------------- MIDI writer ---------------- */
@@ -136,6 +445,16 @@
     return chunk.concat(body);
   }
 
+  /* Time signature with the actual length of a bar; the printed one if it fits. */
+  function signatureFor(bar) {
+    if (expectedMeasureDiv(bar.time) === bar.lenDiv) return bar.time;
+    for (var den = bar.time ? bar.time.den : 4; den <= 64; den *= 2) {
+      var num = bar.lenDiv * den / DIV_WHOLE;
+      if (num === Math.floor(num) && num >= 1 && num <= 255) return { num: num, den: den };
+    }
+    return null;
+  }
+
   /* opts: { bpm = 100,
    *         mode = "all" | "solo" | "highlight",
    *         voice = 0            (the selected part for solo/highlight),
@@ -150,33 +469,29 @@
     var sel = opts.voice || 0;
     var program = typeof opts.program === "number" ? opts.program : 0;
     var labels = voiceLabels(ir);
-    var flats = ir.parts.map(flattenPart);
-    var totalTick = 0;
-    flats.forEach(function (f) {
-      var t = f.totalDiv * TICKS_PER_DIV;
-      if (t > totalTick) totalTick = t;
-    });
+    var grid = barGrid(ir);
+    var flats = grid.flats;
+    var totalTick = grid.totalDiv * TICKS_PER_DIV;
 
-    /* Conductor track: tempo + time signatures (taken from part 0, whose
-     * attribute state omr-decode already resolves per measure). */
+    /* Conductor track: tempo + time signatures. A MIDI file has no barlines,
+     * programs derive them from the signatures. A pickup or a bar of another
+     * length therefore gets its own signature, otherwise every later barline
+     * would be off. */
     var cond = [];
     cond.push({ tick: 0, data: metaText(0x03, "sheet-to-midi") });
     var us = Math.round(60000000 / bpm);
     cond.push({ tick: 0, data: [0xff, 0x51, 0x03,
                                 (us >>> 16) & 0xff, (us >>> 8) & 0xff, us & 0xff] });
-    if (flats.length) {
-      var seen = null;
-      flats[0].measures.forEach(function (m) {
-        var t = m.time;
-        if (!t) return;
-        var key = t.num + "/" + t.den;
-        if (key === seen) return;
-        seen = key;
-        var dd = Math.round(Math.log(t.den) / Math.LN2);
-        cond.push({ tick: m.startDiv * TICKS_PER_DIV,
-                    data: [0xff, 0x58, 0x04, t.num, dd, 24, 8] });
-      });
-    }
+    var seen = null;
+    grid.bars.forEach(function (b) {
+      var t = signatureFor(b);
+      if (!t) { seen = null; return; }       /* not expressible: restart at the next bar */
+      var key = t.num + "/" + t.den;
+      if (key === seen) return;
+      seen = key;
+      cond.push({ tick: b.startDiv * TICKS_PER_DIV,
+                  data: [0xff, 0x58, 0x04, t.num, Math.round(Math.log(t.den) / Math.LN2), 24, 8] });
+    });
     cond.push({ tick: totalTick, data: [0xff, 0x2f, 0x00] });
 
     var partIdx = [];
@@ -235,6 +550,8 @@
     "24": ["16th", true],
   };
 
+  var TRIPLET_XML = '<time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>';
+
   var ACC_XML = { "#": "sharp", "##": "double-sharp", "-": "flat",
                   "--": "flat-flat", "n": "natural" };
 
@@ -242,7 +559,9 @@
     return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   }
 
-  function buildMusicXml(ir) {
+  function buildMusicXml(raw) {
+    var grid = barGrid(raw);
+    var ir = grid.ir;
     var labels = voiceLabels(ir);
     var L = [];
     L.push('<?xml version="1.0" encoding="UTF-8"?>');
@@ -255,24 +574,32 @@
     L.push('</part-list>');
     ir.parts.forEach(function (p, i) {
       L.push('<part id="P' + (i + 1) + '">');
+      var state = {};           /* attributes in force; every line repeats clef and key */
+      var forward = false;      /* the previous barline opens a repeat */
       p.measures.forEach(function (m, mi) {
-        L.push('<measure number="' + (m.index + 1) + '">');
-        var a = m.attributes;
-        if (a || mi === 0) {
-          L.push('<attributes>');
-          if (mi === 0) L.push('<divisions>' + DIV_QUARTER + '</divisions>');
-          if (a && typeof a.keyFifths === "number") {
-            L.push('<key><fifths>' + a.keyFifths + '</fifths></key>');
-          }
-          if (a && a.time) {
-            L.push('<time><beats>' + a.time.num + '</beats><beat-type>' + a.time.den + '</beat-type></time>');
-          }
-          if (a && a.clef) {
-            L.push('<clef><sign>' + a.clef.sign + '</sign><line>' + a.clef.line + '</line>' +
-                   (a.clef.octaveChange ? '<clef-octave-change>' + a.clef.octaveChange + '</clef-octave-change>' : '') +
-                   '</clef>');
-          }
-          L.push('</attributes>');
+        L.push('<measure number="' + (mi + 1) + '">');
+        var a = m.attributes || {};
+        var A = [];
+        var changed = function (name, value) {
+          if (state[name] === value) return false;
+          state[name] = value;
+          return true;
+        };
+        if (mi === 0) A.push('<divisions>' + DIV_QUARTER + '</divisions>');
+        if (typeof a.keyFifths === "number" && changed("key", a.keyFifths)) {
+          A.push('<key><fifths>' + a.keyFifths + '</fifths></key>');
+        }
+        if (a.time && changed("time", a.time.num + "/" + a.time.den)) {
+          A.push('<time><beats>' + a.time.num + '</beats><beat-type>' + a.time.den + '</beat-type></time>');
+        }
+        if (a.clef && changed("clef", a.clef.sign + a.clef.line + "/" + (a.clef.octaveChange || 0))) {
+          A.push('<clef><sign>' + a.clef.sign + '</sign><line>' + a.clef.line + '</line>' +
+                 (a.clef.octaveChange ? '<clef-octave-change>' + a.clef.octaveChange + '</clef-octave-change>' : '') +
+                 '</clef>');
+        }
+        if (A.length) L.push('<attributes>' + A.join("") + '</attributes>');
+        if (forward || m.repeatStart) {
+          L.push('<barline location="left"><bar-style>heavy-light</bar-style><repeat direction="forward"/></barline>');
         }
         m.events.forEach(function (e) {
           L.push('<note>');
@@ -294,16 +621,17 @@
           if (tm) {
             L.push('<type>' + tm[0] + '</type>');
             for (var di = 0; di < e.duration.dots; di++) L.push('<dot/>');
-            if (tm[1]) {
-              L.push('<time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>');
-            }
           }
+          /* order fixed by the schema: type, dot, accidental, time-modification */
           if (e.kind === "note") {
             var printed = null;
             (e.tokens || []).forEach(function (t) {
               if (printed === null && ACC_XML[t]) printed = ACC_XML[t];
             });
             if (printed) L.push('<accidental>' + printed + '</accidental>');
+          }
+          if (tm && tm[1]) L.push(TRIPLET_XML);
+          if (e.kind === "note") {
             var nota = [];
             if (e.tie === "start" || e.tie === "continue") nota.push('<tied type="start"/>');
             if (e.tie === "stop" || e.tie === "continue") nota.push('<tied type="stop"/>');
@@ -312,20 +640,20 @@
           }
           L.push('</note>');
         });
+        /* fill the voice up to the bar: a rest for a bar without notes, an
+         * invisible advance where the recognized durations fall short */
+        var gap = grid.bars[mi].lenDiv - grid.flats[i].measures[mi].sumDiv;
+        if (!m.events.length) {
+          L.push('<note><rest measure="yes"/><duration>' + gap + '</duration></note>');
+        } else if (gap > 0) {
+          L.push('<forward><duration>' + gap + '</duration></forward>');
+        }
         var bt = m.barline ? m.barline.type : null;
-        if (bt && bt !== "regular" && bt !== "invisible") {
-          var style = bt === "final" || bt === "final-repeat-end" ? "light-heavy"
-                    : bt === "double" ? "light-light" : "light-heavy";
-          var rep = "";
-          if (bt.indexOf("repeat-end") >= 0 || bt === "repeat-both") {
-            rep = '<repeat direction="backward"/>';
-          }
-          L.push('<barline location="right"><bar-style>' + style + '</bar-style>' + rep + '</barline>');
-          if (bt === "repeat-start" || bt === "repeat-both") {
-            /* a forward repeat at a measure end is unusual; omr-decode attaches
-             * repeat-start to the closing barline, MusicXML wants it at the
-             * start of the next measure; kept simple in v1 */
-          }
+        forward = isStartRepeat(bt);
+        var ends = bt === "repeat-end" || bt === "repeat-both" || bt === "final-repeat-end";
+        if (ends || bt === "final" || bt === "double") {
+          L.push('<barline location="right"><bar-style>' + (bt === "double" ? "light-light" : "light-heavy") +
+                 '</bar-style>' + (ends ? '<repeat direction="backward"/>' : '') + '</barline>');
         }
         L.push('</measure>');
       });
@@ -342,22 +670,18 @@
   var GENERIC_RANGE = [33, 88];
 
   /* Returns [{ code, severity: "warn" | "info", part, measure, message, src? }].
-   * part/measure may be null for cross-part findings. Codes:
-   *   measure-sum, voice-sync, measure-count, suspicious-natural,
-   *   double-accidental, ambitus, barline-mismatch
+   * part/measure may be null for cross-part findings. `measure` is the bar
+   * index of the aligned IR, the same in every voice. Codes:
+   *   measure-sum, measure-empty, voice-sync, measure-count,
+   *   suspicious-natural, double-accidental, ambitus, barline-mismatch
    */
-  function ruleCheck(ir) {
+  function ruleCheck(raw) {
     var out = [];
+    var grid = barGrid(raw);
+    var ir = grid.ir;
     var labels = voiceLabels(ir);
-    var flats = ir.parts.map(flattenPart);
-
-    /* Cross-part comparisons run over the sequence of non-empty measures:
-     * a line-initial barline yields an attribute-only empty measure in some
-     * voices but not others, which shifts raw measure indices between parts
-     * without anything being musically wrong. */
-    var seqs = flats.map(function (f) {
-      return f.measures.filter(function (m) { return m.sumDiv > 0; });
-    });
+    var flats = grid.flats;
+    var seqs = flats.map(function (f) { return f.measures; });
 
     /* 1. measure sums vs. time signature. The pickup pattern (short first or
      * last measure, or a short measure at a repeat/final boundary whose halves
@@ -367,11 +691,11 @@
     var msPerPart = seqs.map(function (seq) {
       return seq.map(function (m, k) {
         var exp = expectedMeasureDiv(m.time);
-        if (exp === null || m.sumDiv === exp) return null;
+        if (exp === null || m.sumDiv === exp || !m.sumDiv) return null;
         var prevBar = k > 0 ? seq[k - 1].barline : null;
         var ownBar = m.barline || "";
         var pickupish = m.sumDiv < exp &&
-          (k === 0 || k === seq.length - 1 ||
+          (k === 0 || k === seq.length - 1 || m.repeatStart ||
            (prevBar && prevBar.indexOf("repeat") >= 0) ||
            ownBar.indexOf("repeat") >= 0 || ownBar.indexOf("final") >= 0);
         return { sum: m.sumDiv, exp: exp, index: m.index, pickupish: pickupish };
@@ -414,18 +738,23 @@
       });
     });
 
+    grid.bars.forEach(function (b, bi) {
+      if (seqs.some(function (s) { return s[bi].sumDiv > 0; })) return;
+      out.push({ code: "measure-empty", severity: "warn", part: null, measure: bi,
+                 message: "Measure " + (bi + 1) + ": no notes or rests in any voice, it plays as silence" });
+    });
+
     /* 2. voices in sync */
     if (flats.length > 1) {
-      var counts = seqs.map(function (s) { return s.length; });
-      var maxCount = Math.max.apply(null, counts);
-      counts.forEach(function (c, pi) {
-        if (c !== maxCount) {
-          out.push({ code: "measure-count", severity: "warn", part: pi, measure: null,
-                     message: labels[pi] + " has " + c + " sounding measures, other voices have " + maxCount });
-        }
+      ir.parts.forEach(function (p, pi) {
+        var lost = p.measures.filter(function (m) { return m.missing && !m.events.length; });
+        if (!lost.length) return;
+        out.push({ code: "measure-count", severity: "warn", part: pi, measure: lost[0].index,
+                   message: labels[pi] + ": " + lost.length + (lost.length === 1 ? " measure was" : " measures were") +
+                     " not found on the page and " + (lost.length === 1 ? "is" : "are") + " silent (measure " +
+                     lost.map(function (m) { return m.index + 1; }).join(", ") + ")" });
       });
-      var minCount = Math.min.apply(null, counts);
-      for (var k = 0; k < minCount; k++) {
+      for (var k = 0; k < grid.bars.length; k++) {
         var sums = seqs.map(function (s) { return s[k].sumDiv; });
         var allEqual = sums.every(function (s) { return s === sums[0]; });
         if (!allEqual) {
@@ -495,8 +824,8 @@
    * Score-IR 1.x extension, reported to the model repo) and confidence 1;
    * their tokens are rebuilt so ruleCheck's accidental logic and
    * buildMusicXml's printed accidentals stay consistent with the new pitch.
-   * measureIdx is the array position in part.measures, which equals the
-   * measure's `index` field (findingMarkers already relies on that).
+   * measureIdx is the array position in part.measures. In an aligned IR that
+   * is the bar index, equal to the measure's `index` field.
    */
 
   var EDIT_BASES = ["0", "1", "2", "3", "4", "6", "8", "12", "16", "24", "32"];
@@ -617,6 +946,7 @@
     var pos = 0;
     for (var mi = 0; mi < part.measures.length; mi++) {
       var m = part.measures[mi];
+      if (!m.events.length && !(m.attributes && !m.missing)) pos += 1;   /* silent bar: chains end */
       for (var ei = 0; ei < m.events.length; ei++) {
         var e = m.events[ei];
         if (e.kind === "note") {
@@ -713,6 +1043,10 @@
     expectedMeasureDiv: expectedMeasureDiv,
     keyAlterMap: keyAlterMap,
     voiceLabels: voiceLabels,
+    alignIr: alignIr,
+    barGrid: barGrid,
+    currentStructure: currentStructure,
+    applyStructure: applyStructure,
     flattenPart: flattenPart,
     buildMidi: buildMidi,
     buildMusicXml: buildMusicXml,
