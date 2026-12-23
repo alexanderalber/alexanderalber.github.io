@@ -155,6 +155,7 @@
       BLOW: 0.45,     // seconds between the blows of an attacker that costs more than one soldier
       FOE: 3,         // health of an ordinary enemy in stage 1
       RATE_UP: 1.12,  // fire rate factor from a crate
+      RATE_MAX: 14,   // highest fire rate
       DMG_UP: 1.15,   // damage factor from a crate
       CRATE: 1.6      // crate health factor
     };
@@ -373,7 +374,12 @@
 
     function advReward(s, e) {
       let up = 0;
-      if (e.reward === 'rate') s.rate = Math.min(14, s.rate * ADV.RATE_UP);
+      if (e.reward === 'rate') {
+        /* past the top rate the crate goes into damage, as soldiers beyond CAP do */
+        const r = s.rate * ADV.RATE_UP;
+        s.rate = Math.min(ADV.RATE_MAX, r);
+        if (r > ADV.RATE_MAX) { up = r / ADV.RATE_MAX; s.dmg *= up; }
+      }
       else if (e.reward === 'dmg') s.dmg *= ADV.DMG_UP;
       else { const g = advGrow(s, s.n + e.val); if (g.f > 1) up = g.f; }
       advEvent(s, { k: 'reward', x: e.x, d: e.d, reward: e.reward, v: e.val, up: up });
@@ -572,6 +578,47 @@
       return s;
     }
 
+    /* The game moves in fixed steps of a 60th of a second. A faster screen
+       draws several pictures per step, so the picture shows the state between
+       the last two steps. advMark notes where everything is before a step.
+       advView returns the state a share u (0 to 1) of the way from there to
+       now, as a copy: the game itself never reads the marks or the copy.
+       Something that is new has no mark and appears where it is. A leap of
+       more than ADV_LEAP metres in one step (the boss set back after its blow)
+       is shown at once. The marks sit on the things themselves, so it does not
+       matter that places in the lists change. */
+    const ADV_LEAP = 2;   // the fastest thing, a shot, covers 0.82 m in a step
+    function advMark(s) {
+      s.wt = s.t; s.wdist = s.dist; s.wpx = s.px;
+      for (let q = 0; q < s.ents.length; q++) { const e = s.ents[q]; e.wd = e.d; e.wx = e.x; e.wph = e.ph; }
+      for (let q = 0; q < s.shots.length; q++) s.shots[q].wd = s.shots[q].d;
+    }
+    function advMix(a, b, u) { return a === undefined || Math.abs(b - a) > ADV_LEAP ? b : a + (b - a) * u; }
+    function advView(s, u) {
+      u = advClamp(u, 0, 1);
+      if (s.wt === undefined || u === 1) return s;
+      const v = Object.assign({}, s, { t: advMix(s.wt, s.t, u), dist: advMix(s.wdist, s.dist, u), px: advMix(s.wpx, s.px, u), ents: [], shots: [] });
+      for (let q = 0; q < s.ents.length; q++) {
+        const e = s.ents[q];
+        /* what stands still needs no copy */
+        if (e.wd === undefined || (e.wd === e.d && e.wx === e.x && e.wph === e.ph)) { v.ents.push(e); continue; }
+        const c = Object.assign({}, e);
+        c.src = e; c.d = advMix(e.wd, e.d, u); c.x = advMix(e.wx, e.x, u); c.ph = advMix(e.wph, e.ph, u);
+        v.ents.push(c);
+      }
+      for (let q = 0; q < s.shots.length; q++) { const b = s.shots[q]; v.shots.push({ x: b.x, d: advMix(b.wd, b.d, u), p: b.p }); }
+      return v;
+    }
+
+    /* The best run: {stage, kills}. What the browser has stored may be
+       anything, so advReadBest returns null unless both numbers make sense. */
+    function advReadBest(txt) {
+      let b = null;
+      try { b = JSON.parse(txt); } catch (x) { return null; }
+      return b && Number.isInteger(b.stage) && b.stage >= 1 && Number.isInteger(b.kills) && b.kills >= 0 ? { stage: b.stage, kills: b.kills } : null;
+    }
+    function advBetter(r, old) { return !old || r.stage > old.stage || (r.stage === old.stage && r.kills > old.kills); }
+
     /* A simple player, so the tests have something that actually plays. The
        page itself does not use it: a demo behind the start screen read as
        "the game has already started". It is not a good player. */
@@ -648,7 +695,7 @@
     const STEP = 1 / 60, TAU = 6.2832;
     const fmt = (v) => String(Math.round(v));
     const newSeed = () => (Math.random() * 4294967296) >>> 0;
-    function loadBest() { try { return JSON.parse(localStorage.getItem('adv-best')) || null; } catch (x) { return null; } }
+    function loadBest() { try { return advReadBest(localStorage.getItem('adv-best')); } catch (x) { return null; } }
     /* a fixed pseudo-random number for a pair of integers: the scenery is a function of the track position */
     function h01(a, b) {
       let t = Math.imul(a | 0, 0x9E3779B1) ^ Math.imul((b | 0) + 0x7F4A7C15, 0x85EBCA6B);
@@ -682,7 +729,7 @@
       const cvRef = useRef(null), wrapRef = useRef(null), stageRef = useRef(null), hudRef = useRef(null);
       const hStage = useRef(null), hSquad = useRef(null), hPower = useRef(null), hKills = useRef(null);
       const G = useRef({ s: advStep(advNew(newSeed()), 0, 0), phase: 'ready', tx: 0, last: 0, acc: 0, raf: 0, fx: [], parts: [], banner: null, shake: null, flash: null, hurt: 0, W: 0, H: 0,
-        rs: new WeakMap(), ghosts: [], born: [], pos: [], shown: 0, pt: 0, ppx: 0, lean: 0 }).current;
+        rs: new WeakMap(), ghosts: [], born: [], pos: [], shown: 0, pt: 0, ppx: 0, lean: 0, best: null }).current;
 
       /* The game takes the window below the header: the full width on a phone,
          a 2:3 column on a wide screen, but never narrower than the old 440
@@ -714,7 +761,8 @@
       };
 
       function start() {
-        G.s = advNew(newSeed()); G.fx = []; G.parts = []; G.banner = { txt: 'Stage 1', t: 0 };
+        /* the first run takes the road that is waiting in the picture */
+        G.s = advNew(G.phase === 'ready' ? G.s.seed : newSeed()); G.fx = []; G.parts = []; G.banner = { txt: 'Stage 1', t: 0 };
         G.tx = 0; G.acc = 0; G.phase = 'run'; G.shake = null; G.flash = null; G.hurt = 0;
         G.ghosts = []; G.born = []; G.pos = []; G.shown = 0; G.lean = 0;
         G.die = null; G.fallen = []; G.boss = false;
@@ -770,14 +818,22 @@
         }
       }
 
+      /* Stores the run if it is the best so far and returns the best one.
+         Reads the stored value first: another tab may have done better. */
+      function saveBest() {
+        const r = { stage: G.s.stage, kills: G.s.kills }, old = loadBest() || G.best;
+        G.best = old;
+        if (advBetter(r, old)) {
+          G.best = r;
+          try { localStorage.setItem('adv-best', JSON.stringify(r)); } catch (x) {}
+        }
+        return G.best;
+      }
+
       function finish() {
         const s = G.s, r = { stage: s.stage, kills: s.kills };
         G.phase = 'over'; G.lock = performance.now() + DIE_LOCK * 1000;
-        const old = loadBest();
-        if (!old || r.stage > old.stage || (r.stage === old.stage && r.kills > old.kills)) {
-          try { localStorage.setItem('adv-best', JSON.stringify(r)); } catch (x) {}
-          setBest(r);
-        }
+        setBest(saveBest());
         setResult(r); setPhase('over');
       }
 
@@ -1426,7 +1482,7 @@
       }
       /* what the picture remembers about a thing on the road. The game state
          itself stays free of it. */
-      function mem(e) { let m = G.rs.get(e); if (!m) { m = { heat: 0, step: null, spark: 0, lag: 1 }; G.rs.set(e, m); } return m; }
+      function mem(e) { e = e.src || e; let m = G.rs.get(e); if (!m) { m = { heat: 0, step: null, spark: 0, lag: 1 }; G.rs.set(e, m); } return m; }
       /* rises fast under fire and cools slowly, so steady fire gives a steady glow */
       function warm(m, e, s, dt) {
         const on = e.hit !== undefined && s.t - e.hit < 0.09 ? 1 : 0;
@@ -1678,7 +1734,7 @@
         ctx.fillRect(a.x - pw * 1.4, a.y - pw, pw * 1.8, pw); ctx.fillRect(b.x - pw * 0.4, a.y - pw, pw * 1.8, pw);
         const txt = e.op === 'mul' ? '×' + e.v : e.v > 0 ? '+' + e.v : e.v < 0 ? '−' + (-e.v) : '0';
         /* the number jumps when a shot has raised it */
-        const pop = e.up !== undefined ? Math.max(0, 1 - (s.t - e.up) / 0.22) : 0;
+        const pop = e.up !== undefined ? advClamp(1 - (s.t - e.up) / 0.22, 0, 1) : 0;
         label(ctx, txt, (a.x + b.x) / 2, a.y - h * 0.52, Math.min(h * 0.6, w * 0.34) * (1 + 0.4 * pop));
       }
 
@@ -1812,7 +1868,12 @@
 
       function draw() {
         const cv = cvRef.current; if (!cv || !G.W) return;
-        const ctx = cv.getContext('2d'), s = G.s, W = G.W, H = G.H, R = ADV.ROAD;
+        /* during a run the picture lies between the last two steps of the game; the
+           defeat moves with every picture anyway */
+        const s = G.phase === 'run' ? advView(G.s, G.acc / STEP) : G.s;
+        /* age of an effect. It is stamped with the time of the step, which the picture may not have reached yet. */
+        const since = (t) => Math.max(0, s.t - t);
+        const ctx = cv.getContext('2d'), W = G.W, H = G.H, R = ADV.ROAD;
         const T = THEMES[(s.stage - 1) % THEMES.length], now = performance.now();
         let shx = 0, shy = 0;
         if (G.shake && now - G.shake.t < 320 && (G.phase === 'run' || G.phase === 'dying')) {
@@ -1858,8 +1919,8 @@
         if (live) { for (let i = G.shown; i < shown; i++) G.born[i] = s.t; G.shown = shown; }
         let keep = 0;
         for (const gh of G.ghosts) {
-          const u = (s.t - gh.t) / (gh.boss ? 0.95 : gh.flat ? 0.7 : 0.24);
-          if (u >= 1 || u < 0) continue;
+          const u = since(gh.t) / (gh.boss ? 0.95 : gh.flat ? 0.7 : 0.24);
+          if (u >= 1) continue;
           G.ghosts[keep++] = gh;
           items.push({ z: gh.d - s.dist, gh, u });
         }
@@ -1923,7 +1984,7 @@
                 else { const a = advClamp((9 - z) / 5, 0, 1); pose = a * a * (3 - 2 * a); }
               } else if (e.melee) {
                 /* an attacker raises its arms while it winds up and strikes down with the blow */
-                if (e.blow !== undefined && s.t - e.blow < 0.18) pose = -1 + (s.t - e.blow) / 0.18;
+                if (e.blow !== undefined && since(e.blow) < 0.18) pose = -1 + since(e.blow) / 0.18;
                 else if (e.strike !== undefined) pose = 1 - advClamp((e.strike - s.t) / ADV.WIND, 0, 1);
                 else pose = 0.3;
                 /* a red ring at its feet, so it stands out among the soldiers */
@@ -1984,8 +2045,8 @@
         /* sparks, splinters and what is left of an enemy */
         keep = 0;
         for (const q of G.parts) {
-          const age = s.t - q.t;
-          if (age > q.life || age < 0) continue;
+          const age = since(q.t);
+          if (age > q.life) continue;
           G.parts[keep++] = q;
           const hgt = Math.max(0, q.h + q.vh * age - 6 * age * age);
           const p = proj(q.x + q.vx * age, q.d + q.vd * age - s.dist, hgt);
@@ -2005,8 +2066,8 @@
         /* floating texts and rings */
         keep = 0;
         for (const f of G.fx) {
-          const age = s.t - f.t;
-          if (age > 0.9 || age < 0) continue;
+          const age = since(f.t);
+          if (age > 0.9) continue;
           G.fx[keep++] = f;
           const p = proj(f.x, f.d - s.dist), u = age / 0.9;
           ctx.globalAlpha = 1 - u;
@@ -2067,7 +2128,7 @@
         }
 
         if (G.banner && G.phase === 'run') {
-          const age = s.t - G.banner.t;
+          const age = since(G.banner.t);
           if (age < 1.8) { ctx.globalAlpha = advClamp((1.8 - age) / 0.5, 0, 1); label(ctx, G.banner.txt, G.cx, H * 0.3, W * 0.1 * (1 + 0.25 * Math.max(0, 1 - age / 0.25))); ctx.globalAlpha = 1; }
         }
       }
@@ -2101,12 +2162,13 @@
             if (e.v > 0 || e.up) G.fx.push({ x: e.x, d: e.d, t: s.t, col: '#9cc4ff', px: 2.2 });
           }
           else if (e.k === 'reward') {
-            G.fx.push({ x: e.x, d: e.d, t: s.t, txt: e.reward === 'rate' ? 'Faster gun' : e.reward === 'dmg' ? 'More damage' : e.up ? '+' + Math.round((e.up - 1) * 100) + '% damage' : '+' + e.v, col: COL.gold, px: 0.55 });
+            G.fx.push({ x: e.x, d: e.d, t: s.t, txt: e.up ? '+' + Math.round((e.up - 1) * 100) + '% damage' : e.reward === 'rate' ? 'Faster gun' : e.reward === 'dmg' ? 'More damage' : '+' + e.v, col: COL.gold, px: 0.55 });
             burst(e.x, e.d, 0.6, 10, COL.wood, 5, 0.12);
           }
           else if (e.k === 'stage') {
             G.banner = { txt: 'Stage ' + e.v, t: s.t }; G.flash = now;
             G.boss = false;
+            saveBest();
             if (FOLLOW) MUSIC.want('aa7', 'victory', { once: true, then: stageMusic(e.v) });
             G.ghosts.push({ x: e.x, d: e.d, t: s.t, boss: true });
             burst(e.x, e.d, 2.5, 40, '#ff8f93', 9, 0.16); burst(e.x, e.d, 2.5, 20, COL.gold, 7, 0.12);
@@ -2133,6 +2195,7 @@
             G.acc += dt;
             while (G.acc >= STEP) {
               G.acc -= STEP;
+              advMark(G.s);
               advStep(G.s, STEP, G.tx);
               if (G.s.over) break;
             }
@@ -2151,26 +2214,37 @@
         if (FOLLOW) MUSIC.want('aa7', 'intro', { gain: 0.6 });
         else MUSIC.want('aa7', 'intro', { once: true, then: ['a', 'victory'] });
         const key = (ev) => {
-          const k = ev.key;
-          if ((k === 'm' || k === 'M') && !ev.ctrlKey && !ev.metaKey && !ev.altKey) { setMusic(MUSIC.toggle()); return; }
+          const k = ev.key, busy = G.phase === 'run' || G.phase === 'dying';
+          /* with Ctrl, Alt or Cmd the keys belong to the browser */
+          if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+          if (k === 'm' || k === 'M') { if (!ev.repeat) setMusic(MUSIC.toggle()); return; }
+          const onControl = !!(ev.target && ev.target.closest && ev.target.closest('button, a, input, summary'));
+          /* the page must not scroll away from a running game */
+          if (busy && (k === 'ArrowUp' || k === 'ArrowDown' || (k === ' ' && !onControl))) { ev.preventDefault(); return; }
           const side = k === 'ArrowLeft' || k === 'a' || k === 'A' ? 'l' : k === 'ArrowRight' || k === 'd' || k === 'D' ? 'r' : null;
           if (side) {
             /* one press, one lane */
             if (!ev.repeat && G.phase === 'run') G.tx = advLaneX(advClamp(advLaneOf(G.tx) + (side === 'l' ? -1 : 1), 0, 2));
             if (G.phase === 'run' && k.startsWith('Arrow')) ev.preventDefault();
-          } else if ((k === 'Enter' || k === ' ') && G.phase !== 'run' && !(ev.target && ev.target.closest && ev.target.closest('button, a, input, summary'))) {
+          } else if ((k === 'Enter' || k === ' ') && G.phase !== 'run' && !onControl) {
             /* not during the defeat, and not in the first moment of the result:
                a key still held from playing must not start the next run */
             ev.preventDefault();
             if (!ev.repeat && (G.phase === 'ready' || (G.phase === 'over' && performance.now() >= (G.lock || 0)))) start();
           }
         };
+        /* there is no last stage and no way to give up, so many runs end by closing the page */
+        const leave = () => { if ((G.phase === 'run' || G.phase === 'dying') && (G.s.kills > 0 || G.s.stage > 1)) saveBest(); };
+        const hidden = () => { if (document.hidden) leave(); };
         window.addEventListener('keydown', key);
+        window.addEventListener('pagehide', leave);
+        document.addEventListener('visibilitychange', hidden);
         window.addEventListener('resize', layout);
         let ro = null;
         if (window.ResizeObserver && stageRef.current) { ro = new ResizeObserver(layout); ro.observe(stageRef.current); }
         return () => {
           cancelAnimationFrame(G.raf);
+          window.removeEventListener('pagehide', leave); document.removeEventListener('visibilitychange', hidden);
           window.removeEventListener('keydown', key); window.removeEventListener('resize', layout);
           if (ro) ro.disconnect();
         };
@@ -2223,8 +2297,8 @@
               <p>A crate shows how much damage it still takes. The label above it names what is inside: a faster gun, more damage per shot, or extra soldiers. Walking into a crate costs two soldiers.</p>
               <p>Enemies keep to their lane until they reach the squad. Then they attack it, whichever lane they came down. Each attacker strikes one soldier down and is gone. One from the squad's own lane stops in front of it and can still be shot before it strikes. One from another lane runs to the side of the squad, where the fire does not reach. A red line near the squad marks where the attacks start, and a lane glows red when an enemy comes close to it. Orange enemies run. A large enemy with a bar over its head takes many shots and strikes four times when it gets through.</p>
               <p>A spike field takes a quarter of the squad that walks over it, and at least one soldier. Shots fly over it. So a gate with spikes in its lane pays off for a small squad and costs a large one, unless you step out in time.</p>
-              <p>A steel roller comes down its lane fast, and the lane blinks red ahead of it. It stops every shot and cannot be destroyed. If the squad stands in its lane when it arrives, half the squad is gone. The roller also flattens every enemy in its lane.</p>
-              <p>Each stage ends with one large enemy. It cannot be walked around. Each time the enemy reaches your squad, you lose about a third of your soldiers and the enemy gets pushed back.</p>
+              <p>A steel roller comes down its lane fast, and the lane blinks red ahead of it. It stops every shot and cannot be destroyed. If the squad stands in its lane when it arrives, half the squad is gone, and at least two soldiers. The roller also flattens every enemy in its lane.</p>
+              <p>Each stage ends with one large enemy. It cannot be walked around. Each time the enemy reaches your squad, you lose about a third of your soldiers, and at least four. Then the enemy gets pushed back.</p>
               <p>Enemies get two and a half times as tough with every stage, and the crowds grow. The run ends when the last soldier is gone. There is no final stage.</p>
               <p>The soldiers fire one after another. A large squad still fires only eight visible lines. Each shot then carries more damage, and what is left over after a kill flies on to the next enemy.</p>
             </div>
