@@ -194,11 +194,17 @@
        matters: a step in damping reflects, a smooth ramp absorbs. Its width
        has to scale with the wavelength (spongeFor): a fixed 56-texel band
        reflected ~15% of a default wave on a 2048 grid, which built visible
-       standing stripes within a minute. With a plane source the LEFT edge is
-       exempt, because the source columns sit inside that band and the wave
-       was otherwise eaten on its way out. The GL sim shader takes all these
-       numbers as uniforms straight from here, so the CPU reference below and
-       the GPU run the same scheme. */
+       standing stripes within a minute. All four edges have it.
+
+       The plane source is ADDED to one column just inside the left band; it
+       does not hold that column at a value. A held column is a mirror: what
+       came back from a wall bounced off it into the new wave, and the light
+       behind the double slit fell to less than half after some 30 periods.
+       An added source lets returning waves pass into the band behind it. It
+       radiates to both sides, and the band eats the left half.
+
+       The GL sim shader takes all these numbers as uniforms straight from
+       here, so the CPU reference below and the GPU run the same scheme. */
 
     var COURANT = 0.5;
     var SPONGE = 56;             // minimum width, texels
@@ -208,12 +214,71 @@
     function spongeFor(lambdaCells) {
       return Math.max(SPONGE, Math.round(SPONGE_PER_LAMBDA * Math.max(4, lambdaCells)));
     }
-    var SRC_COLS = 3;        // driven columns of the plane source, texels
+
+    /* Width of the band on a given grid. The cap keeps long waves from
+       swallowing more than a quarter of the short side at each edge. */
+    function spongeWidth(lambda, w, h) {
+      return Math.min(spongeFor(lambda * h), Math.floor(Math.min(w, h) * 0.25));
+    }
+    /* The column the plane source is added to, two texels clear of the band. */
+    function planeColumn(sponge) { return sponge + 2; }
+
     var SRC_RADIUS = 2.5;    // point source radius, texels (scaled up on big grids)
 
     /* Radians per time step for a wavelength given in grid cells. */
     function omegaFor(lambdaCells) {
       return 2 * Math.PI * COURANT / Math.max(4, lambdaCells);
+    }
+
+    /* The wave number, in radians per cell, that the scheme really gives a wave
+       of this frequency inside glass of index n, along a grid axis. NaN when
+       the grid is too coarse to carry the wave at all: glass is a mirror then. */
+    function waveNumber(omega, n) {
+      var s = Math.sin(omega / 2) * n / COURANT;
+      return s < 1 ? 2 * Math.asin(s) : NaN;
+    }
+
+    /* Below this many cells per wave the grid visibly bends the physics. */
+    var MIN_CELLS = 6;
+
+    /* What the grid does to a wave of `cells` cells inside glass of index n
+       (n = 1: open water). null while there is nothing to warn about, else
+       { cells: length asked for, real: length it gets, n: the index the glass
+       then acts like, both NaN if no wave gets in }. */
+    function gridError(cells, n) {
+      if (!(cells > 0) || !(n >= 1) || cells / n >= MIN_CELLS) return null;
+      var om = omegaFor(cells), k = waveNumber(om, n);
+      return { cells: cells / n, real: 2 * Math.PI / k, n: k / waveNumber(om, 1) };
+    }
+
+    /* ---------- the source ----------
+       One call per time step. `plane` is what the plane source adds to its
+       column, `point` the value the point source holds its disc at.
+
+       An added source leaves behind the running SUM of what it added, so a
+       plain sine that starts or stops in the wrong place leaves a constant
+       step in the water. Adding the change of the wanted wave g from step to
+       step sums to g itself, whatever happens to wavelength or level on the
+       way. planeGain then makes the crests come out at exactly 1.
+
+       Both levels fade in over two periods, so that a new wave does not start
+       with a bang, and the plane wave fades out the same way. */
+    function createDrive() { return { phase: 0, plane: 0, point: 0, g: 0 }; }
+
+    function planeGain(omega) {
+      return COURANT * COURANT * Math.sin(waveNumber(omega, 1)) / Math.sin(omega / 2);
+    }
+
+    function tickDrive(d, omega, source) {
+      d.phase += omega;
+      if (d.phase > Math.PI * 2) d.phase -= Math.PI * 2;
+      var fade = omega / (4 * Math.PI);
+      d.plane = clamp(d.plane + (source === 'plane' ? fade : -fade), 0, 1);
+      d.point = source === 'point' ? Math.min(1, d.point + fade) : 0;
+      var wave = Math.sin(d.phase), g = wave * d.plane;
+      var out = { plane: planeGain(omega) * (g - d.g), point: wave * d.point };
+      d.g = g;
+      return out;
     }
 
     function spongeDamp(d, S) {
@@ -369,6 +434,13 @@
       return s;
     }
 
+    /* A lens as thick as it is high is a full circle; past that the arcs swap
+       roles and a larger thickness would draw a thinner lens. */
+    function fitShape(s) {
+      if (s.type === 'lens' && s.p2 > s.p1) s.p2 = s.p1;
+      return s;
+    }
+
     function sdCircle(px, py, r) {
       return Math.sqrt(px * px + py * py) - r;
     }
@@ -507,7 +579,7 @@
         s.mat = f[6] === 'g' ? 'glass' : 'wall';
         var n = parseFloat(f[7]);
         s.n = isFinite(n) ? clampTo('n', n) : 1.5;
-        out.push(s);
+        out.push(fitShape(s));
       }
       return out;
     }
@@ -584,8 +656,9 @@
        field: { w, h, u, up } with Float32Arrays of length w*h.
        medium: { wall, glass } same length, or null for free space; glass
        stores slowness 1 - 1/n per cell, exactly like the texture channel.
-       opt: { sponge, noLeft (exempt the left edge from the sponge),
-              srcType ('plane'|'point'|'off'), drive, srcX, srcY } */
+       opt: { sponge, plane (added to column srcCol), srcCol,
+              point (value held in the disc, undefined = no point source),
+              srcX, srcY, srcR } */
 
     function createField(w, h) {
       return { w: w, h: h, u: new Float32Array(w * h), up: new Float32Array(w * h) };
@@ -596,6 +669,7 @@
       var w = f.w, h = f.h, u = f.u, up = f.up;
       var S = isFinite(opt.sponge) ? opt.sponge : 0;
       var C2 = COURANT * COURANT;
+      var R = opt.srcR || SRC_RADIUS;
       var out = new Float32Array(w * h);
       var newPrev = new Float32Array(w * h);
       for (var y = 0; y < h; y++) {
@@ -608,17 +682,16 @@
           var un = 2 * u[i] - up[i] + C2 * crel * crel * lap;
           var damp = 1;
           if (S > 0) {
-            var dl = opt.noLeft ? Infinity : x;
-            var d = Math.min(Math.min(dl, w - 1 - x), Math.min(y, h - 1 - y));
+            var d = Math.min(Math.min(x, w - 1 - x), Math.min(y, h - 1 - y));
             damp = spongeDamp(d, S);
           }
           un *= damp;
           var uc = u[i] * damp;
-          if (opt.srcType === 'plane' && x < SRC_COLS) {
-            un = opt.drive || 0;
-          } else if (opt.srcType === 'point') {
+          // crel: glass on the source column would otherwise get n times the wave
+          if (opt.plane && x === opt.srcCol) un += opt.plane * crel;
+          if (opt.point !== undefined) {
             var dx = x - opt.srcX, dy = y - opt.srcY;
-            if (dx * dx + dy * dy <= SRC_RADIUS * SRC_RADIUS) un = opt.drive || 0;
+            if (dx * dx + dy * dy <= R * R) un = opt.point;
           }
           if (medium && medium.wall && medium.wall[i] > 0.5) { un = 0; uc = 0; }
           out[i] = un;
@@ -628,6 +701,32 @@
       f.u = out;
       f.up = newPrev;
       return f;
+    }
+
+    /* Carry a running field over to another grid, the CPU twin of the RESAMPLE
+       shader. The time step shrinks with the cells, so the older of the two
+       levels has to move closer to the newer one by the same factor. Copied
+       as it is, it gives the waves a wrong speed, and part of them turns
+       around and runs backwards. */
+    function resampleField(f, w, h) {
+      var g = createField(w, h), dt = f.h / h;
+      function at(a, x, y) {
+        return a[clamp(y, 0, f.h - 1) * f.w + clamp(x, 0, f.w - 1)];
+      }
+      function bilin(a, x, y) {
+        var x0 = Math.floor(x), y0 = Math.floor(y), fx = x - x0, fy = y - y0;
+        return (at(a, x0, y0) * (1 - fx) + at(a, x0 + 1, y0) * fx) * (1 - fy)
+          + (at(a, x0, y0 + 1) * (1 - fx) + at(a, x0 + 1, y0 + 1) * fx) * fy;
+      }
+      for (var y = 0; y < h; y++) {
+        for (var x = 0; x < w; x++) {
+          var sx = (x + 0.5) / w * f.w - 0.5, sy = (y + 0.5) / h * f.h - 0.5;
+          var u = bilin(f.u, sx, sy);
+          g.u[y * w + x] = u;
+          g.up[y * w + x] = u + (bilin(f.up, sx, sy) - u) * dt;
+        }
+      }
+      return g;
     }
 
     function energy(f) {
@@ -640,7 +739,11 @@
       COURANT: COURANT, SPONGE: SPONGE, SPONGE_K: SPONGE_K,
       SPONGE_PER_LAMBDA: SPONGE_PER_LAMBDA, spongeFor: spongeFor,
       ACC_PERIODS: ACC_PERIODS,
-      SRC_COLS: SRC_COLS, SRC_RADIUS: SRC_RADIUS,
+      SRC_RADIUS: SRC_RADIUS,
+      spongeWidth: spongeWidth, planeColumn: planeColumn,
+      waveNumber: waveNumber, gridError: gridError, MIN_CELLS: MIN_CELLS,
+      createDrive: createDrive, tickDrive: tickDrive, planeGain: planeGain,
+      fitShape: fitShape, resampleField: resampleField,
       omegaFor: omegaFor, spongeDamp: spongeDamp, slowness: slowness,
       RANGES: RANGES, RES_STEPS: RES_STEPS, DEFAULTS: DEFAULTS, STATE_KEYS: STATE_KEYS,
       clamp: clamp, clampTo: clampTo,
@@ -688,8 +791,8 @@
       'uniform sampler2D uMedium;',
       'uniform ivec2 uSize;',
       'uniform float uC2, uSponge, uSpongeK, uAccK;',
-      'uniform float uDrive, uSrcR;',
-      'uniform int uSrcType;',
+      'uniform float uPlane, uDrive, uSrcR;',
+      'uniform int uSrcType, uSrcCol;',
       'uniform vec2 uSrcPos;',
       'out vec4 frag;',
       'float at(ivec2 q){',
@@ -704,16 +807,14 @@
       '  float crel = 1.0 - m.g;',   // glass channel stores slowness 1 - 1/n
       '  float un = 2.0*c.r - c.g + uC2*crel*crel*lap;',
       '  vec2 pf = vec2(p);',
-      // with a plane source the left edge is exempt from the sponge: the
-      // driven columns live there and the wave must leave at full amplitude
-      '  float dl = (uSrcType == 1) ? 1e9 : pf.x;',
-      '  float d = min(min(dl, float(uSize.x-1)-pf.x), min(pf.y, float(uSize.y-1)-pf.y));',
+      '  float d = min(min(pf.x, float(uSize.x-1)-pf.x), min(pf.y, float(uSize.y-1)-pf.y));',
       '  float s = clamp(d / uSponge, 0.0, 1.0);',
       '  float damp = 1.0 - uSpongeK * (1.0-s)*(1.0-s);',
       '  un *= damp;',
       '  float uc = c.r * damp;',
-      '  if (uSrcType == 1 && pf.x < 3.0) { un = uDrive; }',
-      '  else if (uSrcType == 2 && distance(pf, uSrcPos) <= uSrcR) { un = uDrive; }',
+      // the plane source is added, so waves coming back pass straight through
+      '  if (p.x == uSrcCol) { un += uPlane * crel; }',
+      '  if (uSrcType == 2 && distance(pf, uSrcPos) <= uSrcR) { un = uDrive; }',
       '  float acc = c.b + uAccK * (c.r * c.r - c.b);',
       '  if (m.r > 0.5) { un = 0.0; uc = 0.0; acc = 0.0; }',
       '  frag = vec4(un, uc, acc, 1.0);',
@@ -874,10 +975,32 @@
       '}'
     ].join('\n');
 
-    /* Stretch-copy pass, used when the grid is reallocated on resize so the
+    /* Two stretch-copy passes, used when the grid is reallocated so the
        running field and the paint survive instead of restarting. Browser
        chrome (download bars, moving between monitors) fires ResizeObserver
-       more often than one would think. */
+       more often than one would think. RESAMPLE carries the field: bilinear by
+       hand, because the state texture is NEAREST, and with the older time
+       level moved to the new time step (see RTCore.resampleField). */
+    var RESAMPLE = [
+      '#version 300 es',
+      'precision highp float;',
+      'in vec2 vUv;',
+      'uniform sampler2D uSrc;',
+      'uniform float uDtRatio;',
+      'out vec4 frag;',
+      'void main(){',
+      '  ivec2 hi = textureSize(uSrc, 0) - 1;',
+      '  vec2 g = vUv * vec2(hi + 1) - 0.5;',
+      '  vec2 f = fract(g);',
+      '  ivec2 i = ivec2(floor(g));',
+      '  vec4 a = texelFetch(uSrc, clamp(i, ivec2(0), hi), 0);',
+      '  vec4 b = texelFetch(uSrc, clamp(i + ivec2(1,0), ivec2(0), hi), 0);',
+      '  vec4 c = texelFetch(uSrc, clamp(i + ivec2(0,1), ivec2(0), hi), 0);',
+      '  vec4 d = texelFetch(uSrc, clamp(i + ivec2(1,1), ivec2(0), hi), 0);',
+      '  vec4 s = mix(mix(a, b, f.x), mix(c, d, f.x), f.y);',
+      '  frag = vec4(s.r, s.r + (s.g - s.r) * uDtRatio, s.b, 1.0);',
+      '}'
+    ].join('\n');
     var COPY = [
       '#version 300 es',
       'precision highp float;',
@@ -926,13 +1049,14 @@
       container.innerHTML = '';
       container.appendChild(canvas);
 
-      var simP, brushP, compP, showP, copyP, simU, brushU, compU, showU, copyU;
+      var simP, brushP, compP, showP, copyP, resP, simU, brushU, compU, showU, copyU, resU;
       try {
         simP = makeProg(gl, VERT, SIM); simU = uni(gl, simP);
         brushP = makeProg(gl, VERT, BRUSH); brushU = uni(gl, brushP);
         compP = makeProg(gl, VERT, COMPOSE); compU = uni(gl, compP);
         showP = makeProg(gl, VERT, SHOW); showU = uni(gl, showP);
         copyP = makeProg(gl, VERT, COPY); copyU = uni(gl, copyP);
+        resP = makeProg(gl, VERT, RESAMPLE); resU = uni(gl, resP);
       } catch (e) {
         container.innerHTML = '';
         return null;
@@ -996,8 +1120,7 @@
       var shapeB = new Float32Array(24 * 4);
       var mediumDirty = true;
 
-      var phase = 0;            // source phase, wrapped, advanced per substep
-      var stepsSinceClear = 0;  // for the ramp-in of the source
+      var drive = core.createDrive();   // phase and level of the source
       var totalSteps = 0;
 
       function makeTarget(w, h, ifmt, filter) {
@@ -1046,6 +1169,15 @@
         drawInto(fbo);
       }
 
+      function resampleInto(fbo, tex, dtRatio) {
+        gl.useProgram(resP);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.uniform1i(resU.uSrc, 0);
+        gl.uniform1f(resU.uDtRatio, dtRatio);
+        drawInto(fbo);
+      }
+
       /* Reallocate for a new grid. If a field already exists it is
          stretch-copied into the new textures instead of being wiped, so a
          viewport change (download bar, window move) does not restart the
@@ -1055,6 +1187,7 @@
         var oldState = stateTex[cur], oldPaint = paintTex[pcur];
         var oldTexs = [stateTex[0], stateTex[1], paintTex[0], paintTex[1], medTex];
         var oldFbos = [stateFbo[0], stateFbo[1], paintFbo[0], paintFbo[1], medFbo];
+        var oldGH = GH;
         GW = w; GH = h;
         allocOk = true;
         for (var i = 0; i < 2; i++) {
@@ -1072,11 +1205,11 @@
         if (allocOk) {
           clearFbo(stateFbo[1]); clearFbo(paintFbo[1]); clearFbo(medFbo);
           if (oldState) {
-            copyInto(stateFbo[0], oldState);
+            resampleInto(stateFbo[0], oldState, oldGH / GH);
             copyInto(paintFbo[0], oldPaint);
           } else {
             clearFbo(stateFbo[0]); clearFbo(paintFbo[0]);
-            stepsSinceClear = 0;
+            drive = core.createDrive();
           }
         }
         for (var k = 0; k < oldTexs.length; k++) {
@@ -1118,14 +1251,7 @@
       }
 
       function simStep() {
-        phase += omega();
-        if (phase > Math.PI * 2) phase -= Math.PI * 2;
-        stepsSinceClear++;
-        // ramp the source in over two periods so the front is not a broadband bang
-        var rampSteps = 2 * Math.PI * 2 / omega();
-        var ramp = Math.min(1, stepsSinceClear / rampSteps);
-        var drive = Math.sin(phase) * ramp;
-        var srcType = params.source === 'plane' ? 1 : params.source === 'point' ? 2 : 0;
+        var out = core.tickDrive(drive, omega(), params.source);
 
         var src = cur, dst = 1 - cur;
         gl.useProgram(simP);
@@ -1137,16 +1263,15 @@
         gl.uniform1i(simU.uMedium, 1);
         gl.uniform2i(simU.uSize, GW, GH);
         gl.uniform1f(simU.uC2, core.COURANT * core.COURANT);
-        // sponge width follows the wavelength, capped so it cannot swallow
-        // more than a quarter of the short grid side
-        var spongeTex = Math.min(core.spongeFor(params.lambda * GH),
-                                 Math.floor(Math.min(GW, GH) * 0.25));
+        var spongeTex = core.spongeWidth(params.lambda, GW, GH);
         gl.uniform1f(simU.uSponge, spongeTex);
         gl.uniform1f(simU.uSpongeK, core.SPONGE_K);
         // blend factor for the u^2 average: time constant ACC_PERIODS periods
         gl.uniform1f(simU.uAccK, Math.min(1, omega() / (2 * Math.PI * core.ACC_PERIODS)));
-        gl.uniform1f(simU.uDrive, drive);
-        gl.uniform1i(simU.uSrcType, srcType);
+        gl.uniform1f(simU.uPlane, out.plane);
+        gl.uniform1i(simU.uSrcCol, core.planeColumn(spongeTex));
+        gl.uniform1f(simU.uDrive, out.point);
+        gl.uniform1i(simU.uSrcType, params.source === 'point' ? 2 : 0);
         gl.uniform2f(simU.uSrcPos, params.srcX * GW, params.srcY * GH);
         gl.uniform1f(simU.uSrcR, srcRadius());
         drawInto(stateFbo[dst]);
@@ -1209,7 +1334,7 @@
 
       var ro = null;
       if (window.ResizeObserver) {
-        ro = new ResizeObserver(function () { if (!disposed) resize(false); });
+        ro = new ResizeObserver(function () { if (!disposed && !ctxLost) resize(false); });
         ro.observe(container);
       } else {
         window.addEventListener('resize', function () { resize(false); });
@@ -1269,7 +1394,11 @@
       canvas.addEventListener('pointerup', onUp);
       canvas.addEventListener('pointercancel', onUp);
 
-      function onLost(ev) { ev.preventDefault(); ctxLost = true; if (opts.onLost) opts.onLost(); }
+      function onLost(ev) {
+        ev.preventDefault(); ctxLost = true;
+        if (recorder && recorder.state !== 'inactive') { try { recorder.stop(); } catch (e) {} }
+        if (opts.onLost) opts.onLost();
+      }
       canvas.addEventListener('webglcontextlost', onLost);
 
       // ---- main loop
@@ -1292,7 +1421,7 @@
         fpsAccum += dt; fpsFrames++;
         if (fpsAccum > 0.5) {
           if (opts.onTick) opts.onTick({
-            fps: fpsFrames / fpsAccum, grid: GW + '×' + GH, steps: totalSteps
+            fps: fpsFrames / fpsAccum, grid: GW + '×' + GH, rows: GH, steps: totalSteps
           });
           fpsAccum = 0; fpsFrames = 0;
         }
@@ -1331,7 +1460,7 @@
         },
         clearWaves: function () {
           for (var i = 0; i < 2; i++) clearFbo(stateFbo[i]);
-          phase = 0; stepsSinceClear = 0;
+          drive = core.createDrive();
           if (!running) display();
         },
         clearPaint: function () {
@@ -1364,7 +1493,7 @@
             recChunks = []; recorder = null;
             if (onDone) onDone(blob);
           };
-          recorder.start();
+          try { recorder.start(); } catch (e) { recorder = null; return false; }
           return true;
         },
         stopRecord: function () {
@@ -1390,14 +1519,15 @@
           gl.deleteVertexArray(vao);
           gl.deleteProgram(simP); gl.deleteProgram(brushP);
           gl.deleteProgram(compP); gl.deleteProgram(showP);
-          gl.deleteProgram(copyP);
+          gl.deleteProgram(copyP); gl.deleteProgram(resP);
           if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
         }
       };
       return api;
     }
 
-    return { create: create };
+    // SIM is exposed for the Node test that runs the shader text against stepCPU
+    return { create: create, SIM: SIM };
   })();
   </script>
 
@@ -1459,6 +1589,31 @@
       { id: 'wall',  name: 'Wall' },
       { id: 'glass', name: 'Glass' }
     ];
+    // Blocked browser storage throws on every access, even on reading. The tank
+    // works without it, it only forgets which panel was open.
+    const store = {
+      get: (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } },
+      set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} }
+    };
+
+    // What to say when the grid is too coarse for the wave, or null. n = 1 asks
+    // about open water. rows is the grid height, the wavelength's yardstick.
+    function gridNote(lambda, rows, n) {
+      const e = C.gridError(lambda * rows, n);
+      if (!e) return null;
+      const fix = ' A finer grid is under "Speed & grid".';
+      if (n === 1) return 'The grid is too coarse for this wavelength. The wave should be '
+        + e.cells.toFixed(1) + ' cells long and comes out at ' + e.real.toFixed(1) + '.' + fix;
+      const head = 'The grid is too coarse for this wavelength in glass with n = ' + n.toFixed(2) + '. ';
+      return head + (isFinite(e.n)
+        ? 'The wave is only ' + e.cells.toFixed(1) + ' cells long there, and the glass acts like n = ' + e.n.toFixed(2) + '.'
+        : 'No wave gets in, and the glass acts like a mirror.') + fix;
+    }
+
+    function Warn({ text }) {
+      return text ? html`<p style=${{ fontSize: 11, color: 'var(--tool-warn-text)', margin: '0 0 6px', lineHeight: 1.6 }}>${text}</p>` : null;
+    }
+
     const TYPE_NAMES = { circle: 'Circle', box: 'Box', lens: 'Lens', prism: 'Prism' };
 
     function App() {
@@ -1471,12 +1626,13 @@
       const [mode, setMode] = useState('move');
       const [selId, setSelId] = useState(null);
       const [running, setRunning] = useState(true);
-      const [open, setOpen] = useState(() => localStorage.getItem('rt.panel') !== '0');
-      const [sec, setSec] = useState(() => localStorage.getItem('rt.sec') || 'wave');
-      const [webgl, setWebgl] = useState(true);
+      const [open, setOpen] = useState(() => store.get('rt.panel') !== '0');
+      const [sec, setSec] = useState(() => store.get('rt.sec') || 'wave');
+      const [webgl, setWebgl] = useState(true);   // true, false (not available) or 'lost'
       const [hud, setHud] = useState(null);
       const [copied, setCopied] = useState(false);
       const [rec, setRec] = useState(false);
+      const [recFail, setRecFail] = useState(false);
 
       const stageRef = useRef(null);
       const engineRef = useRef(null);
@@ -1488,8 +1644,8 @@
 
       const set = useCallback((patch) => setSt(s => Object.assign({}, s, patch)), []);
 
-      useEffect(() => { localStorage.setItem('rt.panel', open ? '1' : '0'); }, [open]);
-      useEffect(() => { localStorage.setItem('rt.sec', sec); }, [sec]);
+      useEffect(() => { store.set('rt.panel', open ? '1' : '0'); }, [open]);
+      useEffect(() => { store.set('rt.sec', sec); }, [sec]);
 
       const toggleSec = useCallback((id) => setSec(s => (s === id ? '' : id)), []);
 
@@ -1543,7 +1699,7 @@
             running: true,
             onPointer: onPointer,
             onTick: s => setHud(s),
-            onLost: () => setWebgl(false)
+            onLost: () => setWebgl('lost')
           });
         } catch (e) { eng = null; }
         if (!eng) { setWebgl(false); return; }
@@ -1582,7 +1738,7 @@
 
       const updateSel = (patch) => {
         if (!selected) return;
-        setShapes(list => list.map(s => s.id === selected.id ? Object.assign({}, s, patch) : s));
+        setShapes(list => list.map(s => s.id === selected.id ? C.fitShape(Object.assign({}, s, patch)) : s));
       };
 
       const addShape = (type) => {
@@ -1597,7 +1753,10 @@
         const list = p.make();
         setShapes(list);
         setSelId(null);
-        if (engineRef.current) engineRef.current.clearWaves();
+        const e = engineRef.current;
+        if (!e) return;
+        if (p.id === 'empty') e.clearPaint();   // painted walls would not be empty
+        e.clearWaves();
       };
 
       const clearAll = () => {
@@ -1620,6 +1779,7 @@
 
       const saveBlob = (blob) => {
         setRec(false);
+        if (!blob.size) { setRecFail(true); return; }
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -1632,18 +1792,38 @@
         const e = engineRef.current;
         if (!e) return;
         if (rec) { e.stopRecord(); return; }   // saveBlob flips the state back
-        if (e.startRecord(saveBlob)) setRec(true);
+        const ok = e.startRecord(saveBlob);
+        setRec(ok); setRecFail(!ok);
       };
 
       const copyLink = () => {
         const hash = '#' + C.encodeState(st, shapes);
         history.replaceState(null, '', location.pathname + hash);
         const url = location.href;
-        const done = () => { setCopied(true); setTimeout(() => setCopied(false), 1400); };
+        // 'ok' after a real copy; 'fail' says where the link is instead
+        const show = (r) => { setCopied(r); setTimeout(() => setCopied(false), r === 'ok' ? 1400 : 3000); };
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(url).then(done, done);
-        } else done();
+          navigator.clipboard.writeText(url).then(() => show('ok'), () => show('fail'));
+        } else show('fail');
       };
+
+      if (webgl === 'lost') {
+        return html`
+          <${React.Fragment}>
+            <h1 className="rt-sr">Ripple Tank</h1>
+            <!-- the key keeps React from reusing the stage div, dead canvas included -->
+            <div key="lost" className="rt-fallback">
+              <div>
+                <p style=${{ color: COL.text }}>The browser took the graphics card away from this page.</p>
+                <p style=${{ fontSize: 13, color: COL.foot }}>
+                  This can happen after standby or a driver restart. The waves are gone. Reload the page to start again.
+                </p>
+                <button type="button" className="lang-seg" onClick=${() => location.reload()}>Reload</button>
+              </div>
+            </div>
+          <//>
+        `;
+      }
 
       if (!webgl) {
         return html`
@@ -1661,6 +1841,10 @@
           <//>
         `;
       }
+
+      // grid height in cells, known once the engine has reported
+      const rows = hud ? hud.rows : 0;
+      const maxN = shapes.reduce((m, s) => s.mat === 'glass' ? Math.max(m, s.n || 1.5) : m, 1);
 
       const paletteName = (C.PALETTE_BY_ID[st.palette] || C.PALETTES[0]).name;
       const sourceName = (C.SOURCES.find(s => s.id === st.source) || C.SOURCES[0]).name;
@@ -1719,8 +1903,11 @@
                 <${Slider} label="Brush size" value=${st.brush} min=${C.RANGES.brush[0]} max=${C.RANGES.brush[1]}
                         step=${0.002} fmt=${v => (v * 100).toFixed(1) + '%'} onChange=${v => set({ brush: v })} />
                 ${mode === 'glass' && html`
-                  <${Slider} label="Glass n (paint)" value=${st.n} min=${C.RANGES.n[0]} max=${C.RANGES.n[1]}
-                          step=${0.05} fmt=${v => v.toFixed(2)} onChange=${v => set({ n: v })} />
+                  <${React.Fragment}>
+                    <${Slider} label="Glass n (paint)" value=${st.n} min=${C.RANGES.n[0]} max=${C.RANGES.n[1]}
+                            step=${0.05} fmt=${v => v.toFixed(2)} onChange=${v => set({ n: v })} />
+                    <${Warn} text=${gridNote(st.lambda, rows, st.n)} />
+                  <//>
                 `}
               </div>
 
@@ -1731,9 +1918,11 @@
                 </div>
                 <${Slider} label="Wavelength" value=${st.lambda} min=${C.RANGES.lambda[0]} max=${C.RANGES.lambda[1]}
                         step=${0.005} fmt=${v => (v * 100).toFixed(1) + '%'} onChange=${v => set({ lambda: v })} />
+                <${Warn} text=${gridNote(st.lambda, rows, 1)} />
+                <${Warn} text=${maxN > 1 ? gridNote(st.lambda, rows, maxN) : null} />
                 <p style=${{ fontSize: 11, color: COL.foot, margin: '0 0 2px', lineHeight: 1.6 }}>
                   ${st.source === 'plane'
-                    ? 'A plane wave rolls in from the left edge.'
+                    ? 'A plane wave starts near the left edge. Waves that come back pass straight through the source.'
                     : st.source === 'point'
                       ? 'A point source sends out circular waves. Drag the source around in Move mode.'
                       : 'No source. Waves already in the tank keep traveling until the edges absorb them.'}
@@ -1784,7 +1973,7 @@
                       <${React.Fragment}>
                         <${Slider} label="Aperture" value=${selected.p1} min=${0.05} max=${0.45} step=${0.005}
                                 fmt=${v => (v * 200).toFixed(0) + '%'} onChange=${v => updateSel({ p1: v })} />
-                        <${Slider} label="Thickness" value=${selected.p2} min=${0.015} max=${0.15} step=${0.005}
+                        <${Slider} label="Thickness" value=${selected.p2} min=${0.015} max=${Math.min(0.15, selected.p1)} step=${0.005}
                                 fmt=${v => (v * 200).toFixed(0) + '%'} onChange=${v => updateSel({ p2: v })} />
                       <//>
                     `}
@@ -1801,6 +1990,7 @@
                         <${Slider} label="Refractive index n" value=${selected.n || 1.5}
                                 min=${C.RANGES.n[0]} max=${C.RANGES.n[1]} step=${0.05}
                                 fmt=${v => v.toFixed(2)} onChange=${v => updateSel({ n: v })} />
+                        <${Warn} text=${gridNote(st.lambda, rows, selected.n || 1.5)} />
                         <p style=${{ fontSize: 11, color: COL.foot, margin: '0 0 2px', lineHeight: 1.6 }}>
                           Inside this shape, waves travel at 1/n of their normal speed.
                         </p>
@@ -1860,9 +2050,11 @@
                     ${rec ? 'Stop recording' : 'Record video'}
                   </button>
                   <button type="button" className="lang-seg" onClick=${copyLink}>
-                    ${copied ? 'Copied' : 'Copy link'}
+                    ${copied === 'ok' ? 'Copied' : copied === 'fail' ? 'Not copied, link is in the address bar' : 'Copy link'}
                   </button>
                 </div>
+                <div style=${{ height: recFail ? 7 : 0 }} />
+                <${Warn} text=${recFail ? 'The recording failed. This browser cannot record the tank as a WebM video.' : null} />
                 <p style=${{ fontSize: 11, color: COL.foot, margin: '7px 0 0', lineHeight: 1.6 }}>
                   "Record video" records the canvas as WebM until you stop it, then downloads the file.
                   "Copy link" stores the settings and the shapes in the URL.
@@ -1883,8 +2075,9 @@
                   </p>
                   <p>
                     <b>Edges.</b> A band along the screen edges absorbs incoming waves.
-                    The band is about one wavelength deep. Long waves therefore dim
-                    visibly toward the border. Numerics: leapfrog finite differences
+                    Its depth follows the wavelength, but it never takes more than a
+                    quarter of the shorter screen side. Long waves dim visibly toward
+                    the border. Numerics: leapfrog finite differences
                     (FDTD) at a Courant number of 0.5.
                   </p>
                   <p>
@@ -1896,8 +2089,10 @@
                   <p>
                     <b>Colors.</b> In the Waves view one hue marks crests, another marks
                     troughs, and still water sits at the middle color. The Intensity
-                    view shows the time-averaged amplitude. That is the pattern a long
-                    photographic exposure would record.
+                    view shows the time-averaged amplitude. A long photographic exposure
+                    would record the same pattern with more contrast. It captures the
+                    square, so half the amplitude looks a quarter as bright there and half
+                    as bright here.
                   </p>
                   <p style=${{ color: COL.foot }}>
                     Everything runs on your GPU. Nothing is uploaded. The sibling
