@@ -175,9 +175,9 @@
     <div id="root" style="padding-top:var(--pico-spacing)">
       <div class="container">
         <h1 style="font-size:1.5rem;color:var(--tool-emph);margin-bottom:8px">Text Corruptor</h1>
-        <p style="color:var(--tool-label);max-width:70ch">Draw a curve of how corrupted the text should be, from its first character to its last. The tool cuts the text into clauses. Each clause gets an effect with a probability of the corruption squared. With the default curve "Descent", damage arrives in patches: rare at the start, certain at the end. Near the end, one clause can carry two effects, for example fraktur plus accents.</p>
+        <p style="color:var(--tool-label);max-width:70ch">Draw a curve of how corrupted the text should be, from its first character to its last. The tool cuts the text into clauses. Each clause gets an effect with a probability of the corruption squared. With the default curve "Descent", damage arrives in patches: rare at the start, almost certain at the end. Near the end, one clause can carry two effects, for example fraktur plus accents.</p>
         <ul style="color:var(--tool-label);max-width:70ch;font-size:0.95rem">
-          <li>Clauses end at punctuation, conjunctions and line breaks. With the default curve, a clause is hit rarely early on, sometimes in the middle and always at the end.</li>
+          <li>Clauses end at punctuation, conjunctions and line breaks. With the default curve, a clause is hit rarely early on, sometimes in the middle and almost always at the end.</li>
           <li>Fourteen effects, each with its own onset: zero-width breaks, combining marks above, through and below, lookalike letters, overlining, small caps, fraktur, bold script, upside-down text, shouting, interjections, punctuation decay and collapsing spaces.</li>
           <li>Two effects share a clause only when they fit together. Two letter alphabets never combine, and small caps never appear in a shouted clause.</li>
           <li>The curve stands upright next to the text and has draggable stops. Down is the position in the text, right is the corruption.</li>
@@ -439,20 +439,22 @@
        clauses that run on without a comma, and a word cap catches the rest. */
     var TC_BREAKERS = ('and but or so yet because since while when where which that if then although though however ' +
       'before after until unless whereas whether once nor for ' +
-      'und aber oder denn weil dass da wenn als ob obwohl damit sondern doch bis waehrend nachdem bevor sobald falls wobei')
+      'und aber oder denn weil dass da wenn als ob obwohl damit sondern doch bis während nachdem bevor sobald falls wobei')
       .split(' ');
 
     function tcIsBreaker(word) {
-      var w = word.toLowerCase().replace(/[^a-zaeoeuess]/g, '');
+      var w = word.normalize('NFC').toLowerCase().replace(/[^a-zäöüß]/g, '');
       for (var i = 0; i < TC_BREAKERS.length; i++) if (TC_BREAKERS[i] === w) return true;
       return false;
     }
 
     /* Cuts the text into clause-sized islands: after a full stop, comma, colon,
-       semicolon, dash or question mark, before a conjunction that is not the
+       semicolon, question or exclamation mark, before a conjunction that is not the
        first word of its clause, at every line break, and at the latest after
        `maxWords` words. The ranges are contiguous and cover the whole text, so
-       nothing falls between two islands.
+       nothing falls between two islands. Blank lines and trailing spaces belong to
+       the clause before them (at the very start: to the one after), so no island
+       is bare whitespace unless the whole text is.
 
        Islands are the unit the effects are handed out to. Applying an effect to
        a run of words that belong together is what makes the result read as a
@@ -468,12 +470,17 @@
         start = end;
         words = 0;
       };
+      var pushSpace = function (end) {
+        if (words || !out.length) return push(end);
+        out[out.length - 1].e = end;
+        start = end;
+      };
       for (var i = 0; i < tokens.length; i++) {
         var tok = tokens[i];
         if (!tok) continue;
         if (/^\s+$/.test(tok)) {
           pos += tok.length;
-          if (tok.indexOf('\n') >= 0) push(pos);
+          if (tok.indexOf('\n') >= 0 && (words || out.length)) pushSpace(pos);
           continue;
         }
         if (words >= 3 && tcIsBreaker(tok)) push(pos);
@@ -482,7 +489,7 @@
         if (/[.,;:!?…]$/.test(tok)) push(pos);
         else if (words >= cap) push(pos);
       }
-      push(text.length);
+      pushSpace(text.length);
       return out;
     }
 
@@ -570,8 +577,11 @@
       var L = Math.max(1, chars.length);
       var out = '';
       var vis = 0;
+      var bodyLen = chars.length - trail.length;
+      var bodyEnd = -1;
 
       for (var k = 0; k < chars.length; k++) {
+        if (k === bodyLen) bodyEnd = out.length;
         var t = chars.length > 1 ? k / (chars.length - 1) : 0.5;
         var cp = ctx.cStart + (ctx.cEnd - ctx.cStart) * t;
         var r = tcRng(ctx.seed, ctx.index + k);
@@ -620,12 +630,14 @@
         }
       }
 
-      if (has('burst')) {
+      /* The interjection goes in front of the clause's trailing whitespace.
+         Behind it, the phrase would stick to the first word of what follows. */
+      if (has('burst') && ctx.bursts && ctx.bursts.length) {
         var rb = tcRng(ctx.seed ^ 0x5F3A, ctx.index);
-        var phrase = tcPick(rb, (ctx.bursts && ctx.bursts.length) ? ctx.bursts : TC_BURSTS.en);
-        var pad = /\s$/.test(out) ? '' : ' ';
-        out += pad + phrase;
-        vis += pad.length + phrase.length;
+        var phrase = ' ' + tcPick(rb, ctx.bursts);
+        if (bodyEnd < 0) bodyEnd = out.length;
+        out = out.slice(0, bodyEnd) + phrase + out.slice(bodyEnd);
+        vis += phrase.length;
         stats.bursts++;
       }
       void L;
@@ -640,14 +652,21 @@
        stay rare while the curve is low and are certain at the top. An island
        that wins rolls a second time on the same odds, which is what makes two
        simultaneous effects a thing that only happens near the end. The second
-       effect is drawn from what is compatible with the first. */
+       effect is drawn from what is compatible with the first.
+
+       `o.paused` lists effects that are drawn as usual but not applied. The app
+       uses it while a stop is being dragged. Switching those channels off
+       instead would change the pool, and every clause would draw again. */
     function tcRun(text, o, posOf) {
       var pts = o.curve || tcPreset('descent');
       var chans = o.channels || tcDefaultChannels();
       var seed = (o.seed || 0) | 0;
       var variance = o.variance === undefined ? 0.7 : o.variance;
       var fade = o.fade === undefined ? 0.35 : o.fade;
-      var bursts = (o.bursts && o.bursts.length) ? o.bursts : TC_BURSTS.en;
+      var bursts = o.bursts || TC_BURSTS.en;
+      var paused = o.paused || [];
+      /* An empty list means no interjections, so the effect leaves the lottery. */
+      if (!bursts.length) chans = Object.assign({}, chans, { burst: { on: false, t0: 0, amt: 0 } });
 
       var stats = { marks: 0, zwsp: 0, bursts: 0, homo: 0, dropped: 0, styled: 0, islands: 0, hit: 0 };
       var islands = tcSegment(text, o.maxWords);
@@ -665,7 +684,7 @@
         var rIs = tcRng(seed ^ 0x1E5B, isl.s);
 
         var ids = [];
-        if (rIs() < corr * corr) {
+        if (/\S/.test(raw) && rIs() < corr * corr) {
           var first = tcPickEffect(corr, chans, rIs, null);
           if (first) {
             ids.push(first.id);
@@ -676,7 +695,8 @@
           }
         }
 
-        var res = tcIslandText(raw, ids, {
+        var applied = ids.filter(function (id) { return paused.indexOf(id) < 0; });
+        var res = tcIslandText(raw, applied, {
           chans: chans, seed: seed, index: isl.s, corr: corr,
           cStart: tcSampleCurve(pts, pStart), cEnd: tcSampleCurve(pts, pEnd),
           variance: variance, fade: fade, bursts: bursts
@@ -711,18 +731,51 @@
     function tcCorrupt(text, opts) {
       var o = opts || {};
       if (!text) return {
-        out: '', widths: [0], vis: 0, parts: [],
+        out: '', rest: '', widths: [0], vis: 0, parts: [],
         stats: { marks: 0, zwsp: 0, bursts: 0, homo: 0, dropped: 0, styled: 0, islands: 0, hit: 0 }
       };
+      /* Beyond `limit` characters the text is passed through untouched: it is
+         part of `out` and also returned as `rest`. The curve spans only the
+         part in front of it. */
+      if (o.limit && text.length > o.limit) {
+        var cut = tcCut(text, o.limit);
+        var head = tcCorrupt(text.slice(0, cut), Object.assign({}, o, { limit: 0 }));
+        head.rest = text.slice(cut);
+        head.out += head.rest;
+        return head;
+      }
       var N = Math.max(1, text.length - 1);
       var flat = function (i) { return i / N; };
-      var first = tcRun(text, o, flat);
+      /* The ruler always measures the finished text, paused effects included.
+         Otherwise the clauses would sit elsewhere on the curve during a drag
+         and draw something else than after the release. */
+      var first = tcRun(text, o.align === false ? o : Object.assign({}, o, { paused: null }), flat);
+      first.rest = '';
       if (o.align === false) return first;
       var total = Math.max(1, first.vis);
-      return tcRun(text, o, function (i) {
+      var second = tcRun(text, o, function (i) {
         var w = first.widths[i];
         return (w === undefined ? i / N : w / total);
       });
+      second.rest = '';
+      return second;
+    }
+
+    /* Where to cut a text that is too long: after the last whitespace within
+       200 characters of the limit, otherwise at the limit, but never through
+       the middle of a surrogate pair. */
+    function tcCut(text, limit) {
+      for (var i = limit; i > Math.max(1, limit - 200); i--) if (/\s/.test(text[i - 1])) return i;
+      var hi = text.charCodeAt(limit - 1);
+      return limit > 1 && hi >= 0xD800 && hi <= 0xDBFF ? limit - 1 : limit;
+    }
+
+    /* What the seed field says as a number, or null while it is empty or holds
+       only a minus sign. */
+    function tcParseSeed(raw) {
+      var s = String(raw).trim();
+      var n = Math.trunc(Number(s));
+      return s && isFinite(n) ? n : null;
     }
 
     /* ---- the classic conversions ------------------------------------------ */
@@ -754,7 +807,7 @@
       'lɯuodbɹsʇnʌʍxʎz' +
       '∀ᙠƆᗡƎℲ⅁HIſʞ˥W' +
       'NOԀÒᴚS⊥∩ΛMX⅄Z' +
-      '0ƖᄅƐㅣϛ9ㄥ' +
+      '0ƖᄅƐㄣϛ9ㄥ' +
       '86' +
       "˙'¿¡,„)(][}{><‾⅋؛";
 
@@ -779,6 +832,15 @@
       { id: 'spaced', name: 'S p a c e d', kind: 'spaced' }
     ];
 
+    /* What a reader takes for one character. A flag, a family emoji or a letter
+       with a separate accent is several code points, and reversing those or
+       drawing a line between them takes the character apart. */
+    var tcSegmenter = typeof Intl !== 'undefined' && Intl.Segmenter
+      ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+    function tcGraphemes(text) {
+      return tcSegmenter ? Array.from(tcSegmenter.segment(text), function (g) { return g.segment; }) : Array.from(text);
+    }
+
     function tcStyle(text, id) {
       var spec = null;
       for (var i = 0; i < TC_STYLES.length; i++) if (TC_STYLES[i].id === id) spec = TC_STYLES[i];
@@ -786,24 +848,37 @@
       var holes = spec.holes ? TC_HOLES[spec.holes] : null;
       var out = '';
 
-      for (var k = 0; k < text.length; k++) {
-        var ch = text[k];
-        var code = ch.charCodeAt(0);
+      if (spec.kind === 'overlay' || spec.kind === 'spaced') {
+        var add = spec.kind === 'spaced' ? ' ' : spec.mark;
+        return tcGraphemes(text).map(function (g) { return g + (/[\r\n]/.test(g) ? '' : add); }).join('');
+      }
+      /* Turning the string over is what makes upside-down text read as upside
+         down. Per line, so a multi-line input keeps its shape. */
+      if (spec.kind === 'flip') {
+        return text.split('\n').map(function (line) {
+          return tcGraphemes(line).reverse().map(function (g) {
+            /* A letter with separate accents: turn the letter, keep the accents.
+               U+20E3 is the box of a keycap emoji, which stays as it is. */
+            var idx = TC_FLIP_SRC.indexOf(g[0]);
+            if (idx < 0 || !/^.\p{M}*$/u.test(g) || g.indexOf('\u20E3') >= 0) return g;
+            return TC_FLIP_DST[idx] + g.slice(1);
+          }).join('');
+        }).join('\n');
+      }
+
+      /* By code point: an index loop would cut every emoji in half. */
+      var chars = Array.from(text);
+      for (var k = 0; k < chars.length; k++) {
+        var ch = chars[k];
+        var code = ch.codePointAt(0);
         var isU = code >= 65 && code <= 90;
         var isL = code >= 97 && code <= 122;
         var isD = code >= 48 && code <= 57;
 
-        if (spec.kind === 'overlay') { out += ch + (ch === '\n' ? '' : spec.mark); continue; }
-        if (spec.kind === 'spaced') { out += ch + (ch === '\n' ? '' : ' '); continue; }
         /* Real small caps keep the capital a capital; only the lower case is
            replaced. Mapping the capitals too is the mistake that turns "Quick"
            into a word with no first letter. */
         if (spec.kind === 'smallcaps') { out += isU ? ch : (TC_SMALLCAPS[ch] || ch); continue; }
-        if (spec.kind === 'flip') {
-          var idx = TC_FLIP_SRC.indexOf(ch);
-          out += idx >= 0 ? TC_FLIP_DST[idx] : ch;
-          continue;
-        }
         if (spec.kind === 'fullwidth') {
           if (ch === ' ') out += '　';
           else if (code >= 33 && code <= 126) out += String.fromCharCode(code - 33 + 0xFF01);
@@ -824,11 +899,6 @@
         else if (isD && spec.D) out += String.fromCodePoint(spec.D + code - 48);
         else out += ch;
       }
-      /* Turning the string over is what makes upside-down text read as upside
-         down. Per line, so a multi-line input keeps its shape. */
-      if (spec.kind === 'flip') {
-        out = out.split('\n').map(function (line) { return line.split('').reverse().join(''); }).join('\n');
-      }
       return out;
     }
   </script>
@@ -840,6 +910,7 @@
     const CURVE_W = 138;
     const CURVE_PAD = 12;
     const MAX_INPUT = 8000;
+    const PAUSED_WHILE_DRAGGING = ['caps', 'burst', 'punct', 'space'];
 
     function Icon(name) { return ToolIcons.el(name, { width: 14, height: 14 }); }
 
@@ -972,6 +1043,20 @@
       <//>`;
     }
 
+    /* What is being typed is kept apart from the seed itself, so the field can be
+       empty or hold a lone minus for a moment. Leaving it shows the seed again. */
+    function SeedInput({ value, onChange }) {
+      const [draft, setDraft] = useState(null);
+      return html`<input type="number" className="tc-num" style=${{ width: 110 }}
+        value=${draft === null ? value : draft} aria-label="Seed"
+        onChange=${(e) => {
+          setDraft(e.target.value);
+          const n = tcParseSeed(e.target.value);
+          if (n !== null) onChange(n);
+        }}
+        onBlur=${() => setDraft(null)} />`;
+    }
+
     function withIds(list) {
       return list.map((q, i) => ({ id: i + 1, p: q.p, c: q.c }));
     }
@@ -1016,7 +1101,8 @@
         ro.observe(outRef.current);
         measure();
         return () => ro.disconnect();
-      }, []);
+        /* Switching tabs builds a new output box, which needs its own observer. */
+      }, [tab]);
 
       const burstList = useMemo(
         () => bursts.split('\n').map((s) => s.trim()).filter(Boolean),
@@ -1028,21 +1114,18 @@
          line below it, and the paragraph crawls sideways under the cursor while
          you are trying to aim at it. The width-neutral channels (marks,
          zero-width breaks, lookalikes) keep updating live, so the drag still
-         shows what it is doing. Everything else lands on release. */
-      const effChans = useMemo(() => {
-        if (!dragging) return chans;
-        const copyOf = {};
-        for (const id of Object.keys(chans)) copyOf[id] = Object.assign({}, chans[id]);
-        for (const id of ['caps', 'burst', 'punct', 'space']) copyOf[id].on = false;
-        return copyOf;
-      }, [dragging, chans]);
+         shows what it is doing. Everything else lands on release. The paused
+         effects still take part in the draw, so no clause changes its other
+         effects because of the drag. */
+      const paused = dragging ? PAUSED_WHILE_DRAGGING : null;
 
       const result = useMemo(
-        () => tcCorrupt(text.slice(0, MAX_INPUT), {
-          curve: pts, channels: effChans, seed: seed, variance: variance,
+        () => tcCorrupt(text, {
+          limit: MAX_INPUT, paused: paused,
+          curve: pts, channels: chans, seed: seed, variance: variance,
           maxWords: maxWords, fade: fade, bursts: burstList
         }),
-        [text, pts, effChans, seed, variance, maxWords, fade, burstList]
+        [text, pts, chans, paused, seed, variance, maxWords, fade, burstList]
       );
 
       /* Each effect's own name, with that effect applied to it. Static: it
@@ -1057,12 +1140,14 @@
       const setChan = (id, key, value) =>
         setChans((prev) => Object.assign({}, prev, { [id]: Object.assign({}, prev[id], { [key]: value }) }));
 
+      /* `copied` holds the id of the button, with a leading "!" if the browser
+         refused. Without a secure context there is no clipboard at all. */
       const copy = (what, value) => {
-        navigator.clipboard.writeText(value).then(() => {
-          setCopied(what);
-          setTimeout(() => setCopied(''), 1400);
-        }, () => setCopied(''));
+        const show = (state, ms) => { setCopied(state); setTimeout(() => setCopied(''), ms); };
+        const done = navigator.clipboard ? navigator.clipboard.writeText(value) : Promise.reject();
+        done.then(() => show(what, 1400), () => show('!' + what, 3000));
       };
+      const copyLabel = (what) => copied === what ? 'Copied' : copied === '!' + what ? 'Copy failed' : 'Copy';
 
       const download = () => {
         const blob = new Blob([result.out], { type: 'text/plain;charset=utf-8' });
@@ -1096,7 +1181,7 @@
             <button type="button" className="tool-btn tool-btn-sm" onClick=${() => setText(TC_SAMPLES.en)}>${Icon('text')} English sample</button>
             <button type="button" className="tool-btn tool-btn-sm" onClick=${() => setText(TC_SAMPLES.de)}>${Icon('text')} German sample</button>
             <button type="button" className="tool-danger tool-btn-sm" onClick=${() => setText('')}>${Icon('remove')} Clear</button>
-            <span className="tc-count">${text.length} characters${text.length > MAX_INPUT ? ', only the first ' + MAX_INPUT + ' are corrupted' : ''}</span>
+            <span className="tc-count">${text.length} characters${result.rest ? ', only the first ' + (text.length - result.rest.length) + ' are corrupted' : ''}</span>
           </div>
         </div>
 
@@ -1109,9 +1194,12 @@
                     title=${p.effects.length ? p.effects.join(' + ') : 'clause left alone'}>${p.text}</span>`)
                 : html`<span className="tc-out-empty">Nothing to corrupt yet.</span>`}
             </div>
+            <!-- Der unveraenderte Rest steht in einem eigenen Kasten: die Kurve
+                 misst sich am ersten und gilt nur fuer ihn. -->
+            ${result.rest && html`<div className="tc-out" style=${{ marginTop: 8, minHeight: 0 }}>${result.rest}</div>`}
             <div className="tc-outbar">
               <button type="button" className="tool-btn tool-btn-primary tool-btn-sm" onClick=${() => copy('out', result.out)}>
-                ${Icon(copied === 'out' ? 'check' : 'copy')} ${copied === 'out' ? 'Copied' : 'Copy'}
+                ${Icon(copied === 'out' ? 'check' : 'copy')} ${copyLabel('out')}
               </button>
               <button type="button" className="tool-btn tool-btn-sm" onClick=${download}>${Icon('download')} Download .txt</button>
               <!-- Neu wuerfeln ist die haeufigste Handlung ueberhaupt und wirkt
@@ -1212,8 +1300,7 @@
                 <summary>Randomness</summary>
                 <div className="tc-row">
                   <span className="tc-note" style=${{ margin: 0 }}>seed</span>
-                  <input type="number" className="tc-num" style=${{ width: 110 }} value=${seed}
-                    onChange=${(e) => setSeed(parseInt(e.target.value, 10) || 0)} aria-label="Seed" />
+                  <${SeedInput} value=${seed} onChange=${setSeed} />
                 </div>
                 <div className="tc-ch-grid" style=${{ marginTop: 10 }}>
                   <${Slider} label="variance" min="0" max="1" step="0.05" value=${variance}
@@ -1242,7 +1329,7 @@
               <span className="tc-style-name">${s.name}</span>
               <button type="button" className="tool-btn tool-btn-sm" style=${{ marginLeft: 'auto' }}
                 onClick=${() => copy(s.id, tcStyle(text, s.id))}>
-                ${Icon(copied === s.id ? 'check' : 'copy')} ${copied === s.id ? 'Copied' : 'Copy'}
+                ${Icon(copied === s.id ? 'check' : 'copy')} ${copyLabel(s.id)}
               </button>
             </div>
             <div className="tc-style-out">${tcStyle(text.slice(0, 300), s.id)}</div>
@@ -1252,7 +1339,7 @@
 
       return html`<div className="tc-wrap"><div className="tc-inner">
         <h1 className="tc-h1">Text Corruptor</h1>
-        <p className="tc-sub">Draw a curve of how corrupted the text should be, from its first character to its last. The tool cuts the text into clauses. Each clause gets an effect with a probability of the corruption squared. With the default curve "Descent", damage arrives in patches: rare at the start, certain at the end. Near the end, one clause can carry two effects, for example fraktur plus accents.</p>
+        <p className="tc-sub">Draw a curve of how corrupted the text should be, from its first character to its last. The tool cuts the text into clauses. Each clause gets an effect with a probability of the corruption squared. With the default curve "Descent", damage arrives in patches: rare at the start, almost certain at the end. Near the end, one clause can carry two effects, for example fraktur plus accents.</p>
 
         <div className="tabstrip" role="tablist" style=${{ marginBottom: 14 }}>
           <button role="tab" className=${tab === 'gradient' ? 'active' : ''}
@@ -1269,7 +1356,7 @@
             <p><b>Copying.</b> Every character in the result is a real Unicode character. The result keeps its look when pasted into a chat without any formatting. Screen readers announce every accent mark separately.</p>
             <p><b>Odds.</b> Each clause gets an effect with a probability of the corruption squared. At 30% on the curve, about one clause in ten is hit. At 90%, about four in five are. A hit clause rolls again on the same odds for a second effect, which must fit with the first.</p>
             <p><b>From and strength.</b> Below "from", an effect never appears. "Strength" sets how often the effect is picked over the others. For some effects, strength also sets how hard the effect hits: marks, lookalikes and zero-width breaks, plus punctuation decay and collapsing spaces under "Whole clauses".</p>
-            <p><b>Clauses.</b> A clause ends at a full stop, comma, colon, semicolon, question mark or line break. A conjunction after the first three words starts a new clause. A clause that reaches "clause length" is cut there. These cuts are guesses and are often wrong. Turn on "Show clauses" to see them.</p>
+            <p><b>Clauses.</b> A clause ends at a full stop, comma, colon, semicolon, question mark, exclamation mark or line break. A conjunction after the first three words starts a new clause. A clause that reaches "clause length" is cut there. These cuts are guesses and are often wrong. Turn on "Show clauses" to see them.</p>
             <p><b>Receivers.</b> Chrome and Firefox draw tall mark stacks into the lines above. iOS clips them. Some chat clients strip the marks and show the bare word.</p>
           </div>
         </details>
