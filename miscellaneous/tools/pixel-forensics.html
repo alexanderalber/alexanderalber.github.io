@@ -64,6 +64,7 @@
       box-shadow: var(--tool-panel-shadow); }
     .pf-canvas.busy { opacity: .55; cursor: progress; }
     .pf-canvas.pick { cursor: crosshair; }
+    .pf-canvas.over { border-color: var(--tool-sig-info); }
 
     .pf-drop { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
       min-height: 320px; padding: 26px 20px; text-align: center; cursor: pointer;
@@ -98,7 +99,9 @@
     .pf-note { margin-top: 10px; padding: 8px 12px; border-radius: 8px; font-size: .72rem; line-height: 1.55; }
     .pf-note.info { background: var(--tool-info-bg); border: 1px solid var(--tool-info-border); color: var(--tool-info-text); }
     .pf-note.warn { background: var(--tool-warn-bg); border: 1px solid var(--tool-warn-border); color: var(--tool-warn-text); }
-    .pf-note.ok { background: var(--tool-ok-bg); border: 1px solid var(--tool-ok-border); color: var(--tool-ok-text); }
+    /* No green and no red here. What a map shows is not good or
+       bad news, so every reading is blue. Yellow is only for a
+       calculation that failed or that cannot be relied on. */
 
     /* The verdict line of a map: one number with its own
        caption, so the map never speaks without its scale. */
@@ -120,8 +123,8 @@
     table.pf-qt { border-collapse: collapse; font-size: .62rem; font-variant-numeric: tabular-nums; }
     table.pf-qt td { width: 26px; height: 20px; text-align: center; border: 1px solid var(--tool-hairline);
       color: var(--tool-label); padding: 0; }
-    table.pf-qt td.hit { background: var(--tool-ok-bg); color: var(--tool-ok-text); }
-    table.pf-qt td.miss { background: var(--tool-danger-bg); color: var(--tool-danger-text); font-weight: 600; }
+    table.pf-qt td.hit { background: var(--tool-info-bg); color: var(--tool-info-text); }
+    table.pf-qt td.miss { background: var(--tool-emph); color: var(--tool-ink); font-weight: 600; }
     table.pf-qt td.mute { color: var(--tool-faint); }
     .pf-qtcap { font-size: .66rem; color: var(--tool-note); margin: 0 0 4px; }
 
@@ -156,11 +159,11 @@
     <div id="root" style="padding-top:var(--pico-spacing)">
       <div class="pf-wrap"><div class="pf-inner">
         <h1 class="pf-h1">Pixel Forensics</h1>
-        <p class="pf-sub">Load a photograph and lay maps over it that show traces the eye cannot see. Each map is arithmetic on the pixels. The maps show where the JPEG block grid sits, which quantization table the pixels remember, how the noise is distributed, and whether a region was scaled. A line profile measures how far a faint feature rises above the noise along a line you draw. The tool measures and shows the scale. It does not decide what the measurement means.</p>
+        <p class="pf-sub">Load a photograph and lay maps over it that show traces the eye cannot see. Each map is arithmetic on the pixels. The maps show where the JPEG block grid sits, which quantization table the pixels remember, how the noise is distributed, and whether a PNG was enlarged. A line profile measures how far a faint feature rises above the noise along a line you draw. The tool measures and shows the scale. It does not decide what the measurement means.</p>
         <ul style="color:var(--tool-label);max-width:78ch;font-size:0.95rem">
           <li>Most maps read only the last step of the compression history. The quantization estimate can sometimes see one save further back. The maps do not tell where the picture came from. A screenshot of a JPEG can be a PNG with that JPEG's history frozen in its pixels. A messenger recompresses each image and overwrites most of the earlier history. An empty map never proves that an image is untouched.</li>
-          <li>The most direct result needs no interpretation. The quantization table in a JPEG header is either a scaled standard table or it is not. If it is, the tool reports the exact quality number. If it is not, the file did not come from an ordinary JPEG library at its last save.</li>
-          <li>The same table can also be estimated from the pixels alone. If the estimate contradicts the header, the pixels carry an earlier compression than the one the header describes.</li>
+          <li>The most direct result needs no interpretation. The quantization table in a JPEG header is either a scaled standard table or it is not. If it is, the tool reports the exact quality number. If it is not, the program that saved the file last used a table of its own, as many cameras and image optimizers do.</li>
+          <li>The same table can also be estimated from the pixels alone. If the estimate contradicts the header, the pixels probably carry an earlier compression than the one the header describes.</li>
           <li>The line profile averages across a width you choose. Noise falls with the square root of that width. The tool removes the background and reports each feature as a multiple of the local noise. Whether a bump at 3.2 times the noise means anything depends on your picture.</li>
           <li>Everything runs in your browser. The image is never uploaded, and there is no server to upload it to.</li>
         </ul>
@@ -296,9 +299,126 @@
       return out;
     }
 
+    /* EXIF orientation of a JPEG: { value, offset, little }, or
+       null when there is none. `offset` is where the two value
+       bytes sit in the file.
+     *
+     * Browsers turn a photo upright while decoding, but the
+     * quantisation table in the header describes the picture as
+     * it was STORED. After a quarter turn the table estimated
+     * from the pixels is the transpose of the one in the header,
+     * and a phone photo saved once then contradicted itself in 12
+     * of 15 frequencies. So the app decodes a copy whose
+     * orientation is set to 1, measures those pixels, and turns
+     * the picture only for the screen. */
+    function exifOrientation(bytes) {
+      if (!bytes || bytes.length < 4 || bytes[0] !== 0xFF || bytes[1] !== 0xD8) return null;
+      let p = 2;
+      while (p + 3 < bytes.length) {
+        if (bytes[p] !== 0xFF) return null;
+        const m = bytes[p + 1];
+        if (m === 0xFF) { p++; continue; }
+        if (m === 0xDA || m === 0xD9) return null;
+        const len = (bytes[p + 2] << 8) | bytes[p + 3];
+        if (len < 2) return null;
+        const seg = p + 4, end = Math.min(bytes.length, p + 2 + len);
+        // "Exif" 00 00, then a TIFF header of its own.
+        if (m === 0xE1 && end - seg >= 14 && bytes[seg] === 0x45 && bytes[seg + 1] === 0x78 &&
+            bytes[seg + 2] === 0x69 && bytes[seg + 3] === 0x66 && bytes[seg + 4] === 0) {
+          const tiff = seg + 6;
+          const little = bytes[tiff] === 0x49;
+          const u16 = (i) => (little ? bytes[i] | (bytes[i + 1] << 8) : (bytes[i] << 8) | bytes[i + 1]);
+          const u32 = (i) => (little ? u16(i) + u16(i + 2) * 65536 : u16(i) * 65536 + u16(i + 2));
+          const ifd = tiff + u32(tiff + 4);
+          if (ifd + 2 > end) return null;
+          const n = u16(ifd);
+          for (let i = 0; i < n; i++) {
+            const e = ifd + 2 + i * 12;
+            if (e + 12 > end) return null;
+            if (u16(e) === 0x0112) return { value: u16(e + 8), offset: e + 8, little };
+          }
+          return null;
+        }
+        p = p + 2 + len;
+      }
+      return null;
+    }
+
+    // A copy of the file whose orientation says "as stored". The
+    // original bytes when there is nothing to change.
+    function withoutOrientation(bytes) {
+      const o = exifOrientation(bytes);
+      if (!o || o.value < 2 || o.value > 8) return bytes;
+      const out = bytes.slice();
+      out[o.offset] = o.little ? 1 : 0;
+      out[o.offset + 1] = o.little ? 0 : 1;
+      return out;
+    }
+
+    /* What kind of file this is, by its first bytes. Only the
+       resampling tab asks: it can read a lossless file and must
+       say nothing about a lossy one. */
+    function fileKind(b) {
+      if (!b || b.length < 4) return 'other';
+      if (b[0] === 0xFF && b[1] === 0xD8) return 'jpeg';
+      if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) return 'png';
+      return 'other';
+    }
+
+    /* ---------------- which pixels are measured ----------------
+     *
+     * A photo above the working limit is NOT scaled down. Scaling
+     * destroys the block grid and the quantisation steps, and it
+     * leaves a resampling trace of its own that the tool then
+     * reported as a finding. Instead the middle of the picture is
+     * measured at full resolution. The cut starts at a multiple of
+     * 8, so a grid origin measured inside it is also the origin in
+     * the whole file. */
+    function centreCrop(w, h, limit) {
+      if (w * h <= limit) return { x: 0, y: 0, w, h, cropped: false };
+      const s = Math.sqrt(limit / (w * h));
+      const cw = Math.max(Math.min(8, w), Math.floor((w * s) / 8) * 8);
+      const ch = Math.max(Math.min(8, h), Math.floor((h * s) / 8) * 8);
+      return {
+        x: Math.floor((w - cw) / 16) * 8, y: Math.floor((h - ch) / 16) * 8,
+        w: cw, h: ch, cropped: true
+      };
+    }
+
+    /* From measured pixels to the upright picture on screen, as a
+       canvas matrix [a,b,c,d,e,f]: move by the crop, turn by the
+       EXIF orientation, shrink by `scale`. One matrix, so that
+       the picture, the map, the line and the pointer cannot
+       disagree about where a pixel is. */
+    function makeView(fullW, fullH, crop, orientation, scale) {
+      const W = fullW, H = fullH;
+      const o = {
+        2: [-1, 0, 0, 1, W, 0], 3: [-1, 0, 0, -1, W, H], 4: [1, 0, 0, -1, 0, H],
+        5: [0, 1, 1, 0, 0, 0], 6: [0, 1, -1, 0, H, 0], 7: [0, -1, -1, 0, H, W], 8: [0, -1, 1, 0, 0, W]
+      }[orientation] || [1, 0, 0, 1, 0, 0];
+      const turned = orientation >= 5 && orientation <= 8;
+      const s = scale;
+      return {
+        w: Math.max(1, Math.round((turned ? H : W) * s)),
+        h: Math.max(1, Math.round((turned ? W : H) * s)),
+        scale: s,
+        full: [o[0] * s, o[1] * s, o[2] * s, o[3] * s, o[4] * s, o[5] * s],
+        m: [o[0] * s, o[1] * s, o[2] * s, o[3] * s,
+          (o[0] * crop.x + o[2] * crop.y + o[4]) * s,
+          (o[1] * crop.x + o[3] * crop.y + o[5]) * s]
+      };
+    }
+
+    // A point on the screen picture back to measured pixels.
+    function viewToImage(view, x, y) {
+      const m = view.m, det = m[0] * m[3] - m[1] * m[2];
+      const dx = x - m[4], dy = y - m[5];
+      return { x: (m[3] * dx - m[2] * dy) / det, y: (m[0] * dy - m[1] * dx) / det };
+    }
+
     /* Chroma subsampling as the usual J:a:b string, from the SOF
-       sampling factors. 4:2:0 is almost always a camera or a
-       messenger recompression, 4:4:4 an editor at high quality.
+       sampling factors. 4:2:0 is the libjpeg default, so it says
+       little about the program that wrote the file.
        Only meaningful for three-component (YCbCr) images. */
     function subsamplingLabel(components) {
       if (!components || components.length !== 3) {
@@ -326,10 +446,14 @@
      *
      * libjpeg builds a table from a quality Q as
      *
-     *   S = Q < 50 ? 5000 / Q : 200 - 2Q          (the scale factor)
+     *   S = Q < 50 ? floor(5000 / Q) : 200 - 2Q   (the scale factor)
      *   q[i] = clamp( floor( (base[i] * S + 50) / 100 ), 1, 255 )
      *
-     * That floor is invertible as an interval: a stored value v
+     * Both divisions are integer divisions in C (jcparam.c). With
+     * a plain 5000 / Q this tool rejected 34 ordinary qualities
+     * below 50 as "not a standard table".
+     *
+     * The second floor is invertible as an interval: a stored value v
      * constrains S to a half-open range, and the intersection over
      * all 64 entries is typically a single integer quality. This
      * is Cogranne's interval method (arXiv:1802.00992); the point
@@ -338,8 +462,14 @@
      *
      * The empty intersection is the interesting output: the table
      * is then NOT a scaled IJG table, so the file did not come
-     * out of a libjpeg-style pipeline at that step. A camera or
-     * Photoshop (own 12-step scale) gives exactly that. */
+     * out of a libjpeg-style pipeline at that step. Cameras,
+     * Photoshop (own 12-step scale) and mozjpeg give exactly
+     * that. */
+
+    // libjpeg's scale factor for a quality, integer like there.
+    function ijgScale(q) {
+      return q < 50 ? Math.floor(5000 / q) : 200 - 2 * q;
+    }
 
     // Which S values are compatible with base b quantised to v?
     // floor((b*S + 50)/100) == v  and the clamp to [1,255].
@@ -366,15 +496,9 @@
         if (r[1] < hi) hi = r[1];
         if (lo >= hi) return null;
       }
-      // S back to Q. S = 200 - 2Q for Q >= 50, S = 5000/Q below.
-      const qOf = (s) => (s <= 100 ? (200 - s) / 2 : 5000 / s);
-      // qOf is decreasing in S, so the S interval maps to a Q
-      // interval with the ends swapped.
-      const qHi = isFinite(lo) ? qOf(Math.max(lo, 1e-9)) : 100;
-      const qLo = isFinite(hi) ? qOf(hi) : 1;
       const cands = [];
-      for (let q = Math.max(1, Math.floor(qLo)); q <= Math.min(100, Math.ceil(qHi)); q++) {
-        const s = q < 50 ? 5000 / q : 200 - 2 * q;
+      for (let q = 1; q <= 100; q++) {
+        const s = ijgScale(q);
         if (s >= lo && s < hi) cands.push(q);
       }
       if (!cands.length) return null;
@@ -391,7 +515,7 @@
        actually carries. */
     function ijgTable(quality, base) {
       const q = Math.max(1, Math.min(100, quality));
-      const s = q < 50 ? 5000 / q : 200 - 2 * q;
+      const s = ijgScale(q);
       const out = new Array(64);
       for (let i = 0; i < 64; i++) {
         let v = Math.floor((base[i] * s + 50) / 100);
@@ -406,12 +530,17 @@
     function describeJpeg(bytes) {
       const j = parseJpeg(bytes);
       if (!j) return null;
-      const tables = j.tables.map((t, i) => {
-        const base = (i === 0) ? IJG_LUMA : IJG_CHROMA;
+      // The luma table is the one the first component points at in
+      // the frame header. Its position in the file means nothing.
+      const lumaId = j.components.length ? j.components[0].tq : (j.tables.length ? j.tables[0].id : 0);
+      const isLuma = (t) => t.id === lumaId;
+      const ordered = j.tables.filter(isLuma).concat(j.tables.filter((t) => !isLuma(t)));
+      const tables = ordered.map((t) => {
+        const base = isLuma(t) ? IJG_LUMA : IJG_CHROMA;
         const fit = ijgQuality(t.values, base);
         return {
           id: t.id, values: t.values, precision: t.precision,
-          role: i === 0 ? 'luma' : 'chroma',
+          role: isLuma(t) ? 'luma' : 'chroma',
           ijg: fit,
           sum: t.values.reduce((a, b) => a + b, 0)
         };
@@ -572,6 +701,18 @@
         if (votes[k] < 8) continue;
         hist[gy[k] * 8 + gx[k]] += strength[k];
       }
+      /* A tile only gets a colour when its votes are clearly not
+         spread evenly. Evenly spread votes give the winning
+         offset a share near 1/8, with a scatter that depends on
+         how many votes there are, so a fixed share is met by
+         chance in a small or quiet tile. The limit is 4 standard
+         deviations. Measured on photos saved once: tiles with a
+         wrong origin fall from 1.5 to 0.2 percent at 64 px. */
+      const sure = new Uint8Array(tx * ty);
+      for (let k = 0; k < sure.length; k++) {
+        const z = votes[k] ? (strength[k] - 1 / 8) / Math.sqrt(7 / 64 / votes[k]) : 0;
+        sure[k] = strength[k] > 0.18 && votes[k] >= 8 && z >= 4 ? 1 : 0;
+      }
       let best = 0, bestV = -1, total = 0;
       for (let i = 0; i < 64; i++) { total += hist[i]; if (hist[i] > bestV) { bestV = hist[i]; best = i; } }
       /* Origin convention: cross index x spans pixels x and x+1,
@@ -586,7 +727,11 @@
          no second correction. */
       return {
         tx, ty, tile: t,
-        gx, gy, strength, votes,
+        gx, gy, strength, votes, sure,
+        // Tiles with enough votes to have a say at all, and how
+        // many tiles with a clear grid sit on the global origin.
+        voting: votes.reduce((n, v) => n + (v >= 8 ? 1 : 0), 0),
+        agreeing: sure.reduce((n, s, k) => n + (s && gy[k] * 8 + gx[k] === best ? 1 : 0), 0),
         originX: best % 8, originY: Math.floor(best / 8),
         // How much of the weighted vote the winning origin holds.
         // 1/64 is chance level, so anything near that is no grid.
@@ -599,6 +744,21 @@
           return n ? s / n : 0;
         })()
       };
+    }
+
+    /* Does the picture have a grid? 'few', 'none' or 'grid'.
+     *
+     * The consensus alone cannot say. It is the share of the vote
+     * held by the most common origin, and with a single tile that
+     * share is always 100 percent: every crop of 128 x 128 pixels
+     * got a "consistent grid", compressed or not. So below 12
+     * voting tiles there is no answer, and above that at least 4
+     * tiles with a clear grid of their own have to share the
+     * origin. */
+    function gridVerdict(g) {
+      if (g.voting != null && g.voting < 12) return 'few';
+      if (g.consensus < 0.35 || g.meanStrength < 0.16) return 'none';
+      return g.agreeing != null && g.agreeing < 4 ? 'none' : 'grid';
     }
 
     /* ---------------- noise map ----------------
@@ -1051,14 +1211,12 @@
       const o = opts || {};
       const minConsensus = o.minConsensus != null ? o.minConsensus : 0.35;
       const minStrength = o.minStrength != null ? o.minStrength : 0.16;
-      const ok = grid && grid.consensus >= minConsensus && grid.meanStrength >= minStrength;
-      return {
-        ok: !!ok,
-        reason: !grid ? 'no grid map'
+      const reason = !grid ? 'no block grid map'
+        : grid.voting != null && grid.voting < 12 ? 'too few tiles to fix the grid origin. A smaller tile size in the "Block grid" tab gives more'
           : grid.consensus < minConsensus ? 'block grid not consistent enough to fix an origin'
-            : grid.meanStrength < minStrength ? 'no block structure found in this image'
-              : ''
-      };
+            : grid.meanStrength < minStrength || (grid.agreeing != null && grid.agreeing < 4)
+              ? 'no block structure found in this image' : '';
+      return { ok: !reason, reason };
     }
 
     function compareTables(estimated, header, opts) {
@@ -1316,9 +1474,9 @@
      * - sigma is the robust MAD estimate, not the SD (above).
      * - the amplitude is not read off the highest sample but fitted
      *   as a Gaussian of KNOWN width. That is a matched filter: it
-     *   gains another factor of two to three in SNR, and it means a
-     *   single bright pixel cannot produce a detection, because it
-     *   has no width. Reading the maximum instead is the single
+     *   gains another factor of two to three in SNR, and it damps
+     *   a single bright pixel. It does not remove one: a pixel at
+     *   20 times the noise still comes out as a feature. Reading the maximum instead is the single
      *   most common way these measurements go wrong.
      */
     /* The kernel has to be ZERO-MEAN, and this is the second trap
@@ -1412,9 +1570,15 @@
          samples of sigma its own sigma is sqrt(sum k^2) * scale.
          This is the quantity the 3 sigma threshold applies to, not
          the noise of the raw profile. */
-      const ampNoise = noise * Math.sqrt(K.energy) * K.scale;
       const resp = new Float32Array(n);
       for (let i = 0; i < n; i++) resp[i] = gaussianAmplitude(flat, i, sigmaPx, K);
+      /* That formula needs independent samples, and JPEG breaks
+         it: neighbouring pixels of a block move together, the
+         filter averages away less than it should, and an empty
+         gray JPEG showed a "feature" in up to 100 percent of its
+         profiles. So the noise of the filtered curve is also
+         measured directly, and the larger value counts. */
+      const ampNoise = Math.max(noise * Math.sqrt(K.energy) * K.scale, madSigma(resp, o.mask || null));
       const minSep = Math.max(2, Math.round(sigmaPx * 2));
       /* The threshold has to pay for the search.
        *
@@ -1474,6 +1638,19 @@
       return 1e3 * s * s * s;
     }
 
+    /* The asymmetric fit hugs the lower edge of the noise, so the
+       flattened curve sits about 1.5 noise widths above zero and
+       pokes out of a band drawn around zero. Its median belongs
+       at zero. Shifts both arrays in place. */
+    function centreOnMedian(flat, base, mask) {
+      const v = [];
+      for (let i = 0; i < flat.length; i++) if (!(mask && mask[i]) && Number.isFinite(flat[i])) v.push(flat[i]);
+      if (!v.length) return;
+      v.sort((a, b) => a - b);
+      const med = v[v.length >> 1];
+      for (let i = 0; i < flat.length; i++) { flat[i] -= med; base[i] += med; }
+    }
+
     function analyseProfile(values, opts) {
       const o = opts || {};
       const lambda = o.lambda != null ? o.lambda : defaultLambda(values.length);
@@ -1492,6 +1669,7 @@
       const base0 = asls(y, lambda, p, o.iterations || 10, null);
       const flat0 = new Float32Array(n);
       for (let i = 0; i < n; i++) flat0[i] = y[i] - base0[i];
+      centreOnMedian(flat0, base0, null);
 
       const first = detectPeaks(flat0, { featureWidth: sigmaPx, threshold: o.threshold || 3 });
       // Mask the neighbourhood of every provisional peak, then fit
@@ -1504,6 +1682,7 @@
       const base = asls(y, lambda, p, o.iterations || 10, mask);
       const flat = new Float32Array(n);
       for (let i = 0; i < n; i++) flat[i] = y[i] - base[i];
+      centreOnMedian(flat, base, mask);
 
       const noise = madSigma(flat, mask);
       /* Degeneracy guard, and it has to be RELATIVE.
@@ -1534,18 +1713,23 @@
         return {
           raw: values, flat, baseline: base, masked: mask,
           noise: 0, peaks: [], polarity, featureWidth: sigmaPx,
-          limit: 0, degenerate: true
+          limit: 0, band: 0, effective: 0, degenerate: true
         };
       }
-      const final = detectPeaks(flat, { featureWidth: sigmaPx, threshold: o.threshold || 3, noise });
+      const final = detectPeaks(flat, { featureWidth: sigmaPx, threshold: o.threshold || 3, noise, mask });
 
       return {
         raw: values, flat, baseline: base, masked: mask,
         noise, peaks: final.peaks,
         polarity, featureWidth: sigmaPx,
         // Detection limit in the units of the profile, the honest
-        // "anything smaller than this could not have been seen".
-        limit: noise * (o.threshold || 3)
+        // "anything smaller than this could not have been seen":
+        // the threshold after the search correction, times the
+        // noise of the fitted height. For the band in the plot
+        // the noise of single samples is the right unit.
+        effective: final.effective,
+        limit: final.effective * final.ampNoise,
+        band: noise * (o.threshold || 3)
       };
     }
 
@@ -1571,6 +1755,10 @@
      *
      * What comes out is the p-map; its spectrum carries peaks at
      * frequencies that depend on the resampling factor.
+     *
+     * WHAT IT CAN SEE: a picture that was enlarged as a whole and
+     * then kept lossless. A reduction leaves little, and a JPEG
+     * save after the enlargement mostly buries the trace.
      *
      * THE TRAP: JPEG's own 8x8 block structure produces peaks at
      * multiples of 1/8 in exactly the same spectrum. Without
@@ -1605,79 +1793,110 @@
       return out;
     }
 
-    /* Radial spectrum of the p-map, with the JPEG frequencies
-       masked out. Full 2D FFT is not needed: the periodicity of
-       interest is visible in the 1D spectra of the row and column
-       means, which is where a uniform scaling puts it, and that is
-       an O(n log n) the browser does not notice. */
+    /* Magnitude spectrum of a real signal. Full 2D FFT is not
+       needed: the periodicity of interest is visible in the 1D
+       spectra of the row and column means, which is where a
+       uniform scaling puts it. Direct DFT with a cosine table; n
+       is one image side, so a few million table reads. */
     function dft1d(signal) {
       const n = signal.length;
       const mag = new Float32Array(n >> 1);
-      // Direct DFT. n here is a few hundred at most (one value per
-      // row or column of the image), so the O(n^2) is a few tens
-      // of thousands of operations, not worth an FFT.
+      const cos = new Float64Array(n), sin = new Float64Array(n);
+      for (let t = 0; t < n; t++) {
+        cos[t] = Math.cos((2 * Math.PI * t) / n);
+        sin[t] = Math.sin((2 * Math.PI * t) / n);
+      }
       for (let k = 1; k < (n >> 1); k++) {
-        let re = 0, im = 0;
-        const c = (-2 * Math.PI * k) / n;
+        let re = 0, im = 0, j = 0;
         for (let t = 0; t < n; t++) {
-          re += signal[t] * Math.cos(c * t);
-          im += signal[t] * Math.sin(c * t);
+          re += signal[t] * cos[j];
+          im += signal[t] * sin[j];
+          j += k; if (j >= n) j -= n;
         }
         mag[k] = Math.sqrt(re * re + im * im) / n;
       }
       return mag;
     }
 
-    /* Is there a periodic peak that is NOT a JPEG block harmonic?
+    /* Peak over local background from which on the tab speaks of
+       an enlargement. Set on 22 pictures and checked on 39
+       others. Unscaled and lossless, all 61 stay below 7, and
+       saved once as a JPEG (quality 30 to 90) below 12. Enlarged
+       by 1.4 to 1.9 all of them pass 20, by 1.2 to 1.25 nearly
+       all, by 1.1 or by 3 only some.
      *
-     * Returns the strongest such peak with its frequency and how
-     * far above the local median of the spectrum it stands. The
-     * masking of k/8 is what separates "this was resampled" from
-     * "this is a JPEG", and without it the answer is always the
-     * latter. */
-    function resamplingPeak(map, w, h, opts) {
-      const o = opts || {};
-      const maskJpeg = o.maskJpeg !== false;
-      // Column means and row means of the p-map, mean-removed.
-      const col = new Float32Array(w), row = new Float32Array(h);
+     * What does pass without an edit: a drawn dot pattern, and a
+     * phone photo that the camera itself had enlarged. */
+    const RESAMPLE_LIMIT = 20;
+    // Longest period that counts, as a frequency (12.5 px).
+    const RESAMPLE_FMIN = 0.08;
+
+    /* Spectra of the column and row means of the p-map. The
+       length is cut to a multiple of 8, so the JPEG harmonics fall
+       on single bins, and a Hann window keeps the picture's own
+       layout at the low end instead of smearing it upwards. */
+    function resampleSpectra(map, w, h) {
+      const col = new Float64Array(Math.max(0, w - 2)), row = new Float64Array(Math.max(0, h - 2));
       for (let y = 1; y < h - 1; y++) {
         for (let x = 1; x < w - 1; x++) {
           const v = map[y * w + x];
-          col[x] += v; row[y] += v;
+          col[x - 1] += v; row[y - 1] += v;
         }
       }
-      const demean = (a, n, div) => {
-        let m = 0;
-        for (let i = 0; i < n; i++) { a[i] /= div; m += a[i]; }
-        m /= n;
-        for (let i = 0; i < n; i++) a[i] -= m;
-        return a;
+      const spectrum = (a, div) => {
+        const n = a.length & ~7;
+        let mean = 0;
+        for (let i = 0; i < n; i++) mean += a[i];
+        mean /= Math.max(1, n);
+        const s = new Float64Array(n);
+        for (let i = 0; i < n; i++) {
+          s[i] = ((a[i] - mean) / div) * (0.5 - 0.5 * Math.cos((2 * Math.PI * (i + 0.5)) / n));
+        }
+        return { n, mag: dft1d(s) };
       };
-      demean(col, w, Math.max(1, h - 2));
-      demean(row, h, Math.max(1, w - 2));
+      return { x: spectrum(col, Math.max(1, h - 2)), y: spectrum(row, Math.max(1, w - 2)) };
+    }
 
-      const analyse = (sig, n, axis) => {
-        const mag = dft1d(sig);
+    /* Is there a periodic peak that is NOT a JPEG block harmonic?
+     *
+     * Returns the strongest such peak with its frequency and how
+     * far it stands above the median of its neighbourhood in the
+     * spectrum. Two things keep it honest:
+     *
+     * - Only periods up to 12.5 pixels count. The first version
+     *   searched from two cycles per picture, so a bright sky over
+     *   dark ground read as "a period of 255 px, 43 times the
+     *   background, scaled after capture". That was the layout of
+     *   an untouched phone photo.
+     * - The background is local. The spectrum of a picture falls
+     *   steeply, and one median over all of it makes every low
+     *   frequency look like a peak. */
+    function resamplingPeak(map, w, h, opts) {
+      const o = opts || {};
+      const maskJpeg = o.maskJpeg !== false;
+      const spectra = o.spectra || resampleSpectra(map, w, h);
+      const analyse = (axis) => {
+        const { n, mag } = spectra[axis];
         const half = mag.length;
-        // Robust background: median of the whole spectrum.
-        const sorted = Array.from(mag.slice(1)).sort((a, b) => a - b);
-        const med = sorted.length ? sorted[sorted.length >> 1] : 0;
+        // Too short a side has no spectrum worth reading.
+        if (n < 128) return null;
         let best = null;
-        for (let k = 2; k < half - 1; k++) {
+        for (let k = Math.max(2, Math.ceil(RESAMPLE_FMIN * n)); k < half - 1; k++) {
           const f = k / n;                       // cycles per pixel
-          if (maskJpeg) {
-            // Mask a neighbourhood of every multiple of 1/8.
-            const nearest = Math.round(f * 8) / 8;
-            if (nearest > 0 && Math.abs(f - nearest) < 1.2 / n) continue;
-          }
+          /* Sixteenths, not eighths: with halved colour a JPEG
+             works in units of 16 pixels, and below quality 75
+             that left peaks at 3/16 up to 19 times the background.
+             The window spreads a harmonic over its neighbours, so
+             the mask is three bins wide on each side. */
+          if (maskJpeg && Math.abs(f - Math.round(f * 16) / 16) < 3.5 / n) continue;
           if (!(mag[k] >= mag[k - 1] && mag[k] >= mag[k + 1])) continue;
-          const ratio = med > 0 ? mag[k] / med : 0;
+          const near = mag.slice(Math.max(1, k - 48), Math.min(half, k + 49)).sort();
+          const ratio = mag[k] / Math.max(near[near.length >> 1], 1e-6);
           if (!best || ratio > best.ratio) best = { axis, k, frequency: f, ratio, magnitude: mag[k] };
         }
         return best;
       };
-
-      const bx = analyse(col, w, 'x'), by = analyse(row, h, 'y');
+      const bx = analyse('x'), by = analyse('y');
       const best = (!bx) ? by : (!by) ? bx : (bx.ratio >= by.ratio ? bx : by);
       return { x: bx, y: by, best };
     }
@@ -1733,18 +1952,30 @@
       return { data: out, tx, ty, tile: t };
     }
 
+    /* Below this range over all qualities a tile says nothing.
+       In a black or perfectly smooth tile every quality fits
+       almost equally well, and the normalisation blows the
+       remaining rounding up to full scale: a dark corner of an
+       untouched photo came out as one connected block at quality
+       40. Measured on photos saved once: below 2 (mean squared
+       grey levels) half the tiles name a wrong quality, above it
+       about one in twenty. */
+    const GHOST_MIN_RANGE = 2;
+
     /* Given the stack of per-q tile differences, Farid's
        normalisation. `stack` is an array of Float32Array, one per
        quality, all the same length. Returns one normalised map per
-       quality plus, per tile, which q minimised it. */
+       quality plus, per tile, which q minimised it and whether the
+       tile has anything to say (`keep`). */
     function ghostNormalise(stack) {
       const q = stack.length;
-      if (!q) return { maps: [], argmin: new Int8Array(0), range: new Float32Array(0) };
+      if (!q) return { maps: [], argmin: new Int8Array(0), range: new Float32Array(0), keep: new Uint8Array(0) };
       const n = stack[0].length;
       const maps = [];
       for (let i = 0; i < q; i++) maps.push(new Float32Array(n));
       const argmin = new Int8Array(n);
       const range = new Float32Array(n);
+      const keep = new Uint8Array(n);
       for (let k = 0; k < n; k++) {
         let lo = Infinity, hi = -Infinity, ai = 0;
         for (let i = 0; i < q; i++) {
@@ -1755,11 +1986,12 @@
         const span = hi - lo;
         argmin[k] = ai;
         range[k] = span;
+        keep[k] = span >= GHOST_MIN_RANGE ? 1 : 0;
         for (let i = 0; i < q; i++) {
           maps[i][k] = span > 1e-9 ? (stack[i][k] - lo) / span : 0;
         }
       }
-      return { maps, argmin, range };
+      return { maps, argmin, range, keep };
     }
 
     /* ELA scaling. The common implementations divide by the
@@ -1877,6 +2109,46 @@
       return { out, lo, hi, span };
     }
 
+    /* ---------------- laying a map over the picture ----------------
+     *
+     * Every map says how many picture pixels one of its tiles
+     * covers (`px`). Pixels to the right of or below the last whole
+     * tile were not measured. Stretching the tiles over them moved
+     * the colours by up to 100 pixels at the right edge. */
+
+    // The tile under a pixel, or -1 where nothing was measured.
+    function tileAt(m, x, y) {
+      const i = Math.floor(x / m.px), j = Math.floor(y / m.px);
+      return i >= 0 && j >= 0 && i < m.tx && j < m.ty ? j * m.tx + i : -1;
+    }
+
+    /* Composite a map over the picture into `d`. A tile that
+       could not be measured is NOT blended like a coloured one:
+       its grey comes from the picture underneath, so mixing it
+       with the picture again gives back the untouched photograph
+       and looks like a hole in the map. It is written directly,
+       desaturated and darkened, in both modes. */
+    function compositeMap(d, src, w, h, m, ramp, mapOnly) {
+      const a = mapOnly ? 1 : 0.62, b = 1 - a;
+      const cols = new Int32Array(w);
+      for (let x = 0; x < w; x++) cols[x] = Math.min(m.tx, Math.floor(x / m.px));
+      for (let y = 0; y < h; y++) {
+        const j = Math.floor(y / m.px);
+        for (let x = 0; x < w; x++) {
+          const p = (y * w + x) * 4;
+          const k = j < m.ty && cols[x] < m.tx ? j * m.tx + cols[x] : -1;
+          d[p + 3] = 255;
+          if (k < 0 || (m.keep && !m.keep[k])) {
+            d[p] = d[p + 1] = d[p + 2] = (0.299 * src[p] + 0.587 * src[p + 1] + 0.114 * src[p + 2]) * 0.45 + 28;
+            continue;
+          }
+          const c = m.kind === 'rgb' ? m.rgb : ramp, q = (m.kind === 'rgb' ? k : m.bytes[k]) * 3;
+          d[p] = c[q] * a + src[p] * b;
+          d[p + 1] = c[q + 1] * a + src[p + 1] * b;
+          d[p + 2] = c[q + 2] * a + src[p + 2] * b;
+        }
+      }
+    }
 
     /* One namespace for the app and for the Node tests. The
        test suite pulls this block out of the HTML by its id
@@ -1885,14 +2157,17 @@
     globalThis.PFCore = {
       // container
       parseJpeg, describeJpeg, subsamplingLabel, ijgQuality, ijgTable,
+      exifOrientation, withoutOrientation, fileKind,
+      // which pixels, and where they are on screen
+      centreCrop, makeView, viewToImage, tileAt, compositeMap,
       IJG_LUMA, IJG_CHROMA, ZIGZAG,
       // shared kernel
       lumaOf, crossDifference,
       // maps
-      blockGridMap, haarHH, noiseMap, noiseSelection, tileStats,
+      blockGridMap, gridVerdict, haarHH, noiseMap, noiseSelection, tileStats,
       estimateQuantTable, compareTables, qualifiesForEstimate, dct8x8, blockDct,
       log10ProbSumBelow, estimateStep,
-      pMap, resamplingPeak, dft1d,
+      pMap, resampleSpectra, resamplingPeak, dft1d, RESAMPLE_LIMIT, GHOST_MIN_RANGE,
       tileMsd, ghostNormalise, percentile,
       // profile
       lineProfile, analyseProfile, asls, madSigma, detectPeaks,
@@ -1913,14 +2188,16 @@
     const html = htm.bind(React.createElement);
     const C = PFCore;
 
-    /* Desktop is the target device, so the backstop is
-       generous: the quantisation estimator is the expensive
-       map and it is linear in the number of blocks, about 60
-       ms per megapixel measured. Eight megapixels of working
-       buffer keeps a 12 MP phone photo usable while bounding
-       the ghost stack, which is the one map whose cost is
-       thirteen encodes of the whole picture. */
+    /* The most pixels that are measured. The quantisation
+       estimator is linear in the number of blocks, about 60 ms
+       per megapixel, and the ghosts encode the whole buffer
+       twelve times. A larger photo is not scaled down: the middle
+       of it is measured in original pixels (centreCrop). */
     const WORK_LIMIT = 8000000;
+    // The whole picture around that part is only for looking at.
+    const SCREEN_LIMIT = 4000000;
+
+    const message = (e) => String(e && e.message ? e.message : e);
 
     const TABS = [
       { id: 'container', label: 'Container' },
@@ -1962,13 +2239,12 @@
       });
     }
 
-    function fitCanvas(src, w, h, cap) {
-      const scale = Math.min(1, Math.sqrt(cap / (w * h)));
-      const cw = Math.max(1, Math.round(w * scale));
-      const ch = Math.max(1, Math.round(h * scale));
+    /* Draw the part (x, y, w, h) of a picture into a canvas of
+       cw x ch pixels. */
+    function cutCanvas(src, x, y, w, h, cw, ch) {
       const cv = document.createElement('canvas');
       cv.width = cw; cv.height = ch;
-      cv.getContext('2d', { willReadFrequently: true }).drawImage(src, 0, 0, cw, ch);
+      cv.getContext('2d', { willReadFrequently: true }).drawImage(src, x, y, w, h, 0, 0, cw, ch);
       return cv;
     }
 
@@ -2004,6 +2280,14 @@
         </div>`;
     }
 
+    // A result next to a control that has moved since.
+    function Stale({ when, button }) {
+      return when ? html`
+        <div className="pf-note warn">
+          A setting changed after this result was computed. Press "${button}" to update it.
+        </div>` : null;
+    }
+
     /* A quantisation table as an 8x8 grid. `marks` colours the
        cells the comparison actually tested, so agreement and
        contradiction are visible as a shape rather than as a
@@ -2031,7 +2315,7 @@
 
     function App() {
       const [tab, setTab] = useState('container');
-      const [img, setImg] = useState(null);          // { canvas, data, w, h, name, bytes, full }
+      const [img, setImg] = useState(null);          // see load()
       const [error, setError] = useState('');
       const [dragOver, setDragOver] = useState(false);
       const [overlay, setOverlay] = useState('blend');
@@ -2053,12 +2337,12 @@
       const [profWidth, setProfWidth] = useState(16);
       const [profChannel, setProfChannel] = useState('green');
       const [profLinear, setProfLinear] = useState(true);
-      const [profFeature, setProfFeature] = useState(2);
+      const [profFeature, setProfFeature] = useState(4.5);  // full width at half height
       const [profThreshold, setProfThreshold] = useState(3);
       const [profPolarity, setProfPolarity] = useState('dark');
       const [maskJpeg, setMaskJpeg] = useState(true);
       const [ghostLo, setGhostLo] = useState(30);
-      const [ghostHi, setGhostHi] = useState(90);
+      const [ghostHi, setGhostHi] = useState(85);
       const [ghostStep, setGhostStep] = useState(5);
       const ghostCount = Math.max(0, Math.floor((ghostHi - ghostLo) / ghostStep) + 1);
       const [ghostQ, setGhostQ] = useState(0);       // index into the stack
@@ -2075,38 +2359,75 @@
       const [profile, setProfile] = useState(null);
       const [line, setLine] = useState(null);        // { a:{x,y}, b:{x,y} } in image pixels
       const [dragPoint, setDragPoint] = useState(null);
+      const [plotTick, setPlotTick] = useState(0);   // skin or window width changed
 
       const canvasRef = useRef(null);
       const plotRef = useRef(null);
       const fileRef = useRef(null);
       const lumaRef = useRef(null);
       const crossRef = useRef(null);
+      const workRef = useRef(null);
+      /* Counts the pictures. A calculation that started on an
+         earlier one must not write its result next to the new
+         one, and of two files chosen in quick succession the
+         later choice wins, however long each takes to decode. */
+      const seqRef = useRef(0);
 
       /* ---------------- loading ---------------- */
 
       const load = useCallback(async (file) => {
         if (!file) return;
+        const seq = ++seqRef.current;
         setError(''); setBusy('Decoding');
         try {
           const bytes = new Uint8Array(await file.arrayBuffer());
-          const bmp = await decode(file);
-          const w = bmp.width || bmp.naturalWidth, h = bmp.height || bmp.naturalHeight;
-          const cv = fitCanvas(bmp, w, h, WORK_LIMIT);
-          const ctx = cv.getContext('2d', { willReadFrequently: true });
-          const data = ctx.getImageData(0, 0, cv.width, cv.height);
+          // Pixels as stored, not turned upright: see exifOrientation.
+          const exif = C.exifOrientation(bytes);
+          const stored = C.withoutOrientation(bytes);
+          const bmp = await decode(stored === bytes ? file : new Blob([stored], { type: 'image/jpeg' }));
+          if (seq !== seqRef.current) { if (bmp.close) bmp.close(); return; }
+          const fullW = bmp.width || bmp.naturalWidth, fullH = bmp.height || bmp.naturalHeight;
+          const crop = C.centreCrop(fullW, fullH, WORK_LIMIT);
+          const cv = cutCanvas(bmp, crop.x, crop.y, crop.w, crop.h, crop.w, crop.h);
+          const data = cv.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, crop.w, crop.h);
+          const scale = crop.cropped ? Math.min(1, Math.sqrt(SCREEN_LIMIT / (fullW * fullH))) : 1;
+          const view = C.makeView(fullW, fullH, crop, exif ? exif.value : 1, scale);
+          // The whole picture, reduced, as surroundings of the frame.
+          const around = crop.cropped
+            ? cutCanvas(bmp, 0, 0, fullW, fullH, Math.max(1, Math.round(fullW * scale)), Math.max(1, Math.round(fullH * scale)))
+            : null;
           if (bmp.close) bmp.close();
-          lumaRef.current = null; crossRef.current = null;
+          lumaRef.current = null; crossRef.current = null; workRef.current = null;
           setImg({
-            canvas: cv, data, w: cv.width, h: cv.height,
-            name: file.name, bytes, fullW: w, fullH: h,
-            scaled: cv.width !== w || cv.height !== h
+            canvas: cv, data, w: crop.w, h: crop.h, view, around,
+            name: file.name, kind: C.fileKind(bytes), fullW, fullH, cropped: crop.cropped,
+            turned: !!exif && exif.value > 1 && exif.value <= 8
           });
           setContainer(C.describeJpeg(bytes));
           setGrid(null); setQuant(null); setNoise(null); setResample(null);
-          setGhost(null); setProfile(null); setLine(null);
+          setGhost(null); setProfile(null); setLine(null); setHoverInfo(null);
         } catch (e) {
-          setError(String(e && e.message ? e.message : e));
-        } finally { setBusy(''); }
+          if (seq === seqRef.current) setError('This file could not be opened as an image (' + message(e) + ').');
+        } finally { if (seq === seqRef.current) setBusy(''); }
+      }, []);
+
+      // Clearing the input makes choosing the same file again work.
+      const onPick = (e) => {
+        const f = e.target.files && e.target.files[0];
+        e.target.value = '';
+        load(f);
+      };
+
+      /* One calculation. Errors land on the page and always free
+         the buttons again. */
+      const task = useCallback((label, fn) => {
+        const seq = seqRef.current;
+        setError(''); setBusy(label);
+        setTimeout(() => {
+          if (seq !== seqRef.current) return;
+          try { fn(); } catch (e) { setError(label + ' failed: ' + message(e)); }
+          setBusy('');
+        }, 0);
       }, []);
 
       const lumaOf = useCallback(() => {
@@ -2125,63 +2446,60 @@
       }, [img, lumaOf]);
 
       /* ---------------- the maps ----------------
-         Each returns the shape the painter understands:
-         { tx, ty, bytes (0..255 per tile), keep, kind }. The
-         painter does not know which map it is drawing, which
-         is what keeps the overlay modes in one place. */
+         Each is computed on demand and kept. activeMap below
+         turns the current one into the shape the painter
+         understands. */
 
       const runGrid = useCallback(() => {
         if (!img) return;
-        setBusy('Block grid');
-        setTimeout(() => {
+        task('Block grid', () => {
           const cr = crossOf();
-          const g = C.blockGridMap(cr.data, cr.w, cr.h, gridTile);
-          setGrid(g);
-          setBusy('');
-        }, 0);
-      }, [img, crossOf, gridTile]);
+          setGrid(C.blockGridMap(cr.data, cr.w, cr.h, gridTile));
+        });
+      }, [img, crossOf, gridTile, task]);
 
       const runNoise = useCallback(() => {
         if (!img) return;
-        setBusy('Noise');
-        setTimeout(() => {
-          const m = C.noiseMap(lumaOf(), img.w, img.h, { tile: noiseTile });
-          const sel = C.noiseSelection(m, { textureMax, varianceMin: 2.5 });
-          setNoise({ map: m, sel });
-          setBusy('');
-        }, 0);
-      }, [img, lumaOf, noiseTile, textureMax]);
+        task('Noise', () => setNoise({ map: C.noiseMap(lumaOf(), img.w, img.h, { tile: noiseTile }) }));
+      }, [img, lumaOf, noiseTile, task]);
+
+      // Which tiles count is cheap to decide, so the texture
+      // limit acts at once.
+      const noiseSel = useMemo(
+        () => (noise ? C.noiseSelection(noise.map, { textureMax, varianceMin: 2.5 }) : null),
+        [noise, textureMax]);
 
       const runQuant = useCallback(() => {
         if (!img) return;
-        setBusy('Quantization');
-        setTimeout(() => {
-          const cr = crossOf();
-          const g = grid || C.blockGridMap(cr.data, cr.w, cr.h, gridTile);
-          if (!grid) setGrid(g);
+        task('Quantization', () => {
+          let g = grid;
+          if (!g || g.tile !== gridTile) {
+            const cr = crossOf();
+            g = C.blockGridMap(cr.data, cr.w, cr.h, gridTile);
+            setGrid(g);
+          }
+          const set = [qMax, blockStep, gridTile].join();
           const q = C.qualifiesForEstimate(g);
-          if (!q.ok) { setQuant({ blocked: q.reason }); setBusy(''); return; }
+          if (!q.ok) { setQuant({ blocked: q.reason, set }); return; }
           const est = C.estimateQuantTable(lumaOf(), img.w, img.h, {
-            originX: g.originX % 8, originY: g.originY % 8, qMax, blockStep
+            originX: g.originX, originY: g.originY, qMax, blockStep
           });
-          const header = container && container.tables && container.tables.length
-            ? container.tables[0].values : null;
-          const cmp = C.compareTables(est.table, header, { zone: qZone });
-          setQuant({ est, header, cmp, origin: [g.originX % 8, g.originY % 8] });
-          setBusy('');
-        }, 0);
-      }, [img, crossOf, lumaOf, grid, gridTile, qMax, blockStep, container, qZone]);
+          const header = container && container.tables.length ? container.tables[0].values : null;
+          setQuant({ est, header, set });
+        });
+      }, [img, crossOf, lumaOf, grid, gridTile, qMax, blockStep, container, task]);
 
+      // Both readings at once, so the mask switch needs no second run.
       const runResample = useCallback(() => {
         if (!img) return;
-        setBusy('Resampling');
-        setTimeout(() => {
-          const m = C.pMap(lumaOf(), img.w, img.h, {});
-          const r = C.resamplingPeak(m, img.w, img.h, { maskJpeg });
-          setResample({ peak: r, map: m });
-          setBusy('');
-        }, 0);
-      }, [img, lumaOf, maskJpeg]);
+        task('Resampling', () => {
+          const spectra = C.resampleSpectra(C.pMap(lumaOf(), img.w, img.h, {}), img.w, img.h);
+          setResample({
+            masked: C.resamplingPeak(null, img.w, img.h, { spectra }).best,
+            bare: C.resamplingPeak(null, img.w, img.h, { spectra, maskJpeg: false }).best
+          });
+        });
+      }, [img, lumaOf, task]);
 
       /* Ghosts: the one map that has to encode. Every quality
          must be present before any of them can be shown,
@@ -2191,32 +2509,33 @@
         const qs = [];
         for (let q = ghostLo; q <= ghostHi; q += ghostStep) qs.push(q);
         if (!qs.length) return;
-        setBusy('Ghosts 0/' + qs.length);
-        const stack = [];
-        let tx = 0, ty = 0;
-        const src = img.data.data;
-        for (let i = 0; i < qs.length; i++) {
-          setBusy('Ghosts ' + (i + 1) + '/' + qs.length);
-          const blob = await new Promise((res) => img.canvas.toBlob(res, 'image/jpeg', qs[i] / 100));
-          if (!blob) continue;
-          const bmp = await decode(blob);
-          const cv = document.createElement('canvas');
-          cv.width = img.w; cv.height = img.h;
-          cv.getContext('2d').drawImage(bmp, 0, 0);
-          if (bmp.close) bmp.close();
-          const re = cv.getContext('2d').getImageData(0, 0, img.w, img.h).data;
-          const d = C.tileMsd(src, re, img.w, img.h, 16);
-          tx = d.tx; ty = d.ty;
-          stack.push(d.data);
-          // Let the browser breathe: thirteen encodes of a
-          // large picture otherwise freeze the tab entirely
-          // and the progress text never paints.
-          await new Promise((r) => setTimeout(r, 0));
-        }
-        const norm = C.ghostNormalise(stack);
-        setGhost({ qs, tx, ty, norm, stack });
-        setGhostQ(0);
-        setBusy('');
+        const seq = seqRef.current;
+        setError('');
+        try {
+          const stack = [];
+          let tx = 0, ty = 0;
+          for (let i = 0; i < qs.length; i++) {
+            setBusy('Ghosts ' + (i + 1) + '/' + qs.length);
+            const blob = await new Promise((res) => img.canvas.toBlob(res, 'image/jpeg', qs[i] / 100));
+            if (!blob) throw new Error('the browser could not encode the image at quality ' + qs[i]);
+            const bmp = await decode(blob);
+            const cv = cutCanvas(bmp, 0, 0, img.w, img.h, img.w, img.h);
+            if (bmp.close) bmp.close();
+            const re = cv.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, img.w, img.h).data;
+            const d = C.tileMsd(img.data.data, re, img.w, img.h, 16);
+            tx = d.tx; ty = d.ty;
+            stack.push(d.data);
+            // Let the browser breathe: a dozen encodes of a
+            // large picture otherwise freeze the tab entirely
+            // and the progress text never paints.
+            await new Promise((r) => setTimeout(r, 0));
+            if (seq !== seqRef.current) return;
+          }
+          setGhost({ qs, tx, ty, norm: C.ghostNormalise(stack), set: [ghostLo, ghostHi, ghostStep].join() });
+          setGhostQ(0);
+        } catch (e) {
+          if (seq === seqRef.current) setError('Ghosts failed: ' + message(e));
+        } finally { if (seq === seqRef.current) setBusy(''); }
       }, [img, ghostLo, ghostHi, ghostStep]);
 
       /* ---------------- line profile ---------------- */
@@ -2228,7 +2547,7 @@
         });
         if (!pr.n) { setProfile(null); return; }
         const an = C.analyseProfile(pr.values, {
-          polarity: profPolarity, featureWidth: profFeature, threshold: profThreshold
+          polarity: profPolarity, featureWidth: profFeature / 2.355, threshold: profThreshold
         });
         setProfile(an ? { pr, an } : null);
       }, [img, line, profWidth, profChannel, profLinear, profPolarity, profFeature, profThreshold]);
@@ -2256,13 +2575,14 @@
           for (let k = 0; k < n; k++) {
             const cc = C.originColor((grid.gx[k] + grid.gy[k]) & 7);
             rgb[k * 3] = cc[0]; rgb[k * 3 + 1] = cc[1]; rgb[k * 3 + 2] = cc[2];
-            keep[k] = grid.strength[k] > 0.18 && grid.votes[k] >= 8 ? 1 : 0;
+            keep[k] = grid.sure[k];
           }
-          return { tx: grid.tx, ty: grid.ty, rgb, keep, kind: 'rgb' };
+          return { tx: grid.tx, ty: grid.ty, px: grid.tile, rgb, keep, kind: 'rgb' };
         }
         if (tab === 'noise' && noise) {
-          const s = C.scaleMap(noise.map.sigma, noise.sel.keep, 0.02, 0.98);
-          return { tx: noise.map.tx, ty: noise.map.ty, bytes: s.out, keep: noise.sel.keep, kind: 'ramp', scale: s };
+          const s = C.scaleMap(noise.map.sigma, noiseSel.keep, 0.02, 0.98);
+          // The noise plane has half the picture's resolution.
+          return { tx: noise.map.tx, ty: noise.map.ty, px: noise.map.tile * 2, bytes: s.out, keep: noiseSel.keep, kind: 'ramp' };
         }
         if (tab === 'ghost' && ghost && ghost.norm.maps.length) {
           const i = Math.min(ghost.norm.maps.length - 1, Math.max(0, ghostQ));
@@ -2273,69 +2593,55 @@
           // display: bright means "this region looks like it
           // was compressed here".
           for (let k = 0; k < m.length; k++) bytes[k] = Math.max(0, Math.min(255, Math.round((1 - m[k]) * 255)));
-          return { tx: ghost.tx, ty: ghost.ty, bytes, keep: null, kind: 'ramp' };
+          return { tx: ghost.tx, ty: ghost.ty, px: 16, bytes, keep: ghost.norm.keep, kind: 'ramp' };
         }
         return null;
-      }, [img, tab, grid, noise, ghost, ghostQ, compare, overlay]);
+      }, [img, tab, grid, noise, noiseSel, ghost, ghostQ, compare, overlay]);
 
       const paint = useCallback(() => {
         const cv = canvasRef.current;
         if (!cv || !img) return;
-        if (cv.width !== img.w || cv.height !== img.h) { cv.width = img.w; cv.height = img.h; }
+        const V = img.view, m = V.m;
+        if (cv.width !== V.w || cv.height !== V.h) { cv.width = V.w; cv.height = V.h; }
         const ctx = cv.getContext('2d');
-        ctx.putImageData(img.data, 0, 0);
 
-        const m = activeMap;
-        if (m) {
-          const out = ctx.getImageData(0, 0, img.w, img.h);
-          const d = out.data;
-          const src = img.data.data;
-          const sx = m.tx / img.w, sy = m.ty / img.h;
-          const showMap = overlay === 'map';
-          for (let y = 0; y < img.h; y++) {
-            const ty = Math.min(m.ty - 1, (y * sy) | 0);
-            for (let x = 0; x < img.w; x++) {
-              const k = ty * m.tx + Math.min(m.tx - 1, (x * sx) | 0);
-              const p = (y * img.w + x) * 4;
-              /* A tile that could not be measured is NOT blended
-                 like a coloured one.
-               *
-                 Its grey is already derived from the picture
-                 underneath, so running it through the same
-                 0.62/0.38 mix blends the image with itself and
-                 the tile comes out looking exactly like the
-                 untouched photograph: in Blend mode the map then
-                 appears to have transparent holes in it, which
-                 reads as a rendering fault rather than as "no
-                 statement here".
-               *
-                 So the unmeasurable tile is written directly in
-                 both modes, desaturated and darkened enough to
-                 stay visibly different from both the map and the
-                 original. */
-              if (m.keep && !m.keep[k]) {
-                const l = (0.299 * src[p] + 0.587 * src[p + 1] + 0.114 * src[p + 2]) * 0.45 + 28;
-                d[p] = l; d[p + 1] = l; d[p + 2] = l;
-                d[p + 3] = 255;
-                continue;
-              }
-              let r, g, b;
-              if (m.kind === 'rgb') {
-                r = m.rgb[k * 3]; g = m.rgb[k * 3 + 1]; b = m.rgb[k * 3 + 2];
-              } else {
-                const v = m.bytes[k];
-                r = rampBytes[v * 3]; g = rampBytes[v * 3 + 1]; b = rampBytes[v * 3 + 2];
-              }
-              if (showMap) { d[p] = r; d[p + 1] = g; d[p + 2] = b; }
-              else {
-                d[p] = r * 0.62 + src[p] * 0.38;
-                d[p + 1] = g * 0.62 + src[p + 1] * 0.38;
-                d[p + 2] = b * 0.62 + src[p + 2] * 0.38;
-              }
-              d[p + 3] = 255;
-            }
-          }
-          ctx.putImageData(out, 0, 0);
+        // The measured pixels with the map over them, off screen
+        // and in the orientation they are stored in. Kept until
+        // one of its inputs changes: while the profile line is
+        // being dragged, only the line has to be redrawn.
+        const old = workRef.current;
+        if (!old || old.img !== img || old.map !== activeMap || old.ramp !== rampBytes || old.overlay !== overlay) {
+          const wc = old && old.img === img ? old.cv : document.createElement('canvas');
+          if (wc.width !== img.w || wc.height !== img.h) { wc.width = img.w; wc.height = img.h; }
+          const wctx = wc.getContext('2d');
+          if (activeMap) {
+            const out = wctx.createImageData(img.w, img.h);
+            C.compositeMap(out.data, img.data.data, img.w, img.h, activeMap, rampBytes, overlay === 'map');
+            wctx.putImageData(out, 0, 0);
+          } else wctx.putImageData(img.data, 0, 0);
+          workRef.current = { cv: wc, img, map: activeMap, ramp: rampBytes, overlay };
+        }
+
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, V.w, V.h);
+        const px = 1 / V.scale;                  // one screen pixel in image pixels
+        if (img.around) {
+          const f = V.full;
+          ctx.setTransform(f[0] * px, f[1] * px, f[2] * px, f[3] * px, f[4], f[5]);
+          ctx.drawImage(img.around, 0, 0);
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.fillStyle = 'rgba(0,0,0,0.5)';
+          ctx.fillRect(0, 0, V.w, V.h);
+        }
+        // From here on everything is drawn in image pixels.
+        ctx.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
+        ctx.drawImage(workRef.current.cv, 0, 0);
+        if (img.around) {
+          const lw = Math.max(1, V.w / 600) * px;
+          ctx.lineWidth = lw * 3; ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+          ctx.strokeRect(0, 0, img.w, img.h);
+          ctx.lineWidth = lw; ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+          ctx.strokeRect(0, 0, img.w, img.h);
         }
 
         /* The profile line belongs to the profile tab only. It
@@ -2344,7 +2650,7 @@
            noise or grid map just adds a white streak to a map
            that is trying to show something else. */
         if (line && tab === 'profile') {
-          const lw = Math.max(1, img.w / 600);
+          const lw = Math.max(1, V.w / 600) * px;
           ctx.lineWidth = lw * 3;
           ctx.strokeStyle = 'rgba(0,0,0,0.6)';
           ctx.beginPath(); ctx.moveTo(line.a.x, line.a.y); ctx.lineTo(line.b.x, line.b.y); ctx.stroke();
@@ -2393,7 +2699,7 @@
         const col = (n, f) => (css.getPropertyValue(n) || f).trim() || f;
         const ink = col('--tool-text', '#e2e8f0');
         const faint = col('--tool-faint', '#64748b');
-        const okc = col('--tool-ok-text', '#4ade80');
+        const mark = col('--tool-sig-info', '#38bdf8');
         if (!profile) {
           ctx.fillStyle = faint;
           ctx.font = (12 * dpr) + 'px system-ui, sans-serif';
@@ -2406,7 +2712,8 @@
         const pad = 26 * dpr;
         let lo = Infinity, hi = -Infinity;
         for (let i = 0; i < n; i++) { if (f[i] < lo) lo = f[i]; if (f[i] > hi) hi = f[i]; }
-        const band = profile.an.limit;
+        const band = profile.an.band;
+        for (const pk of profile.an.peaks) hi = Math.max(hi, pk.amplitude * 1.05);
         hi = Math.max(hi, band * 1.3); lo = Math.min(lo, -band * 1.3);
         const span = (hi - lo) || 1;
         const X = (i) => pad + (i / Math.max(1, n - 1)) * (W - pad * 1.4);
@@ -2426,9 +2733,9 @@
         ctx.stroke();
 
         for (const pk of profile.an.peaks) {
-          ctx.strokeStyle = okc; ctx.lineWidth = dpr;
+          ctx.strokeStyle = mark; ctx.lineWidth = dpr;
           ctx.beginPath(); ctx.moveTo(X(pk.index), Y(0)); ctx.lineTo(X(pk.index), Y(pk.amplitude)); ctx.stroke();
-          ctx.fillStyle = okc;
+          ctx.fillStyle = mark;
           ctx.font = (10 * dpr) + 'px system-ui, sans-serif';
           ctx.textAlign = 'center';
           ctx.fillText(pk.snr.toFixed(1) + 'x', X(pk.index), Y(pk.amplitude) - 4 * dpr);
@@ -2439,31 +2746,45 @@
         ctx.fillText('band = ' + profThreshold + ' x noise', pad, H - 8 * dpr);
         ctx.textAlign = 'right';
         ctx.fillText(Math.round(profile.pr.length) + ' px', W - pad * 0.4, H - 8 * dpr);
-      }, [profile, profThreshold, tab]);
+      }, [profile, profThreshold, tab, plotTick]);
+
+      useEffect(() => {
+        const bump = () => setPlotTick((n) => n + 1);
+        window.addEventListener('themechange', bump);
+        window.addEventListener('resize', bump);
+        return () => { window.removeEventListener('themechange', bump); window.removeEventListener('resize', bump); };
+      }, []);
 
       /* ---------------- pointer ---------------- */
 
       const toImage = (e) => {
         const cv = canvasRef.current;
         const r = cv.getBoundingClientRect();
+        const p = C.viewToImage(img.view,
+          ((e.clientX - r.left) / r.width) * img.view.w, ((e.clientY - r.top) / r.height) * img.view.h);
         return {
-          x: Math.max(0, Math.min(img.w - 1, ((e.clientX - r.left) / r.width) * img.w)),
-          y: Math.max(0, Math.min(img.h - 1, ((e.clientY - r.top) / r.height) * img.h))
+          x: p.x, y: p.y,
+          inside: p.x >= 0 && p.y >= 0 && p.x < img.w && p.y < img.h
         };
+      };
+      // Line ends stay on measured pixels.
+      const linePoint = (e) => {
+        const p = toImage(e);
+        return { x: Math.max(0, Math.min(img.w - 1, p.x)), y: Math.max(0, Math.min(img.h - 1, p.y)) };
       };
 
       const onDown = (e) => {
         if (!img) return;
         if (tab !== 'profile') return;
         e.currentTarget.setPointerCapture(e.pointerId);
-        const p = toImage(e);
+        const p = linePoint(e);
         setLine({ a: p, b: p });
         setDragPoint('b');
       };
       const onMove = (e) => {
         if (!img) return;
         if (dragPoint && tab === 'profile') {
-          const p = toImage(e);
+          const p = linePoint(e);
           setLine((L) => (L ? { a: L.a, b: p } : L));
           return;
         }
@@ -2473,29 +2794,48 @@
         const m = activeMap;
         if (!m || !noise || tab !== 'noise') { setHoverInfo(null); return; }
         const p = toImage(e);
-        const k = Math.min(noise.map.ty - 1, (p.y / img.h * noise.map.ty) | 0) * noise.map.tx
-          + Math.min(noise.map.tx - 1, (p.x / img.w * noise.map.tx) | 0);
-        setHoverInfo({
-          sigma: noise.map.sigma[k], texture: noise.map.texture[k], kept: !!noise.sel.keep[k]
+        const k = p.inside ? C.tileAt(m, p.x, p.y) : -1;
+        setHoverInfo(k < 0 ? null : {
+          sigma: noise.map.sigma[k], texture: noise.map.texture[k], kept: !!noiseSel.keep[k]
         });
       };
       const onUp = (e) => { setDragPoint(null); };
 
       useEffect(() => {
-        const down = (e) => { if (e.key === 'c' || e.key === 'C') setCompare(true); };
+        const down = (e) => { if ((e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey && !e.altKey) setCompare(true); };
         const up = (e) => { if (e.key === 'c' || e.key === 'C') setCompare(false); };
+        const off = () => setCompare(false);
         window.addEventListener('keydown', down);
         window.addEventListener('keyup', up);
-        return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); };
+        window.addEventListener('blur', off);
+        return () => {
+          window.removeEventListener('keydown', down); window.removeEventListener('keyup', up);
+          window.removeEventListener('blur', off);
+        };
       }, []);
 
       /* ---------------- drop zone ---------------- */
 
-      const onDrop = (e) => {
-        e.preventDefault(); setDragOver(false);
-        const f = e.dataTransfer.files && e.dataTransfer.files[0];
-        if (f) load(f);
-      };
+      /* On the whole window and with or without a picture: a file
+         dropped next to a target would otherwise be opened by the
+         browser in place of this page. */
+      useEffect(() => {
+        const over = (e) => { e.preventDefault(); setDragOver(true); };
+        const leave = (e) => { if (!e.relatedTarget) setDragOver(false); };
+        const drop = (e) => {
+          e.preventDefault(); setDragOver(false);
+          const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+          if (f) load(f);
+        };
+        window.addEventListener('dragover', over);
+        window.addEventListener('dragleave', leave);
+        window.addEventListener('drop', drop);
+        return () => {
+          window.removeEventListener('dragover', over);
+          window.removeEventListener('dragleave', leave);
+          window.removeEventListener('drop', drop);
+        };
+      }, [load]);
 
       if (!img) {
         return html`
@@ -2505,21 +2845,18 @@
               Load a photograph and lay maps over it that show traces the eye cannot see. Each map is
               arithmetic on the pixels. The maps show where the JPEG block grid sits, which
               quantization table the pixels remember, how the noise is distributed, and whether a
-              region was scaled. A line profile measures how far a faint feature rises above the noise
+              PNG was enlarged. A line profile measures how far a faint feature rises above the noise
               along a line you draw. The tool measures and shows the scale. It does not decide what
               the measurement means.
             </p>
             ${error ? html`<div className="pf-note warn">${error}</div>` : null}
             <div className=${'pf-drop' + (dragOver ? ' over' : '')}
-              onClick=${() => fileRef.current && fileRef.current.click()}
-              onDragOver=${(e) => { e.preventDefault(); setDragOver(true); }}
-              onDragLeave=${() => setDragOver(false)}
-              onDrop=${onDrop}>
+              onClick=${() => fileRef.current && fileRef.current.click()}>
               <strong>Drop an image here</strong>
               <span className="pf-drophint">or click to choose. JPEG, PNG and WebP. Nothing leaves your browser.</span>
             </div>
             <input ref=${fileRef} type="file" accept="image/*" style=${{ display: 'none' }}
-              onChange=${(e) => load(e.target.files && e.target.files[0])} />
+              onChange=${onPick} />
             <p className="pf-src">
               Most maps read only the last step of the compression history. The quantization
               estimate can sometimes see one save further back. The maps do not tell where the
@@ -2540,7 +2877,7 @@
           <h1 className="pf-h1">Pixel Forensics</h1>
           <p className="pf-sub">
             Each map is arithmetic on the pixels. None of them is a verdict. An empty map means
-            this one trace is absent. It does not mean nothing happened to the image.
+            this one trace was not found. It does not mean nothing happened to the image.
           </p>
           <div className="pf-bar">
             <div className="tabstrip" role="tablist">
@@ -2557,14 +2894,15 @@
               </button>
             </div>
             <input ref=${fileRef} type="file" accept="image/*" style=${{ display: 'none' }}
-              onChange=${(e) => load(e.target.files && e.target.files[0])} />
+              onChange=${onPick} />
           </div>
 
+          ${error ? html`<div className="pf-note warn" style=${{ marginBottom: 10 }}>${error}</div>` : null}
           <div className="pf-layout">
             <div className="pf-stage">
               <div className="pf-canvaswrap">
                 <canvas ref=${canvasRef}
-                  className=${'pf-canvas' + (busy ? ' busy' : '') + (tab === 'profile' ? ' pick' : '')}
+                  className=${'pf-canvas' + (busy ? ' busy' : '') + (tab === 'profile' ? ' pick' : '') + (dragOver ? ' over' : '')}
                   onPointerDown=${onDown} onPointerMove=${onMove} onPointerUp=${onUp}
                   onPointerLeave=${() => setHoverInfo(null)} />
               </div>
@@ -2585,12 +2923,18 @@
                 <span className="pf-spacer"></span>
                 ${busy ? html`<span className="pf-status">${busy}...</span>` : null}
               </div>
-              ${img.scaled ? html`
+              ${img.cropped ? html`
                 <p className="pf-hint">
-                  Working at ${img.w} x ${img.h} instead of ${img.fullW} x ${img.fullH}. The maps use
-                  these reduced pixels. The original block grid survives only if the scale factor is
-                  an integer. For the block grid and quantization tabs, load a smaller original
-                  instead of a large one that gets scaled down.
+                  This image has ${img.fullW} x ${img.fullH} pixels. The maps and the line profile use
+                  only the part inside the frame: the middle ${img.w} x ${img.h} pixels, at original
+                  size. Nothing outside the frame was measured. To test another part, cut it out
+                  without saving it as a JPEG again, and load it here as a PNG.
+                </p>` : null}
+              ${img.turned ? html`
+                <p className="pf-hint">
+                  The camera stored this photo turned or mirrored. The picture is shown upright, but
+                  the measurements use the stored pixels. Sizes, axes and the grid origin therefore
+                  refer to the stored picture.
                 </p>` : null}
               ${tab === 'profile' ? html`
                 <canvas ref=${plotRef} className="pf-plot" style=${{ marginTop: 10 }} />` : null}
@@ -2602,7 +2946,7 @@
           </div>
 
           <p className="pf-src">
-            Methods, in the order they are trusted: quantization tables inverted per Cogranne
+            Methods: quantization tables inverted per Cogranne
             (arXiv:1802.00992); block grid after Nikoukhah et al., IPOL 2020; the table estimated from
             pixels after Nikoukhah et al., IPOL 2022; noise per Donoho-Johnstone with the block
             selection of Gardella et al., IPOL 2024; resampling after Kirchner 2008; ghosts after
@@ -2634,7 +2978,7 @@
               <div className="pf-note info">
                 This file is not a JPEG, so it has no quantization header to read. The pixel maps
                 still work. A PNG can carry an earlier JPEG compression in its pixels, and the
-                "Block grid" tab finds it.
+                "Block grid" tab can find it.
               </div>
             </div>`;
         }
@@ -2653,17 +2997,19 @@
             <div className="ctl-sec">
               <p className="ctl-sec-h">Quantization table</p>
               ${c.standard ? html`
-                <div className="pf-note ok">
+                <div className="pf-note info">
                   The luma table is exactly a standard IJG table scaled to
                   <strong> quality ${c.quality}</strong>. The match is exact: all 64 entries
                   point to this one quality and no other. Ordinary libjpeg-style encoders write this
-                  table, and so do encoders that copy their tables.
+                  table, and so do encoders that copy their tables. The number describes the last
+                  save only.
                 </div>` : html`
                 <div className="pf-note info">
                   The luma table is <strong>not</strong> a scaled standard table: no single quality
-                  fits all 64 entries. This is a real finding. Cameras ship their own tables, and
-                  Photoshop uses its own twelve-step scale. At its last save, this file did not come
-                  from a plain libjpeg pipeline.
+                  fits all 64 entries. Many programs write tables of their own: cameras and phones,
+                  Photoshop with its twelve-step scale, and mozjpeg, which many websites use to shrink
+                  images. The table alone does not tell them apart, and it does not show that the image
+                  was edited.
                 </div>`}
               ${t0 ? html`<div className="pf-tables">
                 <${QuantTable} values=${t0.values} caption="Luma, as stored" />
@@ -2672,14 +3018,16 @@
             <div className="ctl-sec">
               <p className="ctl-sec-h">Reading it</p>
               <p className="pf-hint">
-                4:2:0 chroma almost always means a camera or a messenger recompression. 4:4:4 points
-                to an editor saving at high quality. ${c.app && c.app.length ? 'Application markers present: ' + c.app.map((a) => a.id || '?').filter(Boolean).join(', ') + '.' : 'No application markers.'}
+                4:2:0 chroma says little about the source. It is the default of the common JPEG
+                library, so cameras, messengers, websites and many editors all write it. 4:4:4 is
+                typical of an editor saving at high quality. ${c.app && c.app.length ? 'Application markers present: ' + c.app.map((a) => a.id || '?').filter(Boolean).join(', ') + '.' : 'No application markers.'}
               </p>
             </div>
           <//>`;
       }
 
       function panelGrid() {
+        const verdict = grid && C.gridVerdict(grid);
         return html`
           <${React.Fragment}>
             <div className="ctl-sec">
@@ -2687,9 +3035,10 @@
               <p className="pf-hint">
                 This map shows where the 8x8 JPEG block grid sits in each tile. JPEG compresses every
                 8x8 block separately, so block borders leave a regular seam. The map finds which of
-                the eight offsets these seams prefer. A tile with a different color has a different
-                grid origin. That is consistent with an inserted region. The same color does not
-                prove the same grid; see the note under the result.
+                the eight offsets these seams prefer. Only a connected area in one other color is
+                worth a closer look. It can come from a part that was pasted in, or from a photo
+                embedded in a screenshot. Single tiles in another color are chance, and untouched
+                images have them.
               </p>
               <${Slider} label="Tile size" value=${gridTile} min=${32} max=${192} step=${8}
                 onChange=${setGridTile} format=${(v) => v + ' px'}
@@ -2701,22 +3050,29 @@
             ${grid ? html`
               <div className="ctl-sec">
                 <p className="ctl-sec-h">Result</p>
+                <${Stale} when=${grid.tile !== gridTile} button="Compute" />
                 <div className="pf-figures">
                   <${Figure} value=${grid.originX + ', ' + grid.originY} caption="Grid origin" />
                   <${Figure} value=${(grid.consensus * 100).toFixed(0) + '%'} caption="Consensus" />
                   <${Figure} value=${grid.meanStrength.toFixed(2)} caption="Mean strength" />
                 </div>
-                ${grid.consensus < 0.35 ? html`
+                ${verdict === 'few' ? html`
                   <div className="pf-note info">
-                    No consistent grid. For a PNG that was never a JPEG, or a JPEG saved at quality
-                    95 or higher, this is the correct answer: there is no grid to find. By chance
-                    alone, the consensus would be about 2 percent.
+                    Too few tiles for an answer: only ${grid.voting} have enough detail, and at least
+                    12 are needed. With so few, one origin wins by chance. Choose a smaller tile size
+                    or a larger part of the image.
+                  </div>`
+                  : verdict === 'none' ? html`
+                  <div className="pf-note info">
+                    No consistent grid found. A PNG that was never a JPEG looks like this. So does a
+                    JPEG saved at a high quality, or one that was resized afterwards.
                   </div>` : html`
-                  <div className="pf-note ok">
-                    A consistent 8x8 grid with origin (${grid.originX}, ${grid.originY}).
+                  <div className="pf-note info">
+                    A consistent 8x8 grid with origin (${grid.originX}, ${grid.originY}). This usually
+                    means that the image was saved as a JPEG at least once.
                     ${(grid.originX === 0 && grid.originY === 0)
-                      ? ' That is the aligned position. Any crop since this compression removed a multiple of eight pixels, or nothing.'
-                      : ' That is off the aligned position. This is consistent with a crop after the compression that left this grid.'}
+                      ? ' The grid starts at the image corner. Either nothing was cropped since that save, or the crop removed a multiple of eight pixels at the left and at the top.'
+                      : ' The grid does not start at the image corner. A crop after that save leaves this trace. So does placing the picture on a larger canvas.'}
                   </div>`}
                 <div className="pf-swatches">
                   ${[0, 1, 2, 3, 4, 5, 6, 7].map((i) => {
@@ -2731,13 +3087,21 @@
                   colors for 64 possible origins, so (0, 0) and (3, 5) look identical. A different
                   color means a different grid. The same color does not guarantee the same grid.
                   The "Grid origin" figure above gives both components for the whole image. Gray
-                  tiles had too few votes to say anything, as in flat sky.
+                  tiles show no clear grid, as in flat sky.
+                </p>
+                <p className="pf-hint">
+                  A map in one color does not rule out a pasted part. The part can sit on the same grid,
+                  and about one in nine other grids gets the same color. Saving the finished image as a
+                  JPEG again usually erases the difference.
                 </p>
               </div>` : null}
           <//>`;
       }
 
       function panelQuant() {
+        const stale = !!quant && quant.set !== [qMax, blockStep, gridTile].join();
+        // Compared here, so the zone slider acts at once.
+        const cmp = quant && quant.est ? C.compareTables(quant.est.table, quant.header, { zone: qZone }) : null;
         return html`
           <${React.Fragment}>
             <div className="ctl-sec">
@@ -2745,7 +3109,7 @@
               <p className="pf-hint">
                 The header holds the table of the last save. The pixels can still show the table of
                 the save before. The tool recomputes the DCT on the block grid of the decoded image.
-                The coefficients still cluster on multiples of the earlier step size.
+                Often the coefficients still cluster on multiples of the earlier step size.
               </p>
               <${Slider} label="Compared frequencies" value=${qZone} min=${2} max=${8} step=${1}
                 onChange=${setQZone} format=${(v) => v + ' x ' + v}
@@ -2765,6 +3129,7 @@
             </div>
             ${quant && quant.blocked ? html`
               <div className="ctl-sec">
+                <${Stale} when=${stale} button="Estimate" />
                 <div className="pf-note info">
                   No estimate: ${quant.blocked}. The estimator needs to know where the 8x8 grid
                   starts. On the wrong grid, the transform produces meaningless contradictions.
@@ -2775,47 +3140,48 @@
             ${quant && quant.est ? html`
               <div className="ctl-sec">
                 <p className="ctl-sec-h">Result</p>
+                <${Stale} when=${stale} button="Estimate" />
                 <div className="pf-figures">
                   <${Figure} value=${quant.est.found + '/63'} caption="Steps found" />
-                  <${Figure} value=${quant.cmp.agree} caption="Agree" />
-                  <${Figure} value=${quant.cmp.disagree} caption="Contradict" />
+                  <${Figure} value=${cmp.agree} caption="Agree" />
+                  <${Figure} value=${cmp.disagree} caption="Contradict" />
                   <${Figure} value=${quant.est.blocks} caption="Blocks used" />
                 </div>
                 ${!quant.header ? html`
                   <div className="pf-note info">
-                    This file has no header table, so the estimate stands alone. For a PNG, this
-                    estimate is the only way to see its JPEG past.
+                    This file has no header table, so the estimate stands alone. If many
+                    steps were found, the image was probably saved as a JPEG with about this table once.
                   </div>`
-                  : quant.cmp.disagree > quant.cmp.agree && quant.cmp.tested >= 4 ? html`
-                  <div className="pf-note warn">
-                    The pixels contradict the header in ${quant.cmp.disagree} of${' '}
-                    ${quant.cmp.tested} compared frequencies. The pixels remember a different
-                    quantization than the header states. A second save at another quality looks like
-                    this: the first save is still in the data, and the header describes only the
-                    second.
+                  : cmp.disagree > cmp.agree && cmp.tested >= 4 ? html`
+                  <div className="pf-note info">
+                    The pixels contradict the header in ${cmp.disagree} of${' '}
+                    ${cmp.tested} compared frequencies. This is what a second save at another quality
+                    looks like: the first save is still in the pixels, and the header describes only the
+                    second. Messengers, websites and photo apps save again without anyone editing the
+                    picture, so this does not show a manipulation.
                   </div>`
-                  : quant.cmp.agree > 0 ? html`
-                  <div className=${'pf-note ' + (quant.cmp.disagree ? 'info' : 'ok')}>
-                    ${quant.cmp.disagree
-                      ? 'The estimate agrees with the header in ' + quant.cmp.agree + ' of ' +
-                        quant.cmp.tested + ' compared frequencies and contradicts it in ' +
-                        quant.cmp.disagree + '. That is too mixed to tell one compression from two.'
+                  : cmp.agree > 0 ? html`
+                  <div className="pf-note info">
+                    ${cmp.disagree
+                      ? 'The estimate agrees with the header in ' + cmp.agree + ' of ' +
+                        cmp.tested + ' compared frequencies and contradicts it in ' +
+                        cmp.disagree + '. That is too mixed to tell one compression from two.'
                       : 'The estimate agrees with the header in ' +
-                        (quant.cmp.tested === 1 ? 'the one compared frequency' : 'all ' + quant.cmp.tested + ' compared frequencies') +
+                        (cmp.tested === 1 ? 'the one compared frequency' : 'all ' + cmp.tested + ' compared frequencies') +
                         '. Either the image was compressed once, or a second compression erased the first completely.'}
                   </div>` : html`
                   <div className="pf-note info">
                     Too few frequencies reached statistical significance for a reliable result. This can happen when the image is small or contains large areas of uniform color.
                   </div>`}
                 <div className="pf-tables">
-                  <${QuantTable} values=${quant.est.table} marks=${quant.cmp.marks}
+                  <${QuantTable} values=${quant.est.table} marks=${cmp.marks}
                     caption="Estimated from pixels" zone=${qZone} />
                   ${quant.header ? html`
-                    <${QuantTable} values=${quant.header} marks=${quant.cmp.marks}
+                    <${QuantTable} values=${quant.header} marks=${cmp.marks}
                       caption="From the header" zone=${qZone} />` : null}
                 </div>
                 <p className="pf-hint">
-                  Green cells agree, red cells contradict. Dim cells were outside the compared block
+                  Blue cells agree, solid cells contradict. Dim cells were outside the compared block
                   or had no significant estimate. A zero in the estimate means no step size was
                   found at that frequency.
                 </p>
@@ -2861,12 +3227,12 @@
                     onChange=${setProfPolarity} />
                 </div>
               </div>
-              <${Slider} label="Expected feature width" value=${profFeature} min=${0.8} max=${12} step=${0.2}
+              <${Slider} label="Expected feature width" value=${profFeature} min=${2} max=${28} step=${0.5}
                 onChange=${setProfFeature} format=${(v) => v.toFixed(1) + ' px'}
-                hint="The tool fits a shape of this width to the profile instead of reading the highest sample. This matched filter gains a factor of two to three. A single bright pixel has no width, so it cannot produce a detection." />
+                hint="Measured at half the height of the feature. The tool fits a shape of this width to the profile instead of reading the highest sample, which makes a faint feature two to three times easier to see. A single bright pixel is damped by this, but a very bright one still counts as a feature. Look at the spot in the picture." />
               <${Slider} label="Detection threshold" value=${profThreshold} min=${2} max=${6} step=${0.5}
                 onChange=${setProfThreshold} format=${(v) => v + ' x noise'}
-                hint="Three times the noise is the usual convention in this literature. The noise is the median absolute deviation (MAD) instead of the standard deviation. One dust particle therefore cannot raise the threshold and hide the feature." />
+                hint="Three times the noise is the usual convention for a single measurement. The tool searches the whole line, so it raises the threshold to keep chance finds rare. The value actually used is shown in the result. The noise is the median absolute deviation (MAD) instead of the standard deviation. One dust particle therefore cannot raise the threshold and hide the feature." />
               <label className="pf-check" style=${{ marginTop: 8 }}>
                 <input type="checkbox" checked=${profLinear} onChange=${(e) => setProfLinear(e.target.checked)} />
                 <span>Linearize sRGB first</span>
@@ -2883,34 +3249,48 @@
                 <div className="pf-figures">
                   <${Figure} value=${an.peaks.length} caption="Above threshold" />
                   <${Figure} value=${an.noise.toFixed(2)} caption="Noise (MAD)" />
-                  <${Figure} value=${an.limit.toFixed(2)} caption="Detection limit" />
+                  <${Figure} value=${an.degenerate ? '-' : an.effective.toFixed(1) + 'x'} caption="Threshold used" />
+                  <${Figure} value=${an.degenerate ? '-' : an.limit.toFixed(2)} caption="Detection limit" />
                 </div>
-                ${an.peaks.length ? html`
-                  <div className="pf-note ok">
+                ${an.degenerate ? html`
+                  <div className="pf-note warn">
+                    No measurement: the noise along this line is practically zero, so there is nothing
+                    to compare a feature with. This happens in drawn or strongly smoothed images.
+                  </div>`
+                  : an.peaks.length ? html`
+                  <div className="pf-note info">
                     ${an.peaks.length === 1 ? 'One feature' : an.peaks.length + ' features'} above
-                    ${' '}${profThreshold} times the noise. The strongest is at
-                    ${' '}${Math.max.apply(null, an.peaks.map((p) => p.snr)).toFixed(1)} times the noise.
+                    ${' '}${an.effective.toFixed(1)} times the noise of the fit. The strongest is at
+                    ${' '}${Math.max.apply(null, an.peaks.map((p) => p.snr)).toFixed(1)} times.
                     This arithmetic cannot tell what that means for the object in the picture.
                   </div>` : html`
                   <div className="pf-note info">
-                    Nothing along this line rises ${profThreshold} times above the local noise. A
-                    feature smaller than ${an.limit.toFixed(2)} in these units would look like noise
-                    here. This describes the measurement. It says nothing about the object.
+                    Nothing along this line rises ${an.effective.toFixed(1)} times above the noise of the
+                    fit. A feature of the chosen width that is lower than about ${an.limit.toFixed(2)} in
+                    these units would usually be missed. This describes the measurement. It says nothing
+                    about the object.
                   </div>`}
+                ${container ? html`
+                  <p className="pf-hint">
+                    This file is a JPEG. Compression leaves small steps and ripples of its own, above
+                    all at low quality and in smooth areas. They can appear here as features. Check
+                    whether the feature also shows on parallel lines a few pixels away.
+                  </p>` : null}
               </div>` : null}
           <//>`;
       }
 
       function panelNoise() {
-        const sel = noise && noise.sel;
+        const sel = noiseSel;
         return html`
           <${React.Fragment}>
             <div className="ctl-sec">
               <p className="ctl-sec-h">Noise</p>
               <p className="pf-hint">
                 This map estimates the noise level per tile, from the median of a wavelet detail
-                band. A region pasted in from another picture often has a different noise level.
-                The difference can show here even where the seam is invisible.
+                band. A region pasted in from another picture can have a different noise level. So can
+                two parts of one untouched photo, because brightness, focus and JPEG compression all
+                change the noise.
               </p>
               <${Slider} label="Tile size" value=${noiseTile} min=${16} max=${64} step=${8}
                 onChange=${setNoiseTile} format=${(v) => (v * 2) + ' px'}
@@ -2925,6 +3305,7 @@
             ${sel ? html`
               <div className="ctl-sec">
                 <p className="ctl-sec-h">Result</p>
+                <${Stale} when=${noise.map.tile !== noiseTile} button="Compute" />
                 <div className="pf-figures">
                   <${Figure} value=${sel.spread === Infinity ? '-' : sel.spread.toFixed(1) + 'x'} caption="Spread p98/p2" />
                   <${Figure} value=${sel.median.toFixed(2)} caption="Median sigma" />
@@ -2934,12 +3315,12 @@
                   <div className="pf-note info">
                     The spread is only ${sel.spread.toFixed(1)}. The noise level is almost uniform,
                     and the map stretches that tiny range across all its colors. A false-color map
-                    always shows some contrast, because it rescales whatever it gets. The spread
-                    tells you whether the contrast is real.
+                    always shows some contrast, because it rescales whatever it gets.
                   </div>` : html`
-                  <div className="pf-note ok">
+                  <div className="pf-note info">
                     The noise level differs by a factor of ${sel.spread.toFixed(1)} across the
-                    measurable tiles. The structure in the map reflects a real difference.
+                    measurable tiles. A large factor is normal and no sign of editing: in a test with 61
+                    unedited images it was between 5 and 205. Compare only areas with similar brightness and similar content.
                   </div>`}
                 ${sel.floored ? html`
                   <div className="pf-note warn">
@@ -2965,37 +3346,49 @@
                   noise comes from the phone's processing. The map then shows that processing and
                   says little about later edits.
                 </p>
+                <p className="pf-hint">
+                  Bright areas carry more sensor noise than dark ones. JPEG removes noise from smooth
+                  areas first. Both make regions differ in an unedited picture.
+                </p>
               </div>` : null}
           <//>`;
       }
 
       function panelResample() {
-        const r = resample && resample.peak;
-        const best = r && r.best;
+        const best = resample && (maskJpeg ? resample.masked : resample.bare);
+        const png = img.kind === 'png';
         return html`
           <${React.Fragment}>
             <div className="ctl-sec">
               <p className="ctl-sec-h">Resampling</p>
               <p className="pf-hint">
-                This map tests whether the image was scaled or rotated. Scaling and rotating
-                interpolate, and interpolation makes each pixel a fixed mix of its neighbors. That
-                correlation repeats with a period set by the scale factor. Recompression alone does
-                not leave this trace.
+                This tab tests one thing: whether a PNG was enlarged as a whole. Enlarging mixes each new
+                pixel from its neighbors, and the mix repeats with a period set by the scale factor.
+                Small images often give no answer.
+              </p>
+              <p className="pf-hint">
+                The test usually misses enlarging by exactly 2 or 4, by about 1.33 or 1.6, or by less than
+                about 15 percent. It also usually misses a reduction, a rotation, a single enlarged part inside the
+                picture, and an image that was saved as a JPEG after it was enlarged.
               </p>
               <label className="pf-check">
                 <input type="checkbox" checked=${maskJpeg} onChange=${(e) => setMaskJpeg(e.target.checked)} />
                 <span>Mask the JPEG block frequencies</span>
               </label>
               <p className="pf-hint">
-                Leave this on. JPEG's 8x8 blocks put peaks at multiples of one eighth in the same
-                spectrum. Without the mask, every JPEG reports as resampled. Turn it off once to see
-                this: on a plain JPEG test image the unmasked peak is fifty times the background and
-                entirely spurious.
+                Leave this on. The 8x8 blocks of JPEG put peaks at multiples of one eighth in the same
+                spectrum. Without the mask, an image that was ever a JPEG can look enlarged.
               </p>
               <button type="button" className="tool-btn tool-btn-primary" onClick=${runResample} disabled=${!!busy}>
                 ${ToolIcons.el('play')} Compute
               </button>
             </div>
+            ${resample && !best ? html`
+              <div className="ctl-sec">
+                <div className="pf-note info">
+                  The image is too small for this test. At least one side must have 130 pixels or more.
+                </div>
+              </div>` : null}
             ${best ? html`
               <div className="ctl-sec">
                 <p className="ctl-sec-h">Result</p>
@@ -3004,22 +3397,32 @@
                   <${Figure} value=${(1 / best.frequency).toFixed(2) + ' px'} caption="Period" />
                   <${Figure} value=${best.axis} caption="Axis" />
                 </div>
-                ${best.ratio > 12 ? html`
-                  <div className="pf-note warn">
-                    A strong periodic correlation with a period of
-                    ${' '}${(1 / best.frequency).toFixed(2)} pixels along the ${best.axis} axis.
-                    This is the signature of interpolation. It is consistent with the image, or part
-                    of it, having been scaled or rotated after capture.
+                ${!png ? html`
+                  <div className="pf-note info">
+                    This file is not a PNG, so the number has no reading here. JPEG and other lossy
+                    compression can hide the trace of an enlargement and can also leave peaks of its
+                    own.
+                  </div>`
+                  : !maskJpeg ? html`
+                  <div className="pf-note info">
+                    The mask is off, so this peak can come from JPEG blocks. Turn the mask on to read the
+                    result.
+                  </div>`
+                  : best.ratio >= C.RESAMPLE_LIMIT ? html`
+                  <div className="pf-note info">
+                    A regular pattern with a period of ${(1 / best.frequency).toFixed(2)} pixels along
+                    the ${best.axis} axis, ${best.ratio.toFixed(0)} times above its surroundings. The tab
+                    reports from ${C.RESAMPLE_LIMIT} times. An enlarged image looks like this. A fine
+                    regular pattern in the picture itself does too, such as fabric, print, or dots and
+                    lines in a drawing or screenshot. Some slightly reduced images also reach this value.
+                    Phones enlarge photos themselves, for example with digital zoom. The result therefore
+                    does not show that anyone changed the picture.
                   </div>` : html`
                   <div className="pf-note info">
-                    No convincing periodicity: the strongest peak is only
-                    ${' '}${best.ratio.toFixed(1)} times the background. Either the image was not
-                    resampled, or the scale factor is one this method cannot see.
+                    No sign of an enlargement: the strongest peak is ${best.ratio.toFixed(1)} times its
+                    surroundings, and the tab reports from ${C.RESAMPLE_LIMIT} times. This does not show
+                    that the image has its original size.
                   </div>`}
-                <p className="pf-hint">
-                  A negative answer is weaker evidence than a positive one. For example, an exact
-                  doubling puts its peak at the very edge of the spectrum, where it cannot be seen.
-                </p>
               </div>` : null}
           <//>`;
       }
@@ -3034,11 +3437,17 @@
                 The tool recompresses the image at a range of qualities and finds, per tile, the
                 quality it matches best. A region saved at a different quality than the rest matches
                 best at another setting. At that setting the region lights up as a block of tiles.
-                Farid's normalization per tile removes the picture's own texture from the result.
+                Farid's normalization per tile removes most of the picture's own texture from the
+                result. Gray tiles are too dark or too smooth to tell the qualities apart.
+              </p>
+              <p className="pf-hint">
+                An empty map says very little. Once the finished image has been saved again at a high
+                quality, almost nothing of the difference is left. A bright area is not proof either:
+                smooth and dark parts of an untouched photo can match another quality than the rest.
               </p>
               <${Slider} label="Lowest quality" value=${ghostLo} min=${20} max=${85} step=${5} onChange=${setGhostLo} />
-              <${Slider} label="Highest quality" value=${ghostHi} min=${40} max=${90} step=${5} onChange=${setGhostHi}
-                hint="Stops at 90 on purpose. Firefox turns chroma subsampling off above quality 90, Chrome at 100. That switch causes a jump in the difference curve that looks exactly like a ghost." />
+              <${Slider} label="Highest quality" value=${ghostHi} min=${40} max=${85} step=${5} onChange=${setGhostHi}
+                hint="Stops at 85 on purpose. Firefox turns chroma subsampling off from quality 90, Chrome at 100. That switch causes a jump in the difference curve that looks exactly like a ghost." />
               <${Slider} label="Step" value=${ghostStep} min=${1} max=${10} step=${1} onChange=${setGhostStep}
                 hint="The best match is broad, so a step of 5 finds what a step of 1 finds, at a fifth of the cost. Once you have a suspect quality, narrow the range and the step together." />
               <button type="button" className="tool-btn tool-btn-primary" onClick=${runGhost} disabled=${!!busy || ghostCount < 2}>
@@ -3049,7 +3458,7 @@
                   The map compares at least two encodings. Set "Lowest quality" below "Highest
                   quality" by at least one "Step".
                 </p>` : null}
-              ${grid && grid.consensus >= 0.35 && (grid.originX !== 0 || grid.originY !== 0) ? html`
+              ${grid && C.gridVerdict(grid) === 'grid' && (grid.originX !== 0 || grid.originY !== 0) ? html`
                 <div className="pf-note warn">
                   The block grid sits at (${grid.originX}, ${grid.originY}), off the aligned
                   position. Ghosts are computed on the aligned grid, so this map is unreliable for
@@ -3059,6 +3468,7 @@
             ${qs && qs.length ? html`
               <div className="ctl-sec">
                 <p className="ctl-sec-h">Quality shown</p>
+                <${Stale} when=${ghost.set !== [ghostLo, ghostHi, ghostStep].join()} button="Compute" />
                 <${Slider} label="Quality" value=${ghostQ} min=${0} max=${qs.length - 1} step=${1}
                   onChange=${setGhostQ} format=${(v) => String(qs[Math.min(qs.length - 1, Math.max(0, Math.round(v)))])}
                   hint="Step through the qualities. Look for a region that lights up at one setting and not at its neighbors." />
@@ -3074,8 +3484,8 @@
                   Error level analysis (ELA) is this same computation at a single quality, without
                   the normalization. With one quality there is nothing to normalize across. The
                   picture's texture stays in the result: edges are bright because they are edges.
-                  ELA flags untouched images as altered about as often as altered ones, so it carries
-                  no information. For this reason the tool describes ELA here and does not offer it
+                  Untouched images light up there as well, so a bright spot is not evidence of an
+                  edit. For this reason the tool describes ELA here and does not offer it
                   as a view.
                 </p>
               </div>` : null}
