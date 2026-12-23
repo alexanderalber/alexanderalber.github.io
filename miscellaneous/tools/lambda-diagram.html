@@ -25,7 +25,7 @@
     .ld-canvaswrap { position: relative; border: 1px solid var(--tool-border); border-radius: 8px;
       background: radial-gradient(120% 120% at 50% 0%, color-mix(in srgb, var(--tool-panel) 88%, #ffffff) 0%, var(--tool-panel) 70%) var(--tool-panel); overflow: hidden;
       box-shadow: var(--tool-panel-shadow); }
-    .ld-canvaswrap canvas { display: block; width: 100%; height: 58vh; min-height: 320px; touch-action: none; }
+    .ld-canvaswrap canvas { display: block; width: 100%; height: 58vh; min-height: 320px; }
     .ld-btn { font-size: 14px; padding: 7px 14px; margin: 0; }
     .ld-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px;
       color: var(--tool-label); background: color-mix(in srgb, var(--tool-hairline) 50%, transparent); border: 1px solid var(--tool-border);
@@ -132,10 +132,16 @@
       return mkApp(cloneWithOrigin(t.fn), cloneWithOrigin(t.arg), freshUid(), t.uid);
     }
 
+    // Iterative: this also runs on terms that are too deep for the call stack.
     function size(t) {
-      if (t.tag === 'var') return 1;
-      if (t.tag === 'lam') return 1 + size(t.body);
-      return 1 + size(t.fn) + size(t.arg);
+      var n = 0, stack = [t];
+      while (stack.length) {
+        var u = stack.pop();
+        n++;
+        if (u.tag === 'lam') stack.push(u.body);
+        else if (u.tag === 'app') stack.push(u.arg, u.fn);
+      }
+      return n;
     }
     function depth(t) {
       if (t.tag === 'var') return 1;
@@ -309,15 +315,18 @@
     }
     // Substitute de Bruijn index j with s. The first occurrence reuses s (keeps
     // uids -> tweens); later occurrences are origin-tagged clones (grow in).
+    // s is shifted once per occurrence, by the number of lambdas crossed (j,
+    // since the contraction starts at 0), not once per lambda on the way.
     function subst(t, j, s, state) {
       if (t.tag === 'var') {
         if (t.idx === j) {
-          if (state.first) { state.first = false; return s; }
-          return cloneWithOrigin(s);
+          var here = j ? shift(s, j, 0) : s;
+          if (state.first) { state.first = false; return here; }
+          return cloneWithOrigin(here);
         }
         return t;
       }
-      if (t.tag === 'lam') return mkLam(subst(t.body, j + 1, shift(s, 1, 0), state), t.uid, t.origin);
+      if (t.tag === 'lam') return mkLam(subst(t.body, j + 1, s, state), t.uid, t.origin);
       return mkApp(subst(t.fn, j, s, state), subst(t.arg, j, s, state), t.uid, t.origin);
     }
     function betaContract(app) {
@@ -328,16 +337,41 @@
     function isRedex(t) { return t.tag === 'app' && t.fn.tag === 'lam'; }
 
     // Path (array of 'fn'|'arg'|'body') to the leftmost-outermost redex, or null.
-    function findRedex(t, path) {
-      path = path || [];
-      if (isRedex(t)) return path;
-      if (t.tag === 'app') {
-        var l = findRedex(t.fn, path.concat('fn'));
-        if (l) return l;
-        return findRedex(t.arg, path.concat('arg'));
+    // Iterative preorder walk; each entry links to its parent, and the path is
+    // only written out once, for the redex that was found.
+    function findRedex(t) {
+      var stack = [{ t: t, dir: null, up: null }];
+      while (stack.length) {
+        var e = stack.pop(), n = e.t;
+        if (isRedex(n)) {
+          var path = [];
+          for (; e.up; e = e.up) path.push(e.dir);
+          return path.reverse();
+        }
+        if (n.tag === 'app') {
+          stack.push({ t: n.arg, dir: 'arg', up: e });
+          stack.push({ t: n.fn, dir: 'fn', up: e });
+        } else if (n.tag === 'lam') stack.push({ t: n.body, dir: 'body', up: e });
       }
-      if (t.tag === 'lam') return findRedex(t.body, path.concat('body'));
       return null;
+    }
+    // How often the variable bound j levels up occurs in t.
+    function countVar(t, j) {
+      var n = 0, stack = [{ t: t, j: j }];
+      while (stack.length) {
+        var e = stack.pop(), u = e.t;
+        if (u.tag === 'var') { if (u.idx === e.j) n++; }
+        else if (u.tag === 'lam') stack.push({ t: u.body, j: e.j + 1 });
+        else { stack.push({ t: u.arg, j: e.j }); stack.push({ t: u.fn, j: e.j }); }
+      }
+      return n;
+    }
+    // Size of the whole term after contracting this redex, without building it:
+    // the application, the lambda and the argument go, and every occurrence of
+    // the variable (1 node) becomes a copy of the argument.
+    function sizeAfter(t, redex) {
+      var a = size(redex.arg);
+      return size(t) - 2 - a + countVar(redex.fn.body, 0) * (a - 1);
     }
     function nodeAt(t, path) {
       var n = t;
@@ -355,10 +389,15 @@
       return mkLam(replaceAt(t.body, path, i + 1, f), t.uid, t.origin);
     }
     // One normal-order beta step. Returns {term, normal, redexUid, lamUid}.
-    function reduceStep(t) {
+    // With maxSize, a step that would exceed it is not carried out: a few typed
+    // characters ("4096 4096") can ask for tens of millions of nodes at once.
+    function reduceStep(t, maxSize) {
       var path = findRedex(t);
       if (!path) return { term: t, normal: true, redexUid: null, lamUid: null };
       var redex = nodeAt(t, path);
+      if (maxSize != null && sizeAfter(t, redex) > maxSize) {
+        return { term: t, normal: false, tooBig: true, redexUid: redex.uid, lamUid: redex.fn.uid };
+      }
       var next = replaceAt(t, path, 0, betaContract);
       return { term: next, normal: false, redexUid: redex.uid, lamUid: redex.fn.uid };
     }
@@ -404,35 +443,47 @@
         prims.push({ key: uid + ':' + role, uid: uid, role: role, origin: origin == null ? null : origin,
           x0: x0, y0: y0, x1: x1, y1: y1 });
       }
-      // env = absolute y of each enclosing lambda bar (innermost last).
-      function go(t, topY, env) {
-        if (t.tag === 'var') {
-          var binderY = env[env.length - 1 - t.idx];
-          if (binderY == null) binderY = topY - ROW; // defensive (free var)
-          var x = COL / 2;
-          line(t.uid, 'wire', x, binderY, x, topY, t.origin);
-          return { w: COL, trunkX: x, botY: topY };
+      // Walks the term with its own stack instead of recursion: the numeral
+      // 4096 is 4098 levels deep and would overflow the call stack.
+      // left = x of the subterm's left edge, step = how many children are done,
+      // env = absolute y of each enclosing lambda bar (innermost last),
+      // r = {w, trunkX, botY} of the subterm finished last.
+      var env = [], r = null;
+      var stack = [{ t: t, topY: 0, left: 0, step: 0, F: null }];
+      while (stack.length) {
+        var e = stack[stack.length - 1], u = e.t;
+        if (u.tag === 'var') {
+          var binderY = env[env.length - 1 - u.idx];
+          if (binderY == null) binderY = e.topY - ROW; // defensive (free var)
+          var x = e.left + COL / 2;
+          line(u.uid, 'wire', x, binderY, x, e.topY, u.origin);
+          r = { w: COL, trunkX: x, botY: e.topY };
+          stack.pop();
+        } else if (u.tag === 'lam') {
+          if (e.step++ === 0) {
+            env.push(e.topY);
+            stack.push({ t: u.body, topY: e.topY + ROW, left: e.left, step: 0, F: null });
+          } else {
+            env.pop();
+            line(u.uid, 'bar', e.left, e.topY, e.left + r.w, e.topY, u.origin);
+            stack.pop();
+          }
+        } else if (e.step === 0) {
+          e.step = 1;
+          stack.push({ t: u.fn, topY: e.topY, left: e.left, step: 0, F: null });
+        } else if (e.step === 1) {
+          e.step = 2;
+          e.F = r;
+          stack.push({ t: u.arg, topY: e.topY, left: e.left + r.w + GAP, step: 0, F: null });
+        } else {
+          var F = e.F, linkY = Math.max(F.botY, r.botY) + ROW;
+          line(u.uid, 'lext', F.trunkX, F.botY, F.trunkX, linkY, u.origin);
+          line(u.uid, 'rext', r.trunkX, r.botY, r.trunkX, linkY, u.origin);
+          line(u.uid, 'link', F.trunkX, linkY, r.trunkX, linkY, u.origin);
+          r = { w: F.w + GAP + r.w, trunkX: F.trunkX, botY: linkY };
+          stack.pop();
         }
-        if (t.tag === 'lam') {
-          var barY = topY;
-          var b = go(t.body, topY + ROW, env.concat(barY));
-          line(t.uid, 'bar', 0, barY, b.w, barY, t.origin);
-          return { w: b.w, trunkX: b.trunkX, botY: b.botY };
-        }
-        // application
-        var F = go(t.fn, topY, env);
-        var startArg = prims.length;
-        var A = go(t.arg, topY, env);
-        var dx = F.w + GAP;
-        for (var i = startArg; i < prims.length; i++) { prims[i].x0 += dx; prims[i].x1 += dx; }
-        var aTrunkX = A.trunkX + dx;
-        var linkY = Math.max(F.botY, A.botY) + ROW;
-        line(t.uid, 'lext', F.trunkX, F.botY, F.trunkX, linkY, t.origin);
-        line(t.uid, 'rext', aTrunkX, A.botY, aTrunkX, linkY, t.origin);
-        line(t.uid, 'link', F.trunkX, linkY, aTrunkX, linkY, t.origin);
-        return { w: F.w + GAP + A.w, trunkX: F.trunkX, botY: linkY };
       }
-      var r = go(t, 0, []);
       // bounding box
       var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       for (var i = 0; i < prims.length; i++) {
@@ -448,6 +499,7 @@
       parse: parse, cloneFresh: cloneFresh, size: size, depth: depth,
       churchAST: churchAST, asNat: asNat, asBool: asBool,
       reduceStep: reduceStep, nextRedex: nextRedex, findRedex: findRedex, nodeAt: nodeAt,
+      countVar: countVar, sizeAfter: sizeAfter,
       pretty: pretty, layout: layout, MACROS: MACROS,
       _internal: { shift: shift, betaContract: betaContract, toDeBruijn: toDeBruijn, parseNamed: parseNamed }
     };
@@ -469,7 +521,8 @@
         normalForm: 'Normalform erreicht', stepsWord: 'Schritte',
         node: 'Knoten', size: 'Größe',
         diverges: 'Nach 8000 Schritten gestoppt. Dieser Term hat vielleicht keine Normalform.',
-        tooBig: 'Auswertung gestoppt: Der Term ist über 9000 Knoten gewachsen.',
+        tooBig: 'Auswertung gestoppt: Nach dem nächsten Schritt hätte der Term mehr als 9000 Knoten.',
+        tooDeep: 'Auswertung gestoppt: Der Term ist zu tief verschachtelt.',
         value: 'Wert', boolTrue: 'wahr', boolFalse: 'falsch',
         meaning: 'entspricht', alsoWord: 'auch', termLabel: 'Aktueller Term',
         inspired: 'Die animierte Beta-Reduktion ist inspiriert von 2swaps Video',
@@ -490,7 +543,8 @@
         normalForm: 'Normal form reached', stepsWord: 'steps',
         node: 'nodes', size: 'size',
         diverges: 'Stopped after 8000 steps. This term may have no normal form.',
-        tooBig: 'Evaluation stopped: the term grew beyond 9000 nodes.',
+        tooBig: 'Evaluation stopped: after the next step the term would have more than 9000 nodes.',
+        tooDeep: 'Evaluation stopped: the term is nested too deeply.',
         value: 'Value', boolTrue: 'true', boolFalse: 'false',
         meaning: 'means', alsoWord: 'also', termLabel: 'Current term',
         inspired: 'The animated beta reduction is inspired by 2swap’s video',
@@ -615,6 +669,8 @@
     // named combinators / operators are matched by alpha-equality. Note the
     // encodings genuinely collide: 0 and false are the same term (λf x.x), K and
     // true are the same term (λx y.x). Those are surfaced honestly as "also …".
+    // B and MULT are the same term too, NOT is also the pair (0, true), and
+    // I = λf.f is the numeral 1 = λf x.f x with its inner λ dropped (eta).
     function alphaEq(a, b) {
       if (a.tag !== b.tag) return false;
       if (a.tag === 'var') return a.idx === b.idx;
@@ -623,15 +679,14 @@
     }
     const M = Core.MACROS;
     const RECOG = [
-      [M.I, 'Identität (I)', 'identity (I)'],
+      [M.I, 'Identität (I)', 'identity (I)', '1, verkürzt zu λf.f', '1, shortened to λf.f'],
       [Core.parse('\\x.x x'), 'Selbstanwendung (M)', 'self-application (M)'],
       [M.S, 'Kombinator S', 'combinator S'],
-      [M.B, 'Komposition (B)', 'composition (B)'],
+      [M.B, 'Komposition (B)', 'composition (B)', 'Multiplikation (×)', 'multiplication (×)'],
       [M.C, 'Vertauschen (C)', 'flip (C)'],
       [M.W, 'Verdoppeln (W)', 'duplicate (W)'],
       [M.SUCC, 'Nachfolger (+1)', 'successor (+1)'],
       [M.PLUS, 'Addition (+)', 'addition (+)'],
-      [M.MULT, 'Multiplikation (×)', 'multiplication (×)'],
       [M.EXP, 'Potenzierung', 'exponentiation'],
       [M.PRED, 'Vorgänger (−1)', 'predecessor (−1)'],
       [M.ISZERO, 'ist null?', 'is zero?'],
@@ -647,14 +702,19 @@
       const n = Core.asNat(t);
       if (n != null) return { main: String(n), alt: n === 0 ? T.boolFalse : null };
       if (Core.asBool(t) === true) return { main: T.boolTrue, alt: 'K' };
-      for (const r of RECOG) if (alphaEq(t, r[0])) return { main: LANG === 'de' ? r[1] : r[2], alt: null };
-      // Church pair: λf. f A B
+      // Church pair: λf. f A B, where f itself occurs in neither A nor B
+      let da = null, db = null;
       if (t.tag === 'lam' && t.body.tag === 'app' && t.body.fn.tag === 'app'
-        && t.body.fn.fn.tag === 'var' && t.body.fn.fn.idx === 0) {
-        const da = describe(t.body.fn.arg), db = describe(t.body.arg);
-        if (da || db) return { main: '(' + (da ? da.main : '…') + ', ' + (db ? db.main : '…') + ')', alt: null };
+        && t.body.fn.fn.tag === 'var' && t.body.fn.fn.idx === 0
+        && Core.countVar(t.body, 0) === 1) {
+        da = describe(t.body.fn.arg); db = describe(t.body.arg);
       }
-      return null;
+      const pair = da || db ? '(' + (da ? da.main : '…') + ', ' + (db ? db.main : '…') + ')' : null;
+      for (const r of RECOG) if (alphaEq(t, r[0])) {
+        const alt = LANG === 'de' ? r[3] : r[4];
+        return { main: LANG === 'de' ? r[1] : r[2], alt: alt || (da && db ? pair : null) };
+      }
+      return pair ? { main: pair, alt: null } : null;
     }
 
     // palette (canvas 2D cannot read var(); values live in mutable bindings and
@@ -722,11 +782,12 @@
       const term = useRef(null);        // current AST
       const initial = useRef(null);     // parsed source (for reset)
       const steps = useRef(0);
-      const status = useRef('idle');    // idle | playing | normal | diverges | tooBig | error
+      const status = useRef('idle');    // idle | playing | normal | diverges | tooBig | tooDeep | error
       const errMsg = useRef('');
       const playing = useRef(false);
       const anim = useRef(null);        // active animation descriptor or null
       const rafId = useRef(0);
+      const timerId = useRef(0);        // pause between two steps while playing
       const speedRef = useRef(1);
       speedRef.current = speed;
 
@@ -867,13 +928,19 @@
         drawStatic();
         force();
         if (playing.current && status.current === 'playing') {
-          setTimeout(runReduce, 90);
+          timerId.current = setTimeout(runReduce, 90);
         }
       }, [drawStatic]);
 
       const runReduce = useCallback(() => {
         if (!term.current || anim.current) return;
-        const res = Core.reduceStep(term.current);
+        clearTimeout(timerId.current);
+        let res;
+        try {
+          res = Core.reduceStep(term.current, MAX_SIZE);
+        } catch (e) { // call stack overflow
+          status.current = 'tooDeep'; playing.current = false; drawStatic(); force(); return;
+        }
         if (res.normal) {
           status.current = 'normal';
           playing.current = false;
@@ -883,8 +950,7 @@
         if (steps.current + 1 > MAX_STEPS) {
           status.current = 'diverges'; playing.current = false; drawStatic(); force(); return;
         }
-        const sz = Core.size(res.term);
-        if (sz > MAX_SIZE) {
+        if (res.tooBig) {
           status.current = 'tooBig'; playing.current = false; drawStatic(); force(); return;
         }
         const doApply = () => {
@@ -895,6 +961,7 @@
           afterStep();
         };
         const animate = playing.current || true;
+        const sz = Core.size(res.term);
         const smallEnough = Core.size(term.current) < ANIM_SIZE_LIMIT && sz < ANIM_SIZE_LIMIT;
         if (animate && smallEnough) {
           if (!playing.current) status.current = 'idle';
@@ -914,6 +981,7 @@
       const onPlay = useCallback(() => {
         if (status.current === 'normal') return;
         if (playing.current) {
+          clearTimeout(timerId.current);
           playing.current = false;
           status.current = Core.nextRedex(term.current) ? 'idle' : 'normal';
           force();
@@ -926,6 +994,7 @@
       }, [runReduce]);
 
       const onReset = useCallback(() => {
+        clearTimeout(timerId.current);
         cancelAnimationFrame(rafId.current);
         anim.current = null;
         playing.current = false;
@@ -940,6 +1009,7 @@
       // ---- parse on source change ---------------------------------------
       useEffect(() => {
         const id = setTimeout(() => {
+          clearTimeout(timerId.current);
           cancelAnimationFrame(rafId.current);
           anim.current = null;
           playing.current = false;
@@ -951,7 +1021,9 @@
             errMsg.current = '';
             status.current = Core.nextRedex(term.current) ? 'idle' : 'normal';
           } catch (e) {
-            errMsg.current = String(e);
+            // The parser throws strings; anything else is a call stack overflow.
+            errMsg.current = typeof e === 'string' ? e
+              : 'Der Ausdruck ist zu tief verschachtelt / the expression is nested too deeply';
             status.current = 'error';
             term.current = null;
           }
@@ -980,16 +1052,23 @@
       }, [drawStatic]);
 
       // ---- example / value ----------------------------------------------
-      const loadExample = (s) => { setSrc(s); };
+      // Clicking the example that is already loaded starts it over.
+      const loadExample = (s) => { if (s === src) onReset(); else setSrc(s); };
 
-      const desc = term.current ? describe(term.current) : null;
       const sizeNow = term.current ? Core.size(term.current) : 0;
+      let desc = null, termText = '';
+      if (term.current) {
+        // An overflow here would blank the whole page, so it only costs the text.
+        try { termText = Core.pretty(term.current); desc = describe(term.current); }
+        catch (e) { termText = termText || '…'; }
+      }
       const isNormal = status.current === 'normal';
       const btnDisabled = status.current === 'error' || !term.current;
 
       let statusLine = null;
       if (status.current === 'diverges') statusLine = T.diverges;
       else if (status.current === 'tooBig') statusLine = T.tooBig;
+      else if (status.current === 'tooDeep') statusLine = T.tooDeep;
 
       return html`
         <div className="container">
@@ -1052,7 +1131,7 @@
           ${term.current
             ? html`<div style=${{ marginBottom: 14 }}>
                 <div style=${{ fontSize: 12, color: 'var(--tool-note)', marginBottom: 4 }}>${T.termLabel}</div>
-                <div className="ld-term">${Core.pretty(term.current)}</div>
+                <div className="ld-term">${termText}</div>
                 ${desc
                   ? html`<div style=${{ fontSize: 12.5, color: 'var(--tool-label)', marginTop: 6 }}>
                       ${T.meaning}: <b style=${{ color: 'var(--tool-emph)', fontWeight: 600 }}>${desc.main}</b>
