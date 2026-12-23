@@ -157,9 +157,13 @@
       return { u: u, v: v, coreness: coreness };
     }
 
+    // Half width of the square that every spatial grid covers. The dust shader
+    // samples the prosperity grid with the same number.
+    const GRID_LIM = 1.25;
+
     // k nearest neighbours via a uniform grid (deterministic, O(n) buckets).
     function buildNeighbors(u, v, n, k) {
-      const G = 24, lim = 1.25, cell = (2 * lim) / G;
+      const G = 24, lim = GRID_LIM, cell = (2 * lim) / G;
       const heads = new Int32Array(G * G).fill(-1);
       const next = new Int32Array(n).fill(-1);
       const cx = new Int32Array(n), cy = new Int32Array(n);
@@ -171,36 +175,28 @@
         next[i] = heads[c]; heads[c] = i;
       }
       const nbr = new Int32Array(n * k);
-      const candD = new Float64Array(64), candI = new Int32Array(64);
+      const candD = new Float64Array(k), candI = new Int32Array(k); // k nearest so far, sorted
       for (let i = 0; i < n; i++) {
         let count = 0;
-        for (let ring = 0; ring <= G && count < k * 3; ring++) {
+        for (let ring = 0; ring <= G; ring++) {
           const x0 = Math.max(0, cx[i] - ring), x1 = Math.min(G - 1, cx[i] + ring);
           const y0 = Math.max(0, cy[i] - ring), y1 = Math.min(G - 1, cy[i] + ring);
           for (let gy = y0; gy <= y1; gy++) for (let gx = x0; gx <= x1; gx++) {
-            if (ring > 0 && gx > x0 && gx < x1 && gy > y0 && gy < y1) continue; // ring shell only
+            if (Math.max(Math.abs(gx - cx[i]), Math.abs(gy - cy[i])) !== ring) continue; // ring shell only
             for (let j = heads[gy * G + gx]; j !== -1; j = next[j]) {
               if (j === i) continue;
               const dx = u[j] - u[i], dy = v[j] - v[i];
               const d = dx * dx + dy * dy;
-              if (count < 64) { candD[count] = d; candI[count] = j; count++; }
-              else { // replace current worst
-                let wi = 0; for (let m = 1; m < 64; m++) if (candD[m] > candD[wi]) wi = m;
-                if (d < candD[wi]) { candD[wi] = d; candI[wi] = j; }
-              }
+              if (count === k && d >= candD[k - 1]) continue;
+              let a = count < k ? count++ : k - 1;
+              for (; a > 0 && candD[a - 1] > d; a--) { candD[a] = candD[a - 1]; candI[a] = candI[a - 1]; }
+              candD[a] = d; candI[a] = j;
             }
           }
-          if (count >= k * 3 && ring >= 2) break;
+          // Everything outside this ring is at least ring * cell away.
+          if (count === k && candD[k - 1] <= ring * ring * cell * cell) break;
         }
-        // partial selection sort for the k smallest
-        const kk = Math.min(k, count);
-        for (let a = 0; a < kk; a++) {
-          let best = a;
-          for (let b = a + 1; b < count; b++) if (candD[b] < candD[best]) best = b;
-          const td = candD[a]; candD[a] = candD[best]; candD[best] = td;
-          const ti = candI[a]; candI[a] = candI[best]; candI[best] = ti;
-          nbr[i * k + a] = candI[a];
-        }
+        for (let a = 0; a < count; a++) nbr[i * k + a] = candI[a];
         for (let a = count; a < k; a++) nbr[i * k + a] = i; // degenerate fallback
       }
       return nbr;
@@ -253,7 +249,7 @@
       for (let e = 0; e < nev; e++) {
         const a = wr() * Math.PI * 2, rr = Math.sqrt(wr()) * 0.85;
         evs.push({
-          step: 15 + Math.floor(wr() * Math.max(1, sim.T - 40)),
+          step: Math.round((15 + Math.floor(wr() * (REF_T - 40))) / timeScale(sim.T)),
           u: Math.cos(a) * rr, v: Math.sin(a) * rr,
           r: 0.14 + wr() * 0.22,
           amp: (wr() < 0.62 ? -1 : 1) * (0.7 + wr() * 0.9)
@@ -280,6 +276,10 @@
       for (let i = 0; i < K.length; i++) s += K[i];
       return s / K.length;
     }
+
+    // Weight of a local intervention in the aggregate ensemble. At most 1, because a
+    // local intervention cannot do more than a global one.
+    function localWeight(K) { return Math.min(1, 6 * kernelMean(K)); }
 
     // Intervention effect constants. Durations are in years, converted per T below.
     const IV_FX = {
@@ -328,7 +328,12 @@
       }
     }
 
-    const DT = 0.05;
+    // The horizon is always 1200 years, whatever the number of steps. DT is the step
+    // length at REF_T steps; any other T stretches or shrinks it, and every per-step
+    // quantity in the model scales with timeScale(T) (noise with its square root).
+    const DT = 0.05, REF_T = 224;
+
+    function timeScale(T) { return (REF_T - 1) / (T - 1); }
 
     // One Euler-Maruyama step of the coupled double-well system. Returns the
     // aggregate index in [0,1] and the list of interventions fired this step.
@@ -366,17 +371,19 @@
       }
       const bias = (params.growth - 0.5) * 1.3;
       const kappa = 3.0 * params.conn;
-      const sigma = (0.06 + 0.50 * params.vol) * Math.sqrt(DT);
+      const ts = timeScale(sim.T), dt = DT * ts;
+      const sigma = (0.06 + 0.50 * params.vol) * Math.sqrt(dt);
       const gamma = params.centr;
       const memk = 1.2 * params.mem;
       const wv = sim.wave, WAMP = 0.25;
       const wc1 = Math.cos(wv.a1), ws1 = Math.sin(wv.a1);
       const wc2 = Math.cos(wv.a2), ws2 = Math.sin(wv.a2);
-      const wph1 = wv.p1 - wv.w1 * t, wph2 = wv.p2 - wv.w2 * t;
+      const wph1 = wv.p1 - wv.w1 * t * ts, wph2 = wv.p2 - wv.w2 * t * ts;
       const p = sim.p, pn = sim.pn, m = sim.m, nbr = sim.nbr, core = sim.coreness;
       const gAdd = sim.growthAdd, sMul = sim.sigMul, cMul = sim.coupMul;
       const sT = sim.sigT, cT = sim.coupT;
       const gauss = sim.gauss;
+      const expand = 0.0012 * ts, pull = 0.0015 * gamma * ts, jitter = 0.0035 * Math.sqrt(ts);
       let sum = 0;
       for (let i = 0; i < n; i++) {
         let lap = 0;
@@ -387,17 +394,17 @@
         const force = WAMP * 0.5 * (Math.sin(wv.k1 * (wc1 * sim.pu[i] + ws1 * sim.pv[i]) + wph1)
                                   + Math.sin(wv.k2 * (wc2 * sim.pu[i] + ws2 * sim.pv[i]) + wph2));
         const drift = p[i] - p[i] * p[i] * p[i] + bias + force + gAdd[i] + coup * lap + memk * (m[i] - p[i]);
-        let x = p[i] + drift * DT + sigma * sMul[i] * (hasTimed ? sT[i] : 1) * gauss();
+        let x = p[i] + drift * dt + sigma * sMul[i] * (hasTimed ? sT[i] : 1) * gauss();
         if (x > 1.8) x = 1.8; else if (x < -1.8) x = -1.8;
         pn[i] = x;
-        m[i] += (p[i] - m[i]) * DT * 1.2;
+        m[i] += (p[i] - m[i]) * dt * 1.2;
         sum += x;
         // slow positional drift: thriving regions expand, collapsing ones contract,
         // centralization pulls everything inward, plus jitter
         const rr2 = Math.hypot(sim.pu[i], sim.pv[i]) + 1e-4;
-        const rad = 0.0012 * x / rr2;
-        sim.pu[i] = sim.pu[i] * (1 - 0.0015 * gamma + rad) + 0.0035 * gauss();
-        sim.pv[i] = sim.pv[i] * (1 - 0.0015 * gamma + rad) + 0.0035 * gauss();
+        const rad = expand * x / rr2;
+        sim.pu[i] = sim.pu[i] * (1 - pull + rad) + jitter * gauss();
+        sim.pv[i] = sim.pv[i] * (1 - pull + rad) + jitter * gauss();
       }
       sim.p = pn; sim.pn = p;
       const C = Math.max(0, Math.min(1, (sum / n + 1) / 2));
@@ -410,7 +417,7 @@
     function gridOf(sim) {
       const G = sim.gridN, acc = sim.gridAcc, cnt = sim.gridCnt, out = sim.grid;
       acc.fill(0); cnt.fill(0);
-      const lim = 1.25, cell = (2 * lim) / G;
+      const lim = GRID_LIM, cell = (2 * lim) / G;
       for (let i = 0; i < sim.n; i++) {
         let gx = Math.floor((sim.u[i] + lim) / cell); gx = gx < 0 ? 0 : (gx >= G ? G - 1 : gx);
         let gy = Math.floor((sim.v[i] + lim) / cell); gy = gy < 0 ? 0 : (gy >= G ? G - 1 : gy);
@@ -429,9 +436,12 @@
       return a[lo] + (a[hi] - a[lo]) * (pos - lo);
     }
 
+    // State variable to civilization index, clamped to [0, 1] like the index in stepSim.
+    function toIndex(x) { return Math.max(0, Math.min(1, (x + 1) / 2)); }
+
     // Junctures: the steps where P(collapse | y) shifts fastest.
     function findJunctures(pCasc, minSep, thresh) {
-      const T = pCasc.length, w = 4, out = [];
+      const T = pCasc.length, w = Math.max(1, Math.round(4 / timeScale(T))), out = []; // about 21 years each way
       const slope = new Float32Array(T);
       for (let t = w; t < T - w; t++) slope[t] = Math.abs(pCasc[t + w] - pCasc[t - w]);
       const order = [];
@@ -441,7 +451,7 @@
         const t = order[idx];
         let ok = true;
         for (let j = 0; j < out.length; j++) if (Math.abs(out[j].t - t) < minSep) { ok = false; break; }
-        if (ok) out.push({ t: t, p: pCasc[Math.min(T - 1, t + w)] });
+        if (ok) out.push({ t: t, p: pCasc[t] });
       }
       out.sort(function (a, b) { return a.t - b.t; });
       return out;
@@ -466,7 +476,7 @@
         if (fx.coupAdd) for (let t = t0; t < T; t++) sigFac[t] *= (1 - 0.25 * g); // sync reduces aggregate noise
         if (fx.impulseUp) impulses.push({ t: t0, dx: 0.5 * g });
         if (fx.impulseDown) impulses.push({ t: t0, dx: 0.9 * fx.impulseDown * g * 0.8 });
-        if (fx.coupFac) { const d = durSteps(fx.durYr, T); for (let t = t0; t < Math.min(T, t0 + d); t++) { sigFac[t] *= 1.3; biasAdd[t] += (fx.biasDur || 0) * g; } }
+        if (fx.coupFac) { const d = durSteps(fx.durYr, T); for (let t = t0; t < Math.min(T, t0 + d); t++) { sigFac[t] *= (1 + 0.3 * g); biasAdd[t] += (fx.biasDur || 0) * g; } }
         if (fx.sigFac) { const d = durSteps(fx.durYr, T); for (let t = t0; t < Math.min(T, t0 + d); t++) sigFac[t] *= (1 + (fx.sigFac - 1) * g * 0.6); }
       }
       const X = new Float32Array(M);
@@ -474,7 +484,7 @@
       const q05 = new Float32Array(T), q25 = new Float32Array(T), q50 = new Float32Array(T),
             q75 = new Float32Array(T), q95 = new Float32Array(T), pCasc = new Float32Array(T);
       const col = new Float32Array(M);
-      const sqdt = Math.sqrt(DT);
+      const dt = DT * timeScale(T), sqdt = Math.sqrt(dt);
       for (let t = 0; t < T; t++) {
         for (let a = 0; a < impulses.length; a++) if (impulses[a].t === t)
           for (let m = 0; m < M; m++) X[m] += impulses[a].dx;
@@ -482,7 +492,7 @@
         let nc = 0;
         for (let m = 0; m < M; m++) {
           let x = X[m];
-          x = x + (x - x * x * x + bias) * DT + sg * gauss();
+          x = x + (x - x * x * x + bias) * dt + sg * gauss();
           if (x > 1.8) x = 1.8; else if (x < -1.8) x = -1.8;
           X[m] = x;
           col[m] = x;
@@ -490,11 +500,11 @@
         }
         pCasc[t] = nc / M;
         const s = Array.prototype.slice.call(col).sort(function (a, b) { return a - b; });
-        q05[t] = (quantileSorted(s, 0.05) + 1) / 2;
-        q25[t] = (quantileSorted(s, 0.25) + 1) / 2;
-        q50[t] = (quantileSorted(s, 0.50) + 1) / 2;
-        q75[t] = (quantileSorted(s, 0.75) + 1) / 2;
-        q95[t] = (quantileSorted(s, 0.95) + 1) / 2;
+        q05[t] = toIndex(quantileSorted(s, 0.05));
+        q25[t] = toIndex(quantileSorted(s, 0.25));
+        q50[t] = toIndex(quantileSorted(s, 0.50));
+        q75[t] = toIndex(quantileSorted(s, 0.75));
+        q95[t] = toIndex(quantileSorted(s, 0.95));
       }
       return { q05: q05, q25: q25, q50: q50, q75: q75, q95: q95, pCasc: pCasc,
                junctures: findJunctures(pCasc, Math.round(T * 0.1), 0.08) };
@@ -504,9 +514,9 @@
       mulberry32: mulberry32, hash2: hash2, makeGauss: makeGauss,
       makeGalaxy: makeGalaxy, buildNeighbors: buildNeighbors,
       createSim: createSim, resetRun: resetRun, stepSim: stepSim,
-      kernelFor: kernelFor, kernelMean: kernelMean, poke: poke, gridOf: gridOf,
+      kernelFor: kernelFor, kernelMean: kernelMean, localWeight: localWeight, poke: poke, gridOf: gridOf,
       quantileSorted: quantileSorted, findJunctures: findJunctures, runEnsemble: runEnsemble,
-      yearToStep: yearToStep, HORIZON_YEARS: HORIZON_YEARS, DT: DT, IV_FX: IV_FX
+      yearToStep: yearToStep, HORIZON_YEARS: HORIZON_YEARS, DT: DT, timeScale: timeScale, GRID_LIM: GRID_LIM, IV_FX: IV_FX
     };
   })();
   </script>
@@ -519,7 +529,8 @@
     // Scene constants; tune here.
     var CFG = {
       TIME_X0: -1.18, TIME_X1: 1.18,   // world x of step 0 / step T-1
-      RADIUS: 0.72,                    // galaxy disk radius in world units
+      RADIUS: 0.72,                    // radius of the rings around the disk, in world units
+      PICK_RADIUS: 1.3,                // clicks count up to here; the outermost systems drift past the rings
       TILT_YAW: 0.78, TILT_PITCH: 0.16,
       OMEGA_TOTAL: 0.5,                // disk rotation over one full sweep (radians)
       CAM_DIST: 3.4, CAM_FOV: 34, CAM_EL: 0.15,
@@ -663,7 +674,7 @@
       'layout(location=0) in vec2 aUV;\n' +
       'layout(location=1) in vec2 aSP;\n' +   // size, phase
       'layout(location=2) in float aH;\n' +   // offset along the disk normal
-      'uniform mat4 uVP; uniform float uX0, uXStep, uOmega, uSweep, uDpr, uTime, uRad, uFade;\n' +
+      'uniform mat4 uVP; uniform float uX0, uXStep, uOmega, uSweep, uDpr, uTime, uGridLim, uFade;\n' +
       'uniform vec3 uA, uB2, uN;\n' +
       'uniform sampler2D uGrid;\n' + SHOCK_GLSL +
       'out float vAl; out vec3 vCol;\n' +
@@ -671,7 +682,7 @@
       '  float ang = uOmega*uSweep; float c = cos(ang), s = sin(ang);\n' +
       '  vec2 r = vec2(aUV.x*c - aUV.y*s, aUV.x*s + aUV.y*c);\n' +
       '  vec3 w = vec3(uX0 + uXStep*uSweep, 0.0, 0.0) + uA*r.x + uB2*r.y + uN*aH;\n' +
-      '  float g = texture(uGrid, clamp(aUV/(uRad*2.6) + 0.5, 0.0, 1.0)).r;\n' +
+      '  float g = texture(uGrid, clamp(aUV/(2.0*uGridLim) + 0.5, 0.0, 1.0)).r;\n' +
       '  float tw = 0.72 + 0.28*sin(uTime*(0.9 + aSP.y*2.2) + aSP.y*41.0);\n' +
       '  float boost, acc; shockAt(aUV, boost, acc);\n' +
       '  gl_Position = uVP*vec4(w, 1.0);\n' +
@@ -1071,7 +1082,7 @@
       // --- ensemble (aggregate credible bands), debounced
       function computeEnsemble() {
         var ivGs = ivRs.map(function (r) {
-          return { step: r.step, type: r.type, g: r.scope === 'global' ? 1 : core.kernelMean(r.kernel) * 6 };
+          return { step: r.step, type: r.type, g: r.scope === 'global' ? 1 : core.localWeight(r.kernel) };
         });
         ens = core.runEnsemble(opts.seed, params, ivGs, T, 48);
         if (opts.onEnsemble) opts.onEnsemble(ens);
@@ -1126,16 +1137,14 @@
       function onClick(e) {
         var uv = pickUV(e);
         if (!uv) return;
-        var d = Math.hypot(uv.u, uv.v);
+        if (Math.hypot(uv.u, uv.v) > CFG.PICK_RADIUS) return;
         if (pendingPlace) {
-          if (d > RAD * 1.3) return;
           var cb = pendingPlace; pendingPlace = null;
           hint.style.display = 'none';
           container.style.cursor = '';
           cb(uv);
           return;
         }
-        if (d > RAD * 1.2) return;
         core.poke(sim, uv.u, uv.v, 0.16, -0.75);
         shocks.push({ u: uv.u, v: uv.v, age: 0, amp: 0.7, col: 0 });
         if (shocks.length > 4) shocks.shift();
@@ -1148,6 +1157,7 @@
       if (typeof ResizeObserver !== 'undefined') { ro = new ResizeObserver(resize); ro.observe(container); }
       var ctxLost = false;
       canvas.addEventListener('webglcontextlost', function (e) {
+        if (disposed) return;   // dispose() gives the context back on purpose, and the event arrives late
         e.preventDefault(); ctxLost = true;
         var fb2 = el('div', 'psy-fallback', container);
         fb2.innerHTML = '<strong style="color:var(--tool-text)">Graphics context lost.</strong>' +
@@ -1290,7 +1300,7 @@
         gl.uniform1f(dustU.uX0, X0); gl.uniform1f(dustU.uXStep, XSTEP);
         gl.uniform1f(dustU.uOmega, OMEGA); gl.uniform1f(dustU.uSweep, shownSweep);
         gl.uniform1f(dustU.uDpr, dprCap); gl.uniform1f(dustU.uTime, timeSec);
-        gl.uniform1f(dustU.uRad, RAD); gl.uniform1f(dustU.uFade, fadeAll);
+        gl.uniform1f(dustU.uGridLim, core.GRID_LIM); gl.uniform1f(dustU.uFade, fadeAll);
         gl.uniform3f(dustU.uA, BAS.A[0], BAS.A[1], BAS.A[2]);
         gl.uniform3f(dustU.uB2, BAS.B[0], BAS.B[1], BAS.B[2]);
         gl.uniform3f(dustU.uN, BAS.N[0], BAS.N[1], BAS.N[2]);
@@ -1578,9 +1588,9 @@
     }
   }
 
-  function Seg({ options, value, onChange }) {
+  function Seg({ label, options, value, onChange }) {
     return html`
-      <span className="seg-row" role="group">
+      <span className="seg-row" role="group" aria-label=${label}>
         ${options.map(o => html`
           <button key=${o.v} type="button"
             className=${'lang-seg' + (value === o.v ? ' active' : '')}
@@ -1637,6 +1647,7 @@
         eng.setParams(params);
         eng.setInterventions(ivs);
         eng.setSpeed(speed);
+        if (placing !== null) startPlacing(placing);   // the new engine does not know about the open placement
       }
       return () => { if (eng) eng.dispose(); engineRef.current = null; };
       // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1652,17 +1663,19 @@
       drawFan(fanRef.current, ens, trace, stats ? stats.sweepFrac : 0);
     }, [ens, stats]);
 
+    const startPlacing = id => {
+      if (!engineRef.current) return;
+      setPlacing(id);
+      engineRef.current.enterPlacement(uv => {
+        setIvs(list => list.map(x => x.id === id ? { ...x, locus: uv } : x));
+        setPlacing(null);
+      });
+    };
     const addIv = () => {
       const iv = { id: nextId.current++, type: ivType, year: ivYear, scope: ivScope,
                    locus: null, r: 0.22 };
       setIvs(list => [...list, iv]);
-      if (ivScope === 'local' && engineRef.current) {
-        setPlacing(iv.id);
-        engineRef.current.enterPlacement(uv => {
-          setIvs(list => list.map(x => x.id === iv.id ? { ...x, locus: uv } : x));
-          setPlacing(null);
-        });
-      }
+      if (ivScope === 'local') startPlacing(iv.id);
     };
     const removeIv = id => {
       if (placing === id && engineRef.current) { engineRef.current.cancelPlacement(); setPlacing(null); }
@@ -1710,7 +1723,9 @@
             </div>
             <canvas className="psy-fan" ref=${fanRef} />
             <div style=${{ fontSize: 12, color: 'var(--tool-label)', marginTop: 8 }}>
-              ${!ens
+              ${!webgl
+                ? html`<span>No background futures have run. The model does not start without WebGL2.</span>`
+                : !ens
                 ? html`<span>Critical junctures appear once all 48 background futures have run.</span>`
                 : junctureYears.length === 0
                 ? html`<span>No critical junctures within the 1200 years.</span>`
@@ -1753,7 +1768,7 @@
                 <input type="range" min="0" max=${HY} step="10" value=${ivYear}
                   onChange=${e => setIvYear(parseInt(e.target.value, 10))} style=${{ marginBottom: 0 }} />
               </label>
-              <${Seg} options=${[{ v: 'global', label: 'Global' }, { v: 'local', label: 'Local' }]}
+              <${Seg} label="scope" options=${[{ v: 'global', label: 'Global' }, { v: 'local', label: 'Local' }]}
                 value=${ivScope} onChange=${setIvScope} />
               <button type="button" className="lang-seg" onClick=${addIv}>Add</button>
             </div>
@@ -1767,6 +1782,9 @@
                 <span style=${{ color: 'var(--tool-text)' }}>${(IV_TYPES.find(t => t.id === iv.type) || {}).label}</span>
                 <span>at +${iv.year} yr</span>
                 <span>· ${iv.scope === 'global' ? 'global' : (iv.locus ? 'local' : (placing === iv.id ? 'click the galaxy to place' : 'unplaced'))}</span>
+                ${webgl && iv.scope === 'local' && !iv.locus && placing !== iv.id && html`
+                  <button type="button" className="tool-linkbtn" onClick=${() => startPlacing(iv.id)}>place it</button>
+                `}
                 <button type="button" className="psy-x" aria-label="remove" onClick=${() => removeIv(iv.id)}>✕</button>
               </div>
             `)}
@@ -1783,24 +1801,24 @@
                   <button type="button" className="lang-seg" onClick=${rederive}>Re-derive</button>
                 </span>
               </label>
-              <label style=${{ fontSize: 12.5, color: 'var(--tool-label)', marginBottom: 0 }}>
+              <div style=${{ fontSize: 12.5, color: 'var(--tool-label)', marginBottom: 0 }}>
                 sweep
                 <span style=${{ display: 'block' }}>
-                  <${Seg} options=${[{ v: 28, label: 'Slow' }, { v: 16, label: 'Normal' }, { v: 8, label: 'Fast' }]}
+                  <${Seg} label="sweep" options=${[{ v: 28, label: 'Slow' }, { v: 16, label: 'Normal' }, { v: 8, label: 'Fast' }]}
                     value=${speed} onChange=${setSpeed} />
                 </span>
-              </label>
-              <label style=${{ fontSize: 12.5, color: 'var(--tool-label)', marginBottom: 0 }}>
+              </div>
+              <div style=${{ fontSize: 12.5, color: 'var(--tool-label)', marginBottom: 0 }}>
                 render
                 <span style=${{ display: 'block' }}>
-                  <${Seg} options=${[{ v: 'auto', label: 'Auto' }, { v: 'low', label: 'Low' }, { v: 'high', label: 'High' }, { v: 'ultra', label: 'Ultra' }]}
+                  <${Seg} label="render" options=${[{ v: 'auto', label: 'Auto' }, { v: 'low', label: 'Low' }, { v: 'high', label: 'High' }, { v: 'ultra', label: 'Ultra' }]}
                     value=${quality} onChange=${setQuality} />
                 </span>
-              </label>
+              </div>
               ${stats && html`
                 <span style=${{ fontSize: 12, color: 'var(--tool-note)', fontVariantNumeric: 'tabular-nums' }}>
-                  draw #${stats.draw} · ${stats.T} steps · The same seed, priors and
-                  interventions always give the same futures, in the same order.
+                  draw #${stats.draw} · ${stats.T} steps · The same seed, priors,
+                  interventions and render setting always give the same futures, in the same order.
                 </span>
               `}
             </div>
