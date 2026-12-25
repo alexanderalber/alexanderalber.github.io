@@ -1998,6 +1998,10 @@
           for (let c = 0; c < cols; c++) {
             const i = r * cols + c;
             if (!known[i]) continue;
+            // Sind sich zwei der acht einig mit der Zelle, können höchstens
+            // sechs widersprechen. Das erledigt fast alle Zellen.
+            if (iso > 6 && c > 0 && c < cols - 1 &&
+                shade[i - 1] === shade[i] && shade[i + 1] === shade[i]) continue;
             let seen = 0, differ = 0;
             for (let dr = -1; dr <= 1; dr++) {
               const rr = r + dr;
@@ -2024,6 +2028,16 @@
         for (let c = 0; c < cols; c++) {
           const i = r * cols + c;
           if (!known[i]) continue;
+          // Neun gleiche Zellen brauchen kein Mittel. Unbekannte stehen in
+          // `clean` immer auf 0, neun Einsen sind also neun bekannte.
+          if (r > 0 && r < rows - 1 && c > 0 && c < cols - 1) {
+            const u = i - cols, d = i + cols;
+            const sum = clean[u - 1] + clean[u] + clean[u + 1] +
+                        clean[i - 1] + clean[i] + clean[i + 1] +
+                        clean[d - 1] + clean[d] + clean[d + 1];
+            if (sum === 0) continue;
+            if (sum === 9) { cov[i] = 255; continue; }
+          }
           let wsum = 0, wshade = 0;
           for (let dr = -1; dr <= 1; dr++) {
             const rr = r + dr;
@@ -4016,6 +4030,8 @@
       let dgm = null, far = null;
       // Das Nahbereichsraster der letzten Punktabfrage, siehe `point`.
       let pointMemo = null;
+      // Das Höhenfeld des laufenden Tagesfilms, siehe `shadow`.
+      let filmMemo = null;
 
       /* Die Übersichtsstufen: je ein Bild fürs ganze Gebiet -- die Objekthöhe
        * in 4 und 8 m, und seit der siebzehnten Session auch die Jahreskarte
@@ -4156,8 +4172,25 @@
             // Das Objekthöhen-Byte je Zelle geht mit hinaus: die App deutet
             // daraus die Bäume an (hoch und kein Gebäude), und es fällt beim
             // Zusammensetzen ohnehin an. Ein Byte je Zelle, wie cov und edge.
-            const objBytes = new Uint8Array(rows * cols);
-            const heights = assembleHeights(hm, spec, hs.src, objBytes);
+            /* Die Bilder des Tagesfilms fragen alle dasselbe Feld an, nur mit
+             * anderer Sonne. Für sie (`keepHeights`) bleibt es liegen. Heraus
+             * geht immer eine Kopie, weil die Antwort ihre Puffer an den
+             * Hauptfaden abgibt. Jede andere Anfrage gibt den Speicher frei,
+             * und ein Feld mit fehlenden Kacheln wird nie behalten.
+             */
+            const filmKey = [hs.e0, hs.n0, cols, rows, cs].join('|');
+            if (!req.keepHeights || (filmMemo && filmMemo.key !== filmKey)) filmMemo = null;
+            let heights, objBytes;
+            if (filmMemo) {
+              heights = filmMemo.heights.slice();
+              objBytes = filmMemo.obj.slice();
+            } else {
+              objBytes = new Uint8Array(rows * cols);
+              heights = assembleHeights(hm, spec, hs.src, objBytes);
+              if (req.keepHeights && !hs.missing) {
+                filmMemo = { key: filmKey, heights: heights.slice(), obj: objBytes.slice() };
+              }
+            }
             report(wLoad + rest * 0.2);
             // Die Sichtbarkeitsschwelle wandert in die Sonnenhöhe, damit der
             // Sweep nur eine Zahl kennen muss.
@@ -4431,7 +4464,7 @@
               grid = makeGrid(heights, spec.originE, spec.originN,
                               spec.cellsize, spec.rows, spec.cols);
               if (lost.reduce((a, b) => a + (b || 0), 0) === 0) {
-                pointMemo = { key: memoKey, grid: grid };
+                pointMemo = { key: memoKey, grid: grid, eye: null, prof: null };
               }
             }
             /* Was wirklich fehlt: Kacheln, die es geben müsste und für die
@@ -4469,12 +4502,19 @@
              * Uhrzeit des Tages ein Vergleich. Ohne das wären Sonnenstunden pro
              * Ort nicht bezahlbar.
              */
-            const prof = horizonProfile(grid, e, n, { bins: 360, eyeHeight: eye, maxDistance: NEAR_M - 20 });
-            if (prof) {
-              for (let b = 0; b < 360; b++) {
-                const f = farHorizonAt(hm, far, e, n, b);
-                if (f > prof[b]) prof[b] = f;
+            // Es hängt nicht an der Uhrzeit und wird deshalb mit dem Raster
+            // gemerkt: am Zeitschieber fällt es sonst bei jedem Schritt an.
+            const memo = pointMemo && pointMemo.grid === grid ? pointMemo : null;
+            let prof = memo && memo.eye === eye ? memo.prof : null;
+            if (!prof) {
+              prof = horizonProfile(grid, e, n, { bins: 360, eyeHeight: eye, maxDistance: NEAR_M - 20 });
+              if (prof) {
+                for (let b = 0; b < 360; b++) {
+                  const f = farHorizonAt(hm, far, e, n, b);
+                  if (f > prof[b]) prof[b] = f;
+                }
               }
+              if (memo) { memo.eye = eye; memo.prof = prof; }
             }
             const iv = prof ? sunlitIntervals(req.y, req.m, req.d, { mode: req.mode, horizon: prof, convergence: conv }) : [];
             return {
@@ -5906,14 +5946,22 @@
       cv.width = cols; cv.height = rows;
       const ctx = cv.getContext('2d');
       const img = ctx.createImageData(cols, rows);
-      const scale = maxHours > 0 ? maxHours : 1;
-      for (let i = 0; i < cols * rows; i++) {
+      /* Die Rampe einmal in eine Tabelle, statt sie je Pixel auszurechnen: das
+       * läuft im Hauptfaden über Millionen Pixel und war dort achtmal so
+       * teuer. 4096 Stufen weichen je Kanal um höchstens 1 von 255 ab.
+       */
+      const STEPS = 4096;
+      const lut = new Uint8Array((STEPS + 1) * 3);
+      for (let k = 0; k <= STEPS; k++) lut.set(rampColor(ramp, k / STEPS), k * 3);
+      const perHour = STEPS / (maxHours > 0 ? maxHours : 1);
+      const px = img.data;
+      for (let i = 0, p = 0; i < cols * rows; i++, p += 4) {
         const v = values[i];
         // Unbekannt bleibt durchsichtig.
         if (v !== v) continue;
-        const [rr2, gg, bb] = rampColor(ramp, v / scale);
-        img.data[i * 4] = rr2; img.data[i * 4 + 1] = gg;
-        img.data[i * 4 + 2] = bb; img.data[i * 4 + 3] = 216;
+        const x = v * perHour;
+        const k = 3 * (x <= 0 ? 0 : (x >= STEPS ? STEPS : Math.round(x)));
+        px[p] = lut[k]; px[p + 1] = lut[k + 1]; px[p + 2] = lut[k + 2]; px[p + 3] = 216;
       }
       ctx.putImageData(img, 0, 0);
       return cv;
@@ -7955,6 +8003,7 @@
         const askAt = (s, tries) => model.client.ask('shadow', {
           e0: fe.e0, n0: fe.n0, e1: fe.e1, n1: fe.n1,
           cellsize: animCs, az: s.az, elev: s.elev, mode: mode, eyeHeight: eye,
+          keepHeights: true,
           // Und den Umriss nur, wenn er auch gezeigt wird. `isoWanted` bleibt
           // an, sobald er einmal an war; das ist auf dem Schirm richtig (der
           // nächste Klick auf den Knopf soll nichts kosten) und hier falsch,
